@@ -1,0 +1,19 @@
+[package]
+name = "studio-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+studio-canvas2d = { path = "../studio-canvas2d" }
+studio-geom = { path = "../studio-geom" }
+studio-ir = { path = "../studio-ir" }
+thiserror.workspace = true
+
+[dev-dependencies]
+studio-lang = { path = "../studio-lang" }

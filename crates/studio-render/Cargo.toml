@@ -1,0 +1,15 @@
+[package]
+name = "studio-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+pollster.workspace = true
+serde.workspace = true
+studio-geom = { path = "../studio-geom" }
+studio-ir = { path = "../studio-ir" }
+thiserror.workspace = true
+wgpu.workspace = true

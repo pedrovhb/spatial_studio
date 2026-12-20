@@ -1,0 +1,10 @@
+/target
+/artifacts
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache
+.venv
+*.so
+*.pyd
+.DS_Store

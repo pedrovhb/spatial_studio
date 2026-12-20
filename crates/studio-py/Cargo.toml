@@ -1,0 +1,20 @@
+[package]
+name = "studio-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+glam.workspace = true
+image.workspace = true
+pyo3 = { version = "0.23" }
+serde_json.workspace = true
+studio-export = { path = "../studio-export" }
+studio-ir = { path = "../studio-ir" }
+studio-lang = { path = "../studio-lang" }
+studio-pathtrace = { path = "../studio-pathtrace" }
+studio-render = { path = "../studio-render" }

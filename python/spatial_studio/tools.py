@@ -1,0 +1,395 @@
+"""Unified 5-tool agent surface (`build`, `add`, `edit`, `view`, `query`) + replay-logged StudioSession."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from spatial_studio._core import StudioEngine
+from spatial_studio.replay import ReplayLog, ToolCallRecord
+
+SYSTEM_PROMPT = """\
+You are modeling in Spatial Studio (right-handed, Y-up, meters; unit suffixes mm/cm/m/km/ms/s/deg/rad).
+Work declaratively with `.studio` blocks:
+- `tex <name> 256 { clear/rect/circle/ellipse/line/poly/ring/checker/stripes/for/let ... }` for crisp 2D decals/labels/patterns in [0,1] UV space.
+- `mat <name> #hex [rough=.. metal=.. coat=.. trans=.. ior=.. sss=.. emit=..]` or multi-channel block:
+  `mat <name> { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; sss = ...; }`
+  Shader builtins: `x,y,z` (local pos), `wx,wy,wz` (world pos), `nx,ny,nz` (normal), `u,v` (UV), `ao` (baked ambient occlusion), `curv` (curvature), `t` (time), `fbm`, `voronoi`, `voronoi_edge`, `voronoi_cell`, `ridged`, `brick`, `weave`, `noise`, `sample(tex_name, u, v)`, `mix`, `ramp`, `smooth`, `clamp`, `rgb`.
+- `def <name> [param=default ...] { ... }` reusable hierarchical assemblies, `scene <name> { sky/sun/camera/light/timeline ... }`.
+- Geometry: `box` (`bevel=`), `cyl` (`bevel=`, `r0`/`r1`), `ball`, `ring`, `rod`, `beam`, `lathe`, `extrude`, `tube`, `sweep`, `loft`, `shell`, `warp`, `catenary`, `branch`, `hull`, `union`/`diff`/`intersect`, `sdf M [res=40] { ... }` (`smin`, `sdiff`, `sinter`, `round`, `onion`, `displace`, `mirror`), `subd M [levels=2] { v/f/crease }`, `scatter`, `drop`, `drape` (cloth sim), `decal`, `joint` (kinematic pivots using time `t`).
+Workflow:
+1. Author named `tex`, `mat`, `def`, and `scene` blocks with `build`.
+2. Inspect silhouettes with `view(mode="sheet")` or `view(mode="clay")`, verify contacts/clearances with `query`, then refine surgically with `edit` or `add`.
+3. For look-dev realism, inspect with `view(mode="pathtrace", spp=16)` and for 4D motion use `view(mode="play", t0=0, t1=6)`.
+"""
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "build",
+        "description": (
+            "Define or replace one or more top-level `.studio` blocks (`tex`, `mat`, `def`, `scene`). "
+            "Compiles incrementally and renders the last supplied entry."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Valid `.studio` source containing one or more top-level definitions.",
+                }
+            },
+            "required": ["code"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "add",
+        "description": "Append one or more `.studio` statements inside an existing block definition.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Target top-level definition name."},
+                "code": {"type": "string", "description": "Statements to append inside the block."},
+            },
+            "required": ["name", "code"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "edit",
+        "description": "Surgically replace a unique exact literal substring inside a named definition.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Target top-level definition name."},
+                "find": {"type": "string", "description": "Exact unique substring to locate."},
+                "replace": {"type": "string", "description": "Replacement text."},
+            },
+            "required": ["name", "find", "replace"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "view",
+        "description": (
+            "Inspect the active or named screen: change camera/orbit/focus/section cuts/time `t`, "
+            "switch diagnostic modes (`lit`, `clay`, `wire`, `albedo`, `rough`, `normal`, `ao`, `curv`, `depth`), "
+            "request a 2x2 turnaround `sheet`, a 360-deg `turntable` burst, a 4D `play` animation clip, "
+            "or a GPU `pathtrace` look-dev frame."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "screen": {"type": "string", "description": "Optional top-level definition to switch to."},
+                "mode": {
+                    "type": "string",
+                    "enum": [
+                        "lit",
+                        "clay",
+                        "wire",
+                        "albedo",
+                        "rough",
+                        "normal",
+                        "ao",
+                        "curv",
+                        "depth",
+                        "sheet",
+                        "turntable",
+                        "play",
+                        "pathtrace",
+                    ],
+                },
+                "az": {"type": "number", "description": "Camera azimuth angle in degrees."},
+                "el": {"type": "number", "description": "Camera elevation angle in degrees."},
+                "eye": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                },
+                "target": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                },
+                "fov": {"type": "number", "description": "Vertical field of view in degrees."},
+                "ortho": {"type": "boolean", "description": "Use orthographic framing."},
+                "path": {"type": "string", "description": "Focus camera closely on an instance path."},
+                "cuts": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "World-space section-plane cuts [x, y, z].",
+                },
+                "time": {"type": "number", "description": "Evaluate 4D scene at time t (seconds)."},
+                "frames": {"type": "integer", "description": "Frame count for `turntable` or `play`."},
+                "t0": {"type": "number", "description": "Clip start time (seconds) for `play`."},
+                "t1": {"type": "number", "description": "Clip end time (seconds) for `play`."},
+                "spp": {"type": "integer", "description": "Samples per pixel for `pathtrace`."},
+                "bounces": {"type": "integer", "description": "Max light bounces for `pathtrace`."},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "query",
+        "description": (
+            "Query exact world-space geometry via the BVH spatial index: measure bounds/children/support/overlap "
+            "at `path`, ray-pick at image pixel `[px, py]`, read `.studio` source, or export `.glb`/`.usda`/`.html`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Instance path to measure (empty string for root)."},
+                "pick": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "Pixel coordinates [px, py] for exact BVH ray pick.",
+                },
+                "read_source": {"type": "string", "description": "Definition name to inspect source (`*` for all)."},
+                "export_path": {"type": "string", "description": "Optional output file path (.glb, .usda, .html)."},
+            },
+        },
+    },
+]
+
+
+@dataclass
+class ToolResult:
+    ok: bool
+    text: str
+    stats: dict[str, Any] = field(default_factory=dict)
+    png: bytes | None = None
+    frames_rgb: list[tuple[float, bytes]] | None = None
+    frame_size: tuple[int, int] | None = None
+
+    def png_base64(self) -> str | None:
+        if self.png is None:
+            return None
+        return base64.b64encode(self.png).decode("ascii")
+
+
+class StudioSession:
+    """High-level stateful session implementing the 5-tool agent surface with replay logging."""
+
+    def __init__(self, width: int = 768, height: int = 768, bake_ao_rays: int = 12) -> None:
+        self.engine = StudioEngine(width=width, height=height, bake_ao_rays=bake_ao_rays)
+        self.width = width
+        self.height = height
+        self.replay = ReplayLog()
+
+    def dispatch(self, tool_name: str, args: dict[str, Any]) -> ToolResult:
+        if tool_name == "build":
+            return self.build(**args)
+        if tool_name == "add":
+            return self.add(**args)
+        if tool_name == "edit":
+            return self.edit(**args)
+        if tool_name == "view":
+            return self.view(**args)
+        if tool_name == "query":
+            return self.query(**args)
+        return ToolResult(ok=False, text=f"Unknown tool '{tool_name}'.")
+
+    def build(self, code: str, render: bool = True) -> ToolResult:
+        try:
+            stats = self.engine.build(code)
+            png = None
+            if render:
+                png, stats = self.engine.render_png()
+            self.replay.record(ToolCallRecord(tool="build", args={"code": code}))
+            return ToolResult(ok=True, text=self._format_summary("Built", stats), stats=stats, png=png)
+        except Exception as exc:
+            return ToolResult(ok=False, text=f"build error: {exc}")
+
+    def add(self, name: str, code: str, render: bool = True) -> ToolResult:
+        try:
+            stats = self.engine.add(name, code)
+            png = None
+            if render:
+                png, stats = self.engine.render_png()
+            self.replay.record(ToolCallRecord(tool="add", args={"name": name, "code": code}))
+            return ToolResult(ok=True, text=self._format_summary(f"Added to {name}", stats), stats=stats, png=png)
+        except Exception as exc:
+            return ToolResult(ok=False, text=f"add error: {exc}")
+
+    def edit(self, name: str, find: str, replace: str, render: bool = True) -> ToolResult:
+        try:
+            stats = self.engine.edit(name, find, replace)
+            png = None
+            if render:
+                png, stats = self.engine.render_png()
+            self.replay.record(
+                ToolCallRecord(tool="edit", args={"name": name, "find": find, "replace": replace})
+            )
+            return ToolResult(ok=True, text=self._format_summary(f"Edited {name}", stats), stats=stats, png=png)
+        except Exception as exc:
+            return ToolResult(ok=False, text=f"edit error: {exc}")
+
+    def view(
+        self,
+        screen: str | None = None,
+        mode: str | None = None,
+        az: float | None = None,
+        el: float | None = None,
+        eye: list[float] | None = None,
+        target: list[float] | None = None,
+        fov: float | None = None,
+        ortho: bool = False,
+        path: str | None = None,
+        cuts: list[float] | None = None,
+        time: float | None = None,
+        frames: int = 12,
+        t0: float = 0.0,
+        t1: float | None = None,
+        spp: int = 16,
+        bounces: int = 5,
+    ) -> ToolResult:
+        call_args = {
+            k: v
+            for k, v in {
+                "screen": screen,
+                "mode": mode,
+                "az": az,
+                "el": el,
+                "eye": eye,
+                "target": target,
+                "fov": fov,
+                "ortho": ortho if ortho else None,
+                "path": path,
+                "cuts": cuts,
+                "time": time,
+                "frames": frames if mode in ("turntable", "play") else None,
+                "t0": t0 if mode == "play" else None,
+                "t1": t1 if mode == "play" else None,
+                "spp": spp if mode == "pathtrace" else None,
+                "bounces": bounces if mode == "pathtrace" else None,
+            }.items()
+            if v is not None
+        }
+        try:
+            if screen:
+                self.engine.set_screen(screen)
+
+            raster_mode = mode if mode not in (None, "sheet", "turntable", "play", "pathtrace") else None
+            view_stats = self.engine.set_view(
+                az=az,
+                el=el,
+                eye=eye,
+                target=target,
+                fov=fov,
+                ortho=ortho,
+                path=path,
+                mode=raster_mode,
+                cuts=cuts,
+                time=time,
+            )
+
+            self.replay.record(ToolCallRecord(tool="view", args=call_args))
+
+            if mode == "sheet":
+                png, stats = self.engine.render_sheet_png("lit")
+                return ToolResult(
+                    ok=True,
+                    text=self._format_summary("2x2 turnaround sheet", stats),
+                    stats=stats,
+                    png=png,
+                )
+
+            if mode == "turntable":
+                rgb_list, w, h, stats = self.engine.render_turntable_rgb(
+                    frames=frames, elevation_deg=el if el is not None else 22.0
+                )
+                stamped = [(i * 0.125, bytes(b)) for i, b in enumerate(rgb_list)]
+                return ToolResult(
+                    ok=True,
+                    text=f"Rendered {len(stamped)}-frame 360-deg parallax turntable ({w}x{h}) in {stats.get('gpu_ms', 0.0):.1f} ms.",
+                    stats=stats,
+                    frames_rgb=stamped,
+                    frame_size=(w, h),
+                )
+
+            if mode == "play":
+                pairs, w, h, stats = self.engine.render_play_rgb(t0=t0, t1=t1, frames=frames)
+                stamped = [(float(ts), bytes(b)) for ts, b in pairs]
+                return ToolResult(
+                    ok=True,
+                    text=f"Rendered {len(stamped)}-frame 4D clip ({w}x{h}) in {stats.get('gpu_ms', 0.0):.1f} ms.",
+                    stats=stats,
+                    frames_rgb=stamped,
+                    frame_size=(w, h),
+                )
+
+            if mode == "pathtrace":
+                pt_w = min(self.width, 512)
+                pt_h = min(self.height, 512)
+                png, stats = self.engine.pathtrace_png(width=pt_w, height=pt_h, spp=spp, bounces=bounces)
+                return ToolResult(
+                    ok=True,
+                    text=f"Path-traced {stats.get('screen')} ({pt_w}x{pt_h}, {spp} spp, {bounces} bounces) in {stats.get('gpu_ms', 0.0):.1f} ms.",
+                    stats=stats,
+                    png=png,
+                )
+
+            png, stats = self.engine.render_png()
+            extra = f"\n{view_stats['focus_info']}" if "focus_info" in view_stats else ""
+            return ToolResult(
+                ok=True,
+                text=self._format_summary(f"View ({mode or 'lit'})", stats) + extra,
+                stats=stats,
+                png=png,
+            )
+        except Exception as exc:
+            return ToolResult(ok=False, text=f"view error: {exc}")
+
+    def query(
+        self,
+        path: str = "",
+        pick: list[float] | None = None,
+        read_source: str | None = None,
+        export_path: str | None = None,
+    ) -> ToolResult:
+        try:
+            lines: list[str] = []
+            stats: dict[str, Any] = {}
+            if read_source is not None:
+                src = self.engine.source(None if read_source == "*" else read_source)
+                lines.append(src)
+            if pick is not None:
+                lines.append(self.engine.query_pick(float(pick[0]), float(pick[1])))
+            if export_path is not None:
+                Path(export_path).parent.mkdir(parents=True, exist_ok=True)
+                exp = self.engine.export(export_path)
+                stats["export"] = exp
+                lines.append(
+                    f"Exported {exp['format']} -> {exp['path']} ({exp['bytes']} bytes, {exp['triangles']} tris)."
+                )
+            if read_source is None and pick is None and export_path is None:
+                lines.append(self.engine.query_measure(path))
+            return ToolResult(ok=True, text="\n".join(lines), stats=stats)
+        except Exception as exc:
+            return ToolResult(ok=False, text=f"query error: {exc}")
+
+    def save_source(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(self.engine.source(), encoding="utf-8")
+        return p
+
+    @staticmethod
+    def _format_summary(prefix: str, stats: dict[str, Any]) -> str:
+        return (
+            f"{prefix}: {stats.get('screen', '?')} | "
+            f"{stats.get('parts', 0)} parts ({stats.get('unique_meshes', 0)} unique), "
+            f"{stats.get('triangles', 0):,} tris, {stats.get('materials', 0)} mats | "
+            f"compile {stats.get('compile_ms', 0.0):.1f} ms "
+            f"(mesh hits {stats.get('mesh_cache_hits', 0)}/{stats.get('mesh_cache_hits', 0) + stats.get('mesh_cache_misses', 0)})"
+            + (f", gpu {stats['gpu_ms']:.1f} ms" if "gpu_ms" in stats else "")
+        )

@@ -1,0 +1,1773 @@
+use glam::{Mat4, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
+use studio_canvas2d::{render_texture, Texture2d};
+use studio_geom::bvh::{Aabb, Bvh, BvhTri};
+use studio_geom::mesh::{bake_ao_and_curvature, Mesh, Vertex};
+use studio_geom::primitives::{
+    catmull_rom_path, circle_profile, endpoint_frame, make_ball, make_box, make_branch_tree,
+    make_catenary, make_convex_hull, make_cyl, make_extrude, make_lathe, make_ring, make_shell,
+    sweep_profile_along_path,
+};
+use studio_geom::scatter::{drape_cloth, scatter_on_mesh};
+use studio_geom::sdf::{polygonize_sdf, NoiseKind, SdfNode};
+use studio_geom::subd::{subdivide_catmull_clark, ControlCage};
+use studio_lang::wgsl::{emit_wgsl_expr, hex_to_linear_rgb, WgslEmitCtx, WgslType};
+use studio_lang::{eval_expr, parse_expr, parse_program, EvalContext, Project, Statement, Value};
+
+use crate::query::CameraSpec;
+use crate::{CompiledWorld, InstanceIr, IrError, LightIr, MaterialIr, Result, SkyIr, TimelineIr};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompileStats {
+    pub compile_ms: f64,
+    pub mesh_cache_hits: usize,
+    pub mesh_cache_misses: usize,
+    pub tex_cache_hits: usize,
+    pub tex_cache_misses: usize,
+    pub unique_meshes: usize,
+    pub total_instances: usize,
+    pub total_triangles: usize,
+}
+
+/// Persistent incremental DAG compiler.
+/// Keeps content-addressed caches for parsed ASTs, 2D canvas textures, and built + AO/curvature-baked meshes
+/// across edits and time (`t`) evaluations.
+pub struct SceneCompiler {
+    ast_cache: HashMap<String, (String, Statement)>,
+    tex_cache: HashMap<String, Arc<Texture2d>>,
+    mesh_cache: HashMap<String, Arc<Mesh>>,
+    pub bake_ao_rays: usize,
+}
+
+impl Default for SceneCompiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneCompiler {
+    pub fn new() -> Self {
+        Self {
+            ast_cache: HashMap::new(),
+            tex_cache: HashMap::new(),
+            mesh_cache: HashMap::new(),
+            bake_ao_rays: 12,
+        }
+    }
+
+    pub fn compile(&mut self, project: &Project, screen: &str, time: f32) -> Result<CompiledWorld> {
+        let t0 = Instant::now();
+        let mut stats = CompileStats::default();
+
+        // 1. Incrementally parse only definitions whose source text changed
+        let mut defs: BTreeMap<String, Statement> = BTreeMap::new();
+        for (name, src) in &project.sources {
+            let hash = blake3::hash(src.as_bytes()).to_hex().to_string();
+            if let Some((cached_hash, cached_stmt)) = self.ast_cache.get(name) {
+                if cached_hash == &hash {
+                    defs.insert(name.clone(), cached_stmt.clone());
+                    continue;
+                }
+            }
+            let parsed = parse_program(src)?;
+            let top = parsed
+                .into_iter()
+                .next()
+                .ok_or_else(|| IrError::Compile(format!("empty definition '{name}'")))?;
+            self.ast_cache.insert(name.clone(), (hash, top.stmt.clone()));
+            defs.insert(name.clone(), top.stmt);
+        }
+
+        if !defs.contains_key(screen) {
+            return Err(IrError::Compile(format!("unknown target screen '{screen}'")));
+        }
+
+        // 2. Compile 2D textures (`tex`) with content-addressed caching
+        let mut textures: Vec<Arc<Texture2d>> = Vec::new();
+        let mut tex_map: HashMap<String, u32> = HashMap::new();
+        for name in &project.order {
+            if let Some(stmt) = defs.get(name) {
+                if stmt.op == "tex" {
+                    let src = &project.sources[name];
+                    let key = blake3::hash(src.as_bytes()).to_hex().to_string();
+                    let tex = if let Some(hit) = self.tex_cache.get(&key) {
+                        stats.tex_cache_hits += 1;
+                        Arc::clone(hit)
+                    } else {
+                        stats.tex_cache_misses += 1;
+                        let rendered = Arc::new(render_texture(stmt)?);
+                        self.tex_cache.insert(key, Arc::clone(&rendered));
+                        rendered
+                    };
+                    let id = textures.len() as u32;
+                    tex_map.insert(name.clone(), id);
+                    textures.push(tex);
+                }
+            }
+        }
+
+        // 3. Compile materials (`mat`)
+        let mut materials: Vec<MaterialIr> = Vec::new();
+        let mut mat_map: HashMap<String, u32> = HashMap::new();
+        for name in &project.order {
+            if let Some(stmt) = defs.get(name) {
+                if stmt.op == "mat" {
+                    let id = materials.len() as u32;
+                    let mat = compile_material(id, name, stmt, &tex_map)?;
+                    mat_map.insert(name.clone(), id);
+                    materials.push(mat);
+                }
+            }
+        }
+
+        // 4. Expand target screen (or `mat` preview sphere / `tex` preview quad)
+        let mut meshes: Vec<Arc<Mesh>> = Vec::new();
+        let mut mesh_id_map: HashMap<usize, u32> = HashMap::new();
+        let mut instances: Vec<InstanceIr> = Vec::new();
+        let mut lights: Vec<LightIr> = Vec::new();
+        let mut camera: Option<CameraSpec> = None;
+        let mut sky = SkyIr::default();
+        let mut timeline = TimelineIr::default();
+
+        let target_stmt = defs[screen].clone();
+        if target_stmt.op == "mat" {
+            sky.studio_ibl = true;
+            let mat_id = mat_map[screen];
+            let sphere = self.get_or_build_mesh("preview_mat_sphere", &mut stats, || {
+                make_ball(0.25, 0.25, 0.25, 48)
+            })?;
+            let mid = register_mesh(&mut meshes, &mut mesh_id_map, &sphere);
+            instances.push(InstanceIr {
+                mesh_id: mid,
+                world_bounds: sphere.bounds,
+                mesh: sphere,
+                matrix: Mat4::IDENTITY,
+                material_id: mat_id,
+                path: "preview:1".into(),
+            });
+        } else if target_stmt.op == "tex" {
+            sky.studio_ibl = true;
+            let tid = tex_map[screen];
+            let mat_id = materials.len() as u32;
+            let mut mat = MaterialIr::solid_color(mat_id, format!("__tex_{screen}"), [1.0, 1.0, 1.0]);
+            mat.rough = 0.85;
+            mat.primary_tex = Some(tid);
+            mat.wgsl_body = format!("  out.color = sampleTex({tid}u, in_uv).rgb;\n");
+            materials.push(mat);
+            let quad = self.get_or_build_mesh("preview_tex_quad", &mut stats, || {
+                make_box(0.5, 0.5, 0.02, 0.0, 2, 50.0)
+            })?;
+            let mid = register_mesh(&mut meshes, &mut mesh_id_map, &quad);
+            instances.push(InstanceIr {
+                mesh_id: mid,
+                world_bounds: quad.bounds,
+                mesh: quad,
+                matrix: Mat4::IDENTITY,
+                material_id: mat_id,
+                path: "tex_quad:1".into(),
+            });
+        } else {
+            if screen != "scene" {
+                sky.studio_ibl = true;
+            }
+            let mut env = EvalContext::default();
+            env.set("t", Value::Num(time as f64));
+            for m_name in mat_map.keys() {
+                env.set(m_name.clone(), Value::Str(m_name.clone()));
+            }
+            for t_name in tex_map.keys() {
+                env.set(t_name.clone(), Value::Str(t_name.clone()));
+            }
+
+            let mut state = ExpandState {
+                compiler: self,
+                defs: &defs,
+                materials: &mut materials,
+                mat_map: &mut mat_map,
+                tex_map: &tex_map,
+                meshes: &mut meshes,
+                mesh_id_map: &mut mesh_id_map,
+                instances: &mut instances,
+                lights: &mut lights,
+                camera: &mut camera,
+                sky: &mut sky,
+                timeline: &mut timeline,
+                stats: &mut stats,
+                stack: Vec::new(),
+                work: 0,
+            };
+            state.expand_def(screen, &BTreeMap::new(), Mat4::IDENTITY, "", &env)?;
+        }
+
+        if instances.is_empty() {
+            return Err(IrError::Compile(format!("'{screen}' produced no geometry")));
+        }
+
+        let mut bounds = Aabb::empty();
+        let mut tri_count = 0usize;
+        for inst in &instances {
+            bounds.expand_aabb(inst.world_bounds);
+            tri_count += inst.mesh.tri_count();
+        }
+
+        stats.compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        stats.unique_meshes = meshes.len();
+        stats.total_instances = instances.len();
+        stats.total_triangles = tri_count;
+
+        let mut ir_hasher = blake3::Hasher::new();
+        ir_hasher.update(screen.as_bytes());
+        ir_hasher.update(&time.to_le_bytes());
+        for (k, v) in &project.sources {
+            ir_hasher.update(k.as_bytes());
+            ir_hasher.update(v.as_bytes());
+        }
+        let ir_hash = ir_hasher.finalize().to_hex().to_string();
+
+        Ok(CompiledWorld {
+            screen: screen.to_string(),
+            time,
+            meshes,
+            materials,
+            textures,
+            instances,
+            lights,
+            camera,
+            sky,
+            timeline,
+            bounds,
+            triangle_count: tri_count,
+            stats,
+            ir_hash,
+        })
+    }
+
+    fn get_or_build_mesh<F>(&mut self, key: &str, stats: &mut CompileStats, f: F) -> Result<Arc<Mesh>>
+    where
+        F: FnOnce() -> studio_geom::Result<Mesh>,
+    {
+        if let Some(hit) = self.mesh_cache.get(key) {
+            stats.mesh_cache_hits += 1;
+            return Ok(Arc::clone(hit));
+        }
+        stats.mesh_cache_misses += 1;
+        let mut mesh = f()?;
+        bake_ao_and_curvature(&mut mesh, self.bake_ao_rays);
+        let arc = Arc::new(mesh);
+        self.mesh_cache.insert(key.to_string(), Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+
+fn register_mesh(
+    meshes: &mut Vec<Arc<Mesh>>,
+    mesh_id_map: &mut HashMap<usize, u32>,
+    mesh: &Arc<Mesh>,
+) -> u32 {
+    let ptr = Arc::as_ptr(mesh) as usize;
+    if let Some(&id) = mesh_id_map.get(&ptr) {
+        return id;
+    }
+    let id = meshes.len() as u32;
+    meshes.push(Arc::clone(mesh));
+    mesh_id_map.insert(ptr, id);
+    id
+}
+
+fn compile_material(
+    id: u32,
+    name: &str,
+    stmt: &Statement,
+    tex_map: &HashMap<String, u32>,
+) -> Result<MaterialIr> {
+    let (args, opts) = stmt.split_fields();
+    let mut mat = MaterialIr::solid_color(id, name.to_string(), [0.7, 0.7, 0.7]);
+    let mut wgsl_lines = Vec::new();
+    let mut emit_ctx = WgslEmitCtx {
+        locals: HashMap::new(),
+        textures: tex_map.clone(),
+    };
+
+    // 1-line shorthand compatibility: `mat name #base [#second mask] [rough=.. metal=.. coat=.. trans=.. ior=.. sss=.. emit=.. alpha=.. bump=..]`
+    if args.len() >= 2 {
+        mat.base_color = hex_to_linear_rgb(args[1]).map_err(studio_lang::LangError::from)?;
+    }
+    if args.len() == 4 {
+        let sec = hex_to_linear_rgb(args[2]).map_err(studio_lang::LangError::from)?;
+        let mask_ast = parse_expr(args[3])?;
+        let (mask_wgsl, _) = emit_wgsl_expr(&mask_ast, &emit_ctx).map_err(studio_lang::LangError::from)?;
+        wgsl_lines.push(format!("  let l_mask = clamp({mask_wgsl}, 0.0, 1.0);"));
+        wgsl_lines.push(format!(
+            "  out.color = mix(out.color, vec3f({:.6},{:.6},{:.6}), l_mask);",
+            sec[0], sec[1], sec[2]
+        ));
+        wgsl_lines.push("  out.bump = l_mask;".into());
+    }
+    for (k, v) in &opts {
+        let num = eval_expr(&parse_expr(v)?, &EvalContext::default())?.as_num()? as f32;
+        match *k {
+            "rough" => mat.rough = num.clamp(0.02, 1.0),
+            "metal" => mat.metal = num.clamp(0.0, 1.0),
+            "emit" => mat.emit = num.clamp(0.0, 50.0),
+            "alpha" => mat.alpha = num.clamp(0.01, 1.0),
+            "coat" => mat.coat = num.clamp(0.0, 1.0),
+            "coat_rough" => mat.coat_rough = num.clamp(0.02, 1.0),
+            "trans" => mat.trans = num.clamp(0.0, 1.0),
+            "ior" => mat.ior = num.clamp(1.0, 2.6),
+            "sss" => mat.sss = num.clamp(0.0, 1.0),
+            "bump" => mat.bump_scale = num,
+            "alpha_cut" => mat.alpha_cut = num.clamp(0.0, 1.0),
+            other => return Err(IrError::Compile(format!("mat '{name}': unknown option '{other}'"))),
+        }
+    }
+
+    // Block form: `mat name { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; sss = ...; emit = ...; alpha = ...; }`
+    if let Some(block) = &stmt.block {
+        let mut block_hex_colors: Vec<[f32; 3]> = Vec::new();
+        let mut color_was_const = false;
+        for s in &block.statements {
+            if s.op == "let" {
+                // `let var expr` or `let var = expr`
+                let (var, expr_str) = parse_let_or_assign_rhs(&s.words)?;
+                let ast = parse_expr(&expr_str)?;
+                collect_hex_colors(&ast, &mut block_hex_colors);
+                let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx).map_err(studio_lang::LangError::from)?;
+                emit_ctx.locals.insert(var.clone(), ty);
+                wgsl_lines.push(format!("  let l_{var} = {w};"));
+                continue;
+            }
+            // Channel assignment: `color = expr` or `color expr` or `color=expr`
+            let (chan, expr_str) = if let Some((k, v)) = split_inline_assign(&s.op) {
+                (k.to_string(), v.to_string())
+            } else if s.words.first().map(|w| w.as_str()) == Some("=") && s.words.len() >= 2 {
+                (s.op.clone(), s.words[1..].join(" "))
+            } else if !s.words.is_empty() {
+                (s.op.clone(), s.words.join(" "))
+            } else {
+                return Err(IrError::Compile(format!(
+                    "mat '{name}' line {}: expected channel assignment",
+                    s.span.line
+                )));
+            };
+            let ast = parse_expr(&expr_str)?;
+            // Track primary texture if `sample(tex, ...)` appears in `color`
+            if chan == "color" {
+                if let Some(tid) = find_first_sample_tex(&ast, tex_map) {
+                    mat.primary_tex = Some(tid);
+                }
+                let mut color_hex = Vec::new();
+                collect_hex_colors(&ast, &mut color_hex);
+                if !color_hex.is_empty() {
+                    block_hex_colors.extend_from_slice(&color_hex);
+                }
+            }
+            // Also extract constant fallback values when expression has no shader-only vars
+            if let Ok(val) = eval_expr(&ast, &EvalContext::default()) {
+                match (chan.as_str(), val) {
+                    ("color", Value::Str(hex)) => {
+                        if let Ok(rgb) = hex_to_linear_rgb(&hex) {
+                            mat.base_color = rgb;
+                            color_was_const = true;
+                        }
+                    }
+                    ("rough", Value::Num(n)) => mat.rough = (n as f32).clamp(0.02, 1.0),
+                    ("metal", Value::Num(n)) => mat.metal = (n as f32).clamp(0.0, 1.0),
+                    ("emit", Value::Num(n)) => mat.emit = (n as f32).clamp(0.0, 50.0),
+                    ("alpha", Value::Num(n)) => mat.alpha = (n as f32).clamp(0.0, 1.0),
+                    ("coat", Value::Num(n)) => mat.coat = (n as f32).clamp(0.0, 1.0),
+                    ("coat_rough", Value::Num(n)) => mat.coat_rough = (n as f32).clamp(0.02, 1.0),
+                    ("trans", Value::Num(n)) => mat.trans = (n as f32).clamp(0.0, 1.0),
+                    ("ior", Value::Num(n)) => mat.ior = (n as f32).clamp(1.0, 2.6),
+                    ("sss", Value::Num(n)) => mat.sss = (n as f32).clamp(0.0, 1.0),
+                    ("bump_scale", Value::Num(n)) => mat.bump_scale = n as f32,
+                    ("alpha_cut", Value::Num(n)) => mat.alpha_cut = (n as f32).clamp(0.0, 1.0),
+                    _ => {}
+                }
+            } else if let Some(mid) = extract_clamp_midpoint(&ast) {
+                match chan.as_str() {
+                    "rough" => mat.rough = mid.clamp(0.02, 1.0),
+                    "metal" => mat.metal = mid.clamp(0.0, 1.0),
+                    _ => {}
+                }
+            }
+            let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx).map_err(studio_lang::LangError::from)?;
+            match chan.as_str() {
+                "color" => {
+                    let expr_v3 = if ty == WgslType::Vec3 { w } else { format!("vec3f({w})") };
+                    wgsl_lines.push(format!("  out.color = {expr_v3};"));
+                }
+                "rough" => wgsl_lines.push(format!("  out.rough = clamp({w}, 0.02, 1.0);")),
+                "metal" => wgsl_lines.push(format!("  out.metal = clamp({w}, 0.0, 1.0);")),
+                "emit" => wgsl_lines.push(format!("  out.emit = max(0.0, {w});")),
+                "alpha" => wgsl_lines.push(format!("  out.alpha = clamp({w}, 0.0, 1.0);")),
+                "coat" => wgsl_lines.push(format!("  out.coat = clamp({w}, 0.0, 1.0);")),
+                "coat_rough" => wgsl_lines.push(format!("  out.coat_rough = clamp({w}, 0.02, 1.0);")),
+                "trans" => wgsl_lines.push(format!("  out.trans = clamp({w}, 0.0, 1.0);")),
+                "sss" => wgsl_lines.push(format!("  out.sss = clamp({w}, 0.0, 1.0);")),
+                "bump" => {
+                    wgsl_lines.push(format!("  out.bump = {w};"));
+                    if mat.bump_scale == 0.0 {
+                        mat.bump_scale = 0.015;
+                    }
+                }
+                "bump_scale" => wgsl_lines.push(format!("  out.bump_scale = {w};")),
+                "ao_mul" => wgsl_lines.push(format!("  out.ao_mul = clamp({w}, 0.0, 1.0);")),
+                "alpha_cut" => wgsl_lines.push(format!("  out.alpha_cut = clamp({w}, 0.0, 1.0);")),
+                other => {
+                    return Err(IrError::Compile(format!(
+                        "mat '{name}': unknown PBR channel '{other}'"
+                    )))
+                }
+            }
+        }
+        if !color_was_const && mat.primary_tex.is_none() && !block_hex_colors.is_empty() {
+            let n = block_hex_colors.len() as f32;
+            let mut sum = [0.0f32; 3];
+            for c in &block_hex_colors {
+                sum[0] += c[0];
+                sum[1] += c[1];
+                sum[2] += c[2];
+            }
+            mat.base_color = [sum[0] / n, sum[1] / n, sum[2] / n];
+        }
+    }
+
+    mat.wgsl_body = wgsl_lines.join("\n");
+    mat.content_hash = blake3::hash(format!("{mat:?}").as_bytes()).to_hex().to_string();
+    Ok(mat)
+}
+
+fn collect_hex_colors(expr: &studio_lang::Expr, out: &mut Vec<[f32; 3]>) {
+    use studio_lang::Expr;
+    match expr {
+        Expr::Color(s) => {
+            if let Ok(rgb) = hex_to_linear_rgb(s) {
+                out.push(rgb);
+            }
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                collect_hex_colors(a, out);
+            }
+        }
+        Expr::Binary(_, a, b) => {
+            collect_hex_colors(a, out);
+            collect_hex_colors(b, out);
+        }
+        Expr::Unary(_, a) | Expr::Field(a, _) => collect_hex_colors(a, out),
+        _ => {}
+    }
+}
+
+fn extract_clamp_midpoint(expr: &studio_lang::Expr) -> Option<f32> {
+    use studio_lang::Expr;
+    if let Expr::Call(name, args) = expr {
+        if name == "clamp" && args.len() == 3 {
+            let lo = eval_expr(&args[1], &EvalContext::default()).ok()?.as_num().ok()? as f32;
+            let hi = eval_expr(&args[2], &EvalContext::default()).ok()?.as_num().ok()? as f32;
+            return Some((lo + hi) * 0.5);
+        }
+    }
+    None
+}
+
+fn split_inline_assign(s: &str) -> Option<(&str, &str)> {
+    let idx = s.find('=')?;
+    if idx == 0 {
+        return None;
+    }
+    Some((&s[..idx], &s[idx + 1..]))
+}
+
+fn parse_let_or_assign_rhs(words: &[String]) -> Result<(String, String)> {
+    if words.len() >= 3 && words[1] == "=" {
+        Ok((words[0].clone(), words[2..].join(" ")))
+    } else if words.len() >= 2 {
+        Ok((words[0].clone(), words[1..].join(" ")))
+    } else {
+        Err(IrError::Compile("let requires a variable name and expression".into()))
+    }
+}
+
+fn find_first_sample_tex(expr: &studio_lang::Expr, tex_map: &HashMap<String, u32>) -> Option<u32> {
+    use studio_lang::Expr;
+    match expr {
+        Expr::Call(name, args) if name == "sample" && !args.is_empty() => {
+            if let Expr::Ident(id) = &args[0] {
+                return tex_map.get(id).copied();
+            }
+            None
+        }
+        Expr::Call(_, args) => args.iter().find_map(|a| find_first_sample_tex(a, tex_map)),
+        Expr::Binary(_, a, b) => {
+            find_first_sample_tex(a, tex_map).or_else(|| find_first_sample_tex(b, tex_map))
+        }
+        Expr::Unary(_, a) | Expr::Field(a, _) => find_first_sample_tex(a, tex_map),
+        _ => None,
+    }
+}
+
+struct ExpandState<'a> {
+    compiler: &'a mut SceneCompiler,
+    defs: &'a BTreeMap<String, Statement>,
+    materials: &'a mut Vec<MaterialIr>,
+    mat_map: &'a mut HashMap<String, u32>,
+    tex_map: &'a HashMap<String, u32>,
+    meshes: &'a mut Vec<Arc<Mesh>>,
+    mesh_id_map: &'a mut HashMap<usize, u32>,
+    instances: &'a mut Vec<InstanceIr>,
+    lights: &'a mut Vec<LightIr>,
+    camera: &'a mut Option<CameraSpec>,
+    sky: &'a mut SkyIr,
+    timeline: &'a mut TimelineIr,
+    stats: &'a mut CompileStats,
+    stack: Vec<String>,
+    work: usize,
+}
+
+impl<'a> ExpandState<'a> {
+    fn spend(&mut self, amount: usize) -> Result<()> {
+        self.work += amount;
+        if self.work > 300_000 {
+            return Err(IrError::Compile(
+                "scene expansion exceeded work budget; reduce loop counts or mesh resolution".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_mat(&mut self, token: &str, env: &EvalContext) -> Result<u32> {
+        let val = eval_expr(&parse_expr(token)?, env)?;
+        let s = val.as_str()?;
+        if let Some(&id) = self.mat_map.get(s) {
+            return Ok(id);
+        }
+        // Inline hex color material
+        let rgb = hex_to_linear_rgb(s).map_err(studio_lang::LangError::from)?;
+        let key = format!("__hex_{s}");
+        if let Some(&id) = self.mat_map.get(&key) {
+            return Ok(id);
+        }
+        let id = self.materials.len() as u32;
+        self.materials.push(MaterialIr::solid_color(id, key.clone(), rgb));
+        self.mat_map.insert(key, id);
+        Ok(id)
+    }
+
+    fn expand_def(
+        &mut self,
+        name: &str,
+        overrides: &BTreeMap<String, Value>,
+        parent: Mat4,
+        prefix: &str,
+        base_env: &EvalContext,
+    ) -> Result<()> {
+        if self.stack.contains(&name.to_string()) || self.stack.len() >= 24 {
+            return Err(IrError::Compile(format!("cyclic or too-deep placement of '{name}'")));
+        }
+        let stmt = self
+            .defs
+            .get(name)
+            .ok_or_else(|| IrError::Compile(format!("unknown definition '{name}'")))?
+            .clone();
+        let mut env = base_env.clone();
+        if stmt.op == "def" {
+            let (_, header_opts) = stmt.split_fields();
+            for (k, v) in header_opts {
+                let default = eval_expr(&parse_expr(v)?, &env)?;
+                let chosen = overrides.get(k).cloned().unwrap_or(default);
+                env.set(k, chosen);
+            }
+        }
+        self.stack.push(name.to_string());
+        let body = stmt.block_stmts()?.to_vec();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        self.run_block(&body, &mut env, parent, prefix, &mut counts)?;
+        self.stack.pop();
+        Ok(())
+    }
+
+    fn next_path(prefix: &str, counts: &mut HashMap<String, usize>, name: &str) -> String {
+        let c = counts.entry(name.to_string()).or_insert(0);
+        *c += 1;
+        if prefix.is_empty() {
+            format!("{name}:{c}")
+        } else {
+            format!("{prefix}/{name}:{c}")
+        }
+    }
+
+    fn push_instance(&mut self, mesh: Arc<Mesh>, matrix: Mat4, mat_id: u32, path: String) -> Result<()> {
+        if self.instances.len() >= 50_000 {
+            return Err(IrError::Compile("scene exceeded 50,000 parts".into()));
+        }
+        let world_bounds = transform_aabb(mesh.bounds, matrix);
+        let mesh_id = register_mesh(self.meshes, self.mesh_id_map, &mesh);
+        self.instances.push(InstanceIr {
+            mesh_id,
+            mesh,
+            matrix,
+            material_id: mat_id,
+            path,
+            world_bounds,
+        });
+        Ok(())
+    }
+
+    fn run_block(
+        &mut self,
+        stmts: &[Statement],
+        env: &mut EvalContext,
+        parent: Mat4,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+    ) -> Result<()> {
+        let mut prev_if: Option<bool> = None;
+        for stmt in stmts {
+            self.spend(1)?;
+            let op = stmt.op.as_str();
+            if op == "if" || (op == "else" && prev_if.is_some()) {
+                let block = stmt.block_stmts()?.to_vec();
+                if op == "if" {
+                    let cond = eval_num(
+                        stmt.words.first().ok_or_else(|| IrError::Compile("if needs condition".into()))?,
+                        env,
+                    )?;
+                    if cond != 0.0 {
+                        let mut child_env = env.clone();
+                        self.run_block(&block, &mut child_env, parent, prefix, counts)?;
+                        prev_if = Some(true);
+                    } else {
+                        prev_if = Some(false);
+                    }
+                } else if stmt.words.is_empty() {
+                    if prev_if == Some(false) {
+                        let mut child_env = env.clone();
+                        self.run_block(&block, &mut child_env, parent, prefix, counts)?;
+                    }
+                    prev_if = None;
+                } else if stmt.words.first().map(|s| s.as_str()) == Some("if") && stmt.words.len() == 2 {
+                    if prev_if == Some(false) {
+                        let cond = eval_num(&stmt.words[1], env)?;
+                        if cond != 0.0 {
+                            let mut child_env = env.clone();
+                            self.run_block(&block, &mut child_env, parent, prefix, counts)?;
+                            prev_if = Some(true);
+                        }
+                    }
+                } else {
+                    return Err(IrError::Compile("invalid if/else syntax".into()));
+                }
+                continue;
+            }
+            prev_if = None;
+            self.exec_stmt(stmt, env, parent, prefix, counts)?;
+        }
+        Ok(())
+    }
+
+    fn exec_stmt(
+        &mut self,
+        stmt: &Statement,
+        env: &mut EvalContext,
+        parent: Mat4,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+    ) -> Result<()> {
+        let (args, opts) = stmt.split_fields();
+        let op = stmt.op.as_str();
+
+        match op {
+            "let" => {
+                let (var, rhs) = parse_let_or_assign_rhs(&stmt.words)?;
+                let v = eval_expr(&parse_expr(&rhs)?, env)?;
+                env.set(var, v);
+                return Ok(());
+            }
+            "for" => {
+                if args.len() < 2 || args.len() % 2 != 0 {
+                    return Err(IrError::Compile("for requires pairs of `var spec`".into()));
+                }
+                let body = stmt.block_stmts()?.to_vec();
+                self.run_for_pairs(&args, &body, env, parent, prefix, counts)?;
+                return Ok(());
+            }
+            "at" => {
+                let local = parse_transform_mat(&args, &opts, env)?;
+                let body = stmt.block_stmts()?.to_vec();
+                let mut child_env = env.clone();
+                return self.run_block(&body, &mut child_env, parent * local, prefix, counts);
+            }
+            "joint" => {
+                // `joint name px py pz ax ay az angle_expr { ... }`
+                if args.len() != 8 {
+                    return Err(IrError::Compile(
+                        "joint expects: joint name px py pz ax ay az angle { ... }".into(),
+                    ));
+                }
+                let jname = args[0];
+                let pivot = Vec3::new(eval_num(args[1], env)?, eval_num(args[2], env)?, eval_num(args[3], env)?);
+                let axis = Vec3::new(eval_num(args[4], env)?, eval_num(args[5], env)?, eval_num(args[6], env)?)
+                    .normalize_or_zero();
+                let ang = eval_num(args[7], env)?.to_radians();
+                let rot = if axis.length_squared() > 0.5 {
+                    Mat4::from_translation(pivot)
+                        * Mat4::from_axis_angle(axis, ang)
+                        * Mat4::from_translation(-pivot)
+                } else {
+                    Mat4::IDENTITY
+                };
+                let body = stmt.block_stmts()?.to_vec();
+                let path = Self::next_path(prefix, counts, jname);
+                let mut child_env = env.clone();
+                let mut sub_counts = HashMap::new();
+                return self.run_block(&body, &mut child_env, parent * rot, &path, &mut sub_counts);
+            }
+            "camera" if args.len() == 6 || args.len() == 7 => {
+                let eye = [eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?];
+                let target = [eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?];
+                let fov = if args.len() == 7 { eval_num(args[6], env)? } else { 42.0 };
+                *self.camera = Some(CameraSpec { eye, target, fov: fov.clamp(5.0, 150.0) });
+                return Ok(());
+            }
+            "sky" if (1..=3).contains(&args.len()) => {
+                self.sky.color = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
+                if args.len() >= 2 {
+                    self.sky.ambient = eval_num(args[1], env)?.max(0.0);
+                }
+                if args.len() >= 3 {
+                    self.sky.fog = eval_num(args[2], env)?.max(0.0);
+                }
+                if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "studio") {
+                    self.sky.studio_ibl = eval_num(v, env)? != 0.0;
+                }
+                return Ok(());
+            }
+            "sun" if args.len() == 5 => {
+                self.sky.sun_color = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
+                self.sky.sun_strength = eval_num(args[1], env)?.max(0.0);
+                let d = Vec3::new(eval_num(args[2], env)?, eval_num(args[3], env)?, eval_num(args[4], env)?)
+                    .normalize_or_zero();
+                if d.length_squared() < 1e-6 {
+                    return Err(IrError::Compile("sun direction must be nonzero".into()));
+                }
+                self.sky.sun_dir = d.to_array();
+                return Ok(());
+            }
+            "light" if args.len() == 5 || args.len() == 6 => {
+                if self.lights.len() >= 32 {
+                    return Err(IrError::Compile("at most 32 local lights per view".into()));
+                }
+                let col = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
+                let pos = parent.transform_point3(Vec3::new(
+                    eval_num(args[1], env)?,
+                    eval_num(args[2], env)?,
+                    eval_num(args[3], env)?,
+                ));
+                let radius = eval_num(args[4], env)?.max(0.01);
+                let power = if args.len() == 6 { eval_num(args[5], env)?.max(0.0) } else { 3.0 };
+                let cast_shadow = opts
+                    .iter()
+                    .find(|(k, _)| *k == "shadow")
+                    .map(|(_, v)| eval_num(v, env).unwrap_or(1.0) != 0.0)
+                    .unwrap_or(true);
+                self.lights.push(LightIr {
+                    position: pos.to_array(),
+                    color: col,
+                    radius,
+                    power,
+                    cast_shadow,
+                });
+                return Ok(());
+            }
+            "timeline" => {
+                for (k, v) in &opts {
+                    let n = eval_num(v, env)?;
+                    match *k {
+                        "duration" => self.timeline.duration = n.max(0.1),
+                        "fps" => self.timeline.fps = n.clamp(1.0, 60.0),
+                        "loop" => self.timeline.looping = n != 0.0,
+                        _ => {}
+                    }
+                }
+                return Ok(());
+            }
+            // ---- Primitive & Advanced Shapes ----
+            "box" | "ball" | "cyl" | "ring" | "rod" | "beam" | "lathe" | "extrude" | "tube"
+            | "sweep" | "loft" | "sweep_profile" | "surface" | "catenary" | "branch" | "decal" => {
+                if args.is_empty() {
+                    return Err(IrError::Compile(format!("{op} requires a material and geometry args")));
+                }
+                let mat_id = self.resolve_mat(args[0], env)?;
+                let (mesh, local_pose) = self.build_shape(op, &args[1..], &opts, env)?;
+                let path = Self::next_path(prefix, counts, op);
+                return self.push_instance(mesh, parent * local_pose, mat_id, path);
+            }
+            "sdf" => {
+                // `sdf M [res=44] [tx ty tz] [rot/scale] { ... }`
+                if args.is_empty() {
+                    return Err(IrError::Compile("sdf requires a material".into()));
+                }
+                let mat_id = self.resolve_mat(args[0], env)?;
+                let res = opt_num(&opts, "res", 40.0, env)?.round() as usize;
+                let local = parse_transform_mat(&args[1..], &opts, env)?;
+                let body = stmt.block_stmts()?;
+                let node = parse_sdf_block(body, env)?;
+                let cache_key = blake3::hash(format!("sdf:{res}:{node:?}").as_bytes())
+                    .to_hex()
+                    .to_string();
+                let mesh = self
+                    .compiler
+                    .get_or_build_mesh(&cache_key, self.stats, || polygonize_sdf(&node, res))?;
+                let path = Self::next_path(prefix, counts, "sdf");
+                return self.push_instance(mesh, parent * local, mat_id, path);
+            }
+            "subd" => {
+                // `subd M [levels=2] [sharp=70] { v x y z; ...; f i0 i1 i2 i3; ...; crease a b s; }`
+                if args.is_empty() {
+                    return Err(IrError::Compile("subd requires a material".into()));
+                }
+                let mat_id = self.resolve_mat(args[0], env)?;
+                let levels = opt_num(&opts, "levels", 2.0, env)?.round() as usize;
+                let sharp = opt_num(&opts, "sharp", 70.0, env)?;
+                let local = parse_transform_mat(&args[1..], &opts, env)?;
+                let cage = parse_subd_block(stmt.block_stmts()?, env)?;
+                let cache_key = blake3::hash(format!("subd:{levels}:{sharp:.1}:{cage:?}").as_bytes())
+                    .to_hex()
+                    .to_string();
+                let mesh = self.compiler.get_or_build_mesh(&cache_key, self.stats, || {
+                    subdivide_catmull_clark(&cage, levels, sharp)
+                })?;
+                let path = Self::next_path(prefix, counts, "subd");
+                return self.push_instance(mesh, parent * local, mat_id, path);
+            }
+            "shell" => {
+                // `shell thickness { ... }`
+                let thickness = eval_num(
+                    args.first().ok_or_else(|| IrError::Compile("shell requires thickness".into()))?,
+                    env,
+                )?;
+                let sharp = opt_num(&opts, "sharp", 50.0, env)?;
+                let start_idx = self.instances.len();
+                let body = stmt.block_stmts()?.to_vec();
+                let mut child_env = env.clone();
+                self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts)?;
+                let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
+                for inst in produced {
+                    let baked = inst.mesh.transform(inst.matrix);
+                    let key = blake3::hash(
+                        format!("shell:{thickness:.5}:{sharp:.1}:{}:{}", inst.mesh_id, inst.matrix)
+                            .as_bytes(),
+                    )
+                    .to_hex()
+                    .to_string();
+                    let shelled = self
+                        .compiler
+                        .get_or_build_mesh(&key, self.stats, || make_shell(&baked, thickness, sharp))?;
+                    self.push_instance(shelled, parent, inst.material_id, inst.path)?;
+                }
+                return Ok(());
+            }
+            "warp" => {
+                // `warp X Y Z [n=3] { ... }`
+                if args.len() != 3 {
+                    return Err(IrError::Compile("warp requires 3 expressions: X Y Z".into()));
+                }
+                let n = opt_num(&opts, "n", 1.0, env)?.round().clamp(1.0, 12.0) as usize;
+                let ex = parse_expr(args[0])?;
+                let ey = parse_expr(args[1])?;
+                let ez = parse_expr(args[2])?;
+                let start_idx = self.instances.len();
+                let body = stmt.block_stmts()?.to_vec();
+                let mut child_env = env.clone();
+                self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts)?;
+                let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
+                for inst in produced {
+                    let mut m = inst.mesh.transform(inst.matrix);
+                    if n > 1 {
+                        m = m.refine(n)?;
+                    }
+                    let mut new_verts = Vec::with_capacity(m.vertices.len());
+                    for v in &m.vertices {
+                        let mut v_env = env.clone();
+                        v_env.set("x", Value::Num(v.pos[0] as f64));
+                        v_env.set("y", Value::Num(v.pos[1] as f64));
+                        v_env.set("z", Value::Num(v.pos[2] as f64));
+                        let nx = eval_expr(&ex, &v_env)?.as_num()? as f32;
+                        let ny = eval_expr(&ey, &v_env)?.as_num()? as f32;
+                        let nz = eval_expr(&ez, &v_env)?.as_num()? as f32;
+                        new_verts.push(Vertex::new(Vec3::new(nx, ny, nz), Vec3::Y, Vec2::from(v.uv)));
+                    }
+                    let mut warped = Mesh::new(new_verts, m.indices)?.with_split_normals(50.0)?;
+                    bake_ao_and_curvature(&mut warped, self.compiler.bake_ao_rays);
+                    self.push_instance(Arc::new(warped), parent, inst.material_id, inst.path)?;
+                }
+                return Ok(());
+            }
+            "union" | "diff" | "intersect" | "hull" => {
+                let res = opt_num(&opts, "res", 36.0, env)?.round() as usize;
+                let start_idx = self.instances.len();
+                let body = stmt.block_stmts()?.to_vec();
+                let mut child_env = env.clone();
+                self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts)?;
+                let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
+                if produced.len() < 2 {
+                    return Err(IrError::Compile(format!("{op} requires at least 2 solids")));
+                }
+                let mat_id = produced[0].material_id;
+                let mesh = if op == "hull" {
+                    let mut pts = Vec::new();
+                    for inst in &produced {
+                        let m = inst.mesh.transform(inst.matrix);
+                        pts.extend(m.vertices.iter().map(|v| Vec3::from(v.pos)));
+                    }
+                    let mut m = make_convex_hull(&pts)?;
+                    bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                    Arc::new(m)
+                } else {
+                    // Hybrid exact-mesh SDF boolean via BVH signed distance + Surface Nets
+                    let nodes: Vec<SdfNode> = produced
+                        .iter()
+                        .map(|inst| {
+                            let m = inst.mesh.transform(inst.matrix);
+                            let bounds = m.bounds;
+                            let bvh = Bvh::build_from_mesh(&m);
+                            SdfNode::MeshSolid { bvh, bounds }
+                        })
+                        .collect();
+                    let combined = match op {
+                        "union" => SdfNode::Union(nodes),
+                        "intersect" => SdfNode::Intersect(nodes),
+                        "diff" => {
+                            let mut iter = nodes.into_iter();
+                            let first = iter.next().unwrap();
+                            let rest: Vec<_> = iter.collect();
+                            SdfNode::Diff {
+                                a: Box::new(first),
+                                b: Box::new(SdfNode::Union(rest)),
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    let mut m = polygonize_sdf(&combined, res)?;
+                    bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                    Arc::new(m)
+                };
+                let path = Self::next_path(prefix, counts, op);
+                return self.push_instance(mesh, parent, mat_id, path);
+            }
+            "drop" => {
+                // `drop [max_dist=5] { ... }`: build child items, then raycast downward onto prior scene geometry!
+                let max_dist = opt_num(&opts, "max_dist", 10.0, env)?.max(0.05);
+                let collider = build_scene_bvh(self.instances);
+                let start_idx = self.instances.len();
+                let body = stmt.block_stmts()?.to_vec();
+                let mut child_env = env.clone();
+                self.run_block(&body, &mut child_env, parent, prefix, counts)?;
+                if !collider.tris.is_empty() && self.instances.len() > start_idx {
+                    let mut group_bounds = Aabb::empty();
+                    for inst in &self.instances[start_idx..] {
+                        group_bounds.expand_aabb(inst.world_bounds);
+                    }
+                    let c = group_bounds.center();
+                    let ray_orig = Vec3::new(c.x, group_bounds.min.y + 0.05, c.z);
+                    if let Some(hit) = collider.intersect_ray(ray_orig, -Vec3::Y, max_dist) {
+                        let dy = hit.point.y - group_bounds.min.y;
+                        let shift = Mat4::from_translation(Vec3::new(0.0, dy, 0.0));
+                        for inst in &mut self.instances[start_idx..] {
+                            inst.matrix = shift * inst.matrix;
+                            inst.world_bounds = transform_aabb(inst.mesh.bounds, inst.matrix);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            "drape" => {
+                // `drape M x y z w d [nx=16] [nz=16] [pin=none|top|corners|edges] [steps=45]`
+                if args.len() < 6 {
+                    return Err(IrError::Compile("drape expects: drape M x y z w d [options]".into()));
+                }
+                let mat_id = self.resolve_mat(args[0], env)?;
+                let origin = parent.transform_point3(Vec3::new(
+                    eval_num(args[1], env)?,
+                    eval_num(args[2], env)?,
+                    eval_num(args[3], env)?,
+                ));
+                let w = eval_num(args[4], env)?;
+                let d = eval_num(args[5], env)?;
+                let nx = opt_num(&opts, "nx", 16.0, env)?.round() as usize;
+                let nz = opt_num(&opts, "nz", 16.0, env)?.round() as usize;
+                let steps = opt_num(&opts, "steps", 45.0, env)?.round() as usize;
+                let pin = opts
+                    .iter()
+                    .find(|(k, _)| *k == "pin")
+                    .map(|(_, v)| *v)
+                    .unwrap_or("none");
+                let collider = build_scene_bvh(self.instances);
+                let mut m = drape_cloth(
+                    w,
+                    d,
+                    origin,
+                    nx,
+                    nz,
+                    pin,
+                    steps,
+                    if collider.tris.is_empty() { None } else { Some(&collider) },
+                )?;
+                bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                let path = Self::next_path(prefix, counts, "drape");
+                return self.push_instance(Arc::new(m), Mat4::IDENTITY, mat_id, path);
+            }
+            "scatter" => {
+                // `scatter target_prefix [count=32] [min_dist=0.1] [slope_max=45] [align=normal|up] [smin=0.8] [smax=1.2] [seed=1] { ... }`
+                let target_prefix = args
+                    .first()
+                    .ok_or_else(|| IrError::Compile("scatter requires target part name/prefix".into()))?;
+                let count = opt_num(&opts, "count", 24.0, env)?.round().clamp(1.0, 2000.0) as usize;
+                let min_dist = opt_num(&opts, "min_dist", 0.0, env)?.max(0.0);
+                let slope_max = opt_num(&opts, "slope_max", 45.0, env)?;
+                let smin = opt_num(&opts, "smin", 0.85, env)?;
+                let smax = opt_num(&opts, "smax", 1.15, env)?;
+                let seed = opt_num(&opts, "seed", 1.0, env)?.round() as u64;
+                let align_normal = opts
+                    .iter()
+                    .find(|(k, _)| *k == "align")
+                    .map(|(_, v)| *v == "normal")
+                    .unwrap_or(false);
+
+                // Collect matching target instances placed earlier in this scope/scene
+                let matching: Vec<(Arc<Mesh>, Mat4)> = self
+                    .instances
+                    .iter()
+                    .filter(|inst| {
+                        inst.path == *target_prefix
+                            || inst.path.starts_with(&format!("{target_prefix}:"))
+                            || inst.path.starts_with(&format!("{target_prefix}/"))
+                            || inst.path.contains(&format!("/{target_prefix}:"))
+                    })
+                    .map(|inst| (Arc::clone(&inst.mesh), inst.matrix))
+                    .collect();
+                if matching.is_empty() {
+                    return Err(IrError::Compile(format!(
+                        "scatter target '{target_prefix}' matched no previously placed geometry"
+                    )));
+                }
+                let merged_target = if matching.len() == 1 {
+                    matching[0].0.transform(matching[0].1)
+                } else {
+                    let parts: Vec<Mesh> = matching.iter().map(|(m, mat)| m.transform(*mat)).collect();
+                    Mesh::merge(&parts)?
+                };
+                let samples = scatter_on_mesh(
+                    &merged_target,
+                    Mat4::IDENTITY,
+                    count,
+                    min_dist,
+                    slope_max,
+                    smin,
+                    smax,
+                    seed,
+                );
+                let body = stmt.block_stmts()?.to_vec();
+                let scatter_path = Self::next_path(prefix, counts, "scatter");
+                let mut sub_counts = HashMap::new();
+                for sample in samples {
+                    let mut child_env = env.clone();
+                    child_env.set("i", Value::Num(sample.index as f64));
+                    child_env.set("sx_pos", Value::Num(sample.pos.x as f64));
+                    child_env.set("sy_pos", Value::Num(sample.pos.y as f64));
+                    child_env.set("sz_pos", Value::Num(sample.pos.z as f64));
+                    let m = sample.matrix(align_normal);
+                    self.run_block(&body, &mut child_env, m, &scatter_path, &mut sub_counts)?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        // Otherwise check if `op` is a `def` placement!
+        if let Some(def_stmt) = self.defs.get(op) {
+            if def_stmt.op == "def" {
+                let local = parse_transform_mat(&args, &opts, env)?;
+                let mut overrides = BTreeMap::new();
+                for (k, v) in &opts {
+                    if !matches!(*k, "s" | "sx" | "sy" | "sz" | "rx" | "ry" | "rz") {
+                        overrides.insert(k.to_string(), eval_expr(&parse_expr(v)?, env)?);
+                    }
+                }
+                let path = Self::next_path(prefix, counts, op);
+                return self.expand_def(op, &overrides, parent * local, &path, env);
+            }
+        }
+
+        Err(IrError::Compile(format!(
+            "line {}: unknown statement or invalid arguments for '{op}'",
+            stmt.span.line
+        )))
+    }
+
+    fn run_for_pairs(
+        &mut self,
+        pairs: &[&str],
+        body: &[Statement],
+        env: &mut EvalContext,
+        parent: Mat4,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+    ) -> Result<()> {
+        let var = pairs[0];
+        let spec = pairs[1];
+        let rest = &pairs[2..];
+        let seq: Vec<Value> = if spec.contains(',') {
+            spec.split(',')
+                .map(|item| eval_expr(&parse_expr(item)?, env))
+                .collect::<studio_lang::Result<_>>()?
+        } else {
+            let n = eval_num(spec, env)?.round() as i32;
+            if !(0..=10_000).contains(&n) {
+                return Err(IrError::Compile("for loop count must be 0..10000".into()));
+            }
+            (0..n).map(|i| Value::Num(i as f64)).collect()
+        };
+        for val in seq {
+            self.spend(1)?;
+            let mut child_env = env.clone();
+            child_env.set(var, val);
+            if rest.is_empty() {
+                self.run_block(body, &mut child_env, parent, prefix, counts)?;
+            } else {
+                self.run_for_pairs(rest, body, &mut child_env, parent, prefix, counts)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn build_shape(
+        &mut self,
+        op: &str,
+        args: &[&str],
+        opts: &[(&str, &str)],
+        env: &EvalContext,
+    ) -> Result<(Arc<Mesh>, Mat4)> {
+        let rot_scale = parse_rot_scale(opts, env)?;
+        let sharp = opt_num(opts, "sharp", 50.0, env)?;
+        let default_n = match op {
+            "tube" | "sweep" | "catenary" => 12.0,
+            "rod" => 16.0,
+            "lathe" | "ring" => 36.0,
+            _ => 24.0,
+        };
+        let n = opt_num(opts, "n", default_n, env)?.round().clamp(3.0, 96.0) as usize;
+        let bevel = opt_num(opts, "bevel", 0.0, env)?.max(0.0);
+
+        match op {
+            "box" if args.len() == 6 => {
+                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                let (w, h, d) = (eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?);
+                let b_segs = opt_num(opts, "bevel_segs", 3.0, env)?.round() as usize;
+                let key = format!("box:{w:.5}:{h:.5}:{d:.5}:{bevel:.5}:{b_segs}:{sharp:.1}");
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    make_box(w, h, d, bevel, b_segs, sharp)
+                })?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            "decal" if args.len() == 5 => {
+                // `decal M x y z w h [rx= ry= rz=]` — thin surface-hugging card with exact 0..1 UVs
+                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                let (w, h) = (eval_num(args[3], env)?, eval_num(args[4], env)?);
+                let key = format!("decal:{w:.5}:{h:.5}");
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    let hw = w * 0.5;
+                    let hh = h * 0.5;
+                    let verts = vec![
+                        Vertex::new(Vec3::new(-hw, -hh, 0.0), Vec3::Z, Vec2::new(0.0, 1.0)),
+                        Vertex::new(Vec3::new(hw, -hh, 0.0), Vec3::Z, Vec2::new(1.0, 1.0)),
+                        Vertex::new(Vec3::new(hw, hh, 0.0), Vec3::Z, Vec2::new(1.0, 0.0)),
+                        Vertex::new(Vec3::new(-hw, hh, 0.0), Vec3::Z, Vec2::new(0.0, 0.0)),
+                    ];
+                    Mesh::new(verts, vec![0, 1, 2, 0, 2, 3])
+                })?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            "ball" if args.len() == 4 || args.len() == 6 => {
+                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                let rx = eval_num(args[3], env)?;
+                let (ry, rz) = if args.len() == 6 {
+                    (eval_num(args[4], env)?, eval_num(args[5], env)?)
+                } else {
+                    (rx, rx)
+                };
+                let key = format!("ball:{rx:.5}:{ry:.5}:{rz:.5}:{n}");
+                let mesh = self
+                    .compiler
+                    .get_or_build_mesh(&key, self.stats, || make_ball(rx, ry, rz, n))?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            "cyl" if args.len() == 5 || args.len() == 6 => {
+                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                let r = eval_num(args[3], env)?;
+                let h = eval_num(args[4], env)?;
+                let top = if args.len() == 6 { eval_num(args[5], env)? } else { r };
+                let key = format!("cyl:{r:.5}:{h:.5}:{top:.5}:{bevel:.5}:{n}:{sharp:.1}");
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    make_cyl(r, h, top, bevel, n, sharp)
+                })?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            "ring" if args.len() == 5 => {
+                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                let major = eval_num(args[3], env)?;
+                let minor = eval_num(args[4], env)?;
+                let key = format!("ring:{major:.5}:{minor:.5}:{n}");
+                let mesh = self
+                    .compiler
+                    .get_or_build_mesh(&key, self.stats, || make_ring(major, minor, n))?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            "rod" | "beam" if args.len() == 7 || args.len() == 8 => {
+                let a = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                let b = Vec3::new(eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?);
+                let (frame, len) = endpoint_frame(a, b)?;
+                let r = eval_num(args[6], env)?;
+                let r2 = if args.len() == 8 { eval_num(args[7], env)? } else { r };
+                let mesh = if op == "rod" {
+                    let key = format!("cyl:{r:.5}:{len:.5}:{r2:.5}:{bevel:.5}:{n}:{sharp:.1}");
+                    self.compiler.get_or_build_mesh(&key, self.stats, || {
+                        make_cyl(r, len, r2, bevel, n, sharp)
+                    })?
+                } else {
+                    let key = format!("box:{r:.5}:{len:.5}:{r2:.5}:{bevel:.5}:2:{sharp:.1}");
+                    self.compiler.get_or_build_mesh(&key, self.stats, || {
+                        make_box(r, len, r2, bevel, 2, sharp)
+                    })?
+                };
+                Ok((mesh, frame * rot_scale))
+            }
+            "lathe" if args.len() >= 2 => {
+                let pts = parse_vec2_list(args, env)?;
+                let key = blake3::hash(format!("lathe:{n}:{sharp:.1}:{pts:?}").as_bytes())
+                    .to_hex()
+                    .to_string();
+                let mesh = self
+                    .compiler
+                    .get_or_build_mesh(&key, self.stats, || make_lathe(&pts, n, sharp))?;
+                Ok((mesh, rot_scale))
+            }
+            "extrude" if args.len() >= 4 => {
+                let depth = eval_num(args[0], env)?;
+                let twist = opt_num(opts, "twist", 0.0, env)?;
+                let top = opt_num(opts, "top", 1.0, env)?;
+                let pts = parse_vec2_list(&args[1..], env)?;
+                let key = blake3::hash(
+                    format!("extrude:{depth:.5}:{bevel:.5}:{twist:.3}:{top:.4}:{n}:{sharp:.1}:{pts:?}")
+                        .as_bytes(),
+                )
+                .to_hex()
+                .to_string();
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    make_extrude(&pts, depth, bevel, twist, top, n, sharp)
+                })?;
+                Ok((mesh, rot_scale))
+            }
+            "tube" if args.len() >= 3 => {
+                let radius = eval_num(args[0], env)?;
+                let ctrl = parse_vec3_list(&args[1..], env)?;
+                let key = blake3::hash(format!("tube:{radius:.5}:{n}:{sharp:.1}:{ctrl:?}").as_bytes())
+                    .to_hex()
+                    .to_string();
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    let path = catmull_rom_path(&ctrl, 6)?;
+                    let prof = circle_profile(radius, n);
+                    let scales = vec![1.0; path.len()];
+                    let twists = vec![0.0; path.len()];
+                    sweep_profile_along_path(&path, &prof, &scales, &twists, true, sharp)
+                })?;
+                Ok((mesh, rot_scale))
+            }
+            "sweep" if args.len() == 5 => {
+                let count = eval_num(args[0], env)?.round().clamp(2.0, 256.0) as usize;
+                let er = parse_expr(args[1])?;
+                let ex = parse_expr(args[2])?;
+                let ey = parse_expr(args[3])?;
+                let ez = parse_expr(args[4])?;
+                let mut path = Vec::with_capacity(count + 1);
+                let mut radii = Vec::with_capacity(count + 1);
+                for i in 0..=count {
+                    let u = i as f64 / count as f64;
+                    let mut u_env = env.clone();
+                    u_env.set("u", Value::Num(u));
+                    radii.push(eval_expr(&er, &u_env)?.as_num()? as f32);
+                    path.push(Vec3::new(
+                        eval_expr(&ex, &u_env)?.as_num()? as f32,
+                        eval_expr(&ey, &u_env)?.as_num()? as f32,
+                        eval_expr(&ez, &u_env)?.as_num()? as f32,
+                    ));
+                }
+                let key = blake3::hash(format!("sweep:{n}:{sharp:.1}:{path:?}:{radii:?}").as_bytes())
+                    .to_hex()
+                    .to_string();
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    let prof = circle_profile(1.0, n);
+                    let twists = vec![0.0; path.len()];
+                    sweep_profile_along_path(&path, &prof, &radii, &twists, true, sharp)
+                })?;
+                Ok((mesh, rot_scale))
+            }
+            "loft" | "sweep_profile" => {
+                // `loft x,y x,y ... : x,y,z x,y,z ... [twist=0] [top=1]`
+                let colon = args
+                    .iter()
+                    .position(|&a| a == ":")
+                    .ok_or_else(|| IrError::Compile("loft requires `:` separating 2D profile from 3D path".into()))?;
+                let prof = parse_vec2_list(&args[..colon], env)?;
+                let ctrl = parse_vec3_list(&args[colon + 1..], env)?;
+                let twist_deg = opt_num(opts, "twist", 0.0, env)?;
+                let top = opt_num(opts, "top", 1.0, env)?;
+                let key = blake3::hash(
+                    format!("loft:{twist_deg:.3}:{top:.4}:{sharp:.1}:{prof:?}:{ctrl:?}").as_bytes(),
+                )
+                .to_hex()
+                .to_string();
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    let path = catmull_rom_path(&ctrl, 6)?;
+                    let m = path.len();
+                    let scales: Vec<f32> = (0..m)
+                        .map(|i| 1.0 + (top - 1.0) * (i as f32 / (m - 1) as f32))
+                        .collect();
+                    let twists: Vec<f32> = (0..m)
+                        .map(|i| (twist_deg * (i as f32 / (m - 1) as f32)).to_radians())
+                        .collect();
+                    sweep_profile_along_path(&path, &prof, &scales, &twists, true, sharp)
+                })?;
+                Ok((mesh, rot_scale))
+            }
+            "surface" if args.len() == 5 => {
+                let nu = eval_num(args[0], env)?.round().clamp(2.0, 128.0) as usize;
+                let nv = eval_num(args[1], env)?.round().clamp(2.0, 128.0) as usize;
+                let ex = parse_expr(args[2])?;
+                let ey = parse_expr(args[3])?;
+                let ez = parse_expr(args[4])?;
+                let mut grid = Vec::with_capacity((nu + 1) * (nv + 1));
+                for iv in 0..=nv {
+                    let v = iv as f64 / nv as f64;
+                    for iu in 0..=nu {
+                        let u = iu as f64 / nu as f64;
+                        let mut uv_env = env.clone();
+                        uv_env.set("u", Value::Num(u));
+                        uv_env.set("v", Value::Num(v));
+                        let p = Vec3::new(
+                            eval_expr(&ex, &uv_env)?.as_num()? as f32,
+                            eval_expr(&ey, &uv_env)?.as_num()? as f32,
+                            eval_expr(&ez, &uv_env)?.as_num()? as f32,
+                        );
+                        grid.push((p, Vec2::new(u as f32, v as f32)));
+                    }
+                }
+                let key = blake3::hash(format!("surface:{nu}:{nv}:{grid:?}").as_bytes())
+                    .to_hex()
+                    .to_string();
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    let verts: Vec<Vertex> = grid
+                        .iter()
+                        .map(|&(p, uv)| Vertex::new(p, Vec3::Y, uv))
+                        .collect();
+                    let stride = (nu + 1) as u32;
+                    let mut indices = Vec::with_capacity(nu * nv * 6);
+                    for iv in 0..nv as u32 {
+                        for iu in 0..nu as u32 {
+                            let a = iv * stride + iu;
+                            let b = a + 1;
+                            let c = a + stride;
+                            let d = c + 1;
+                            indices.extend_from_slice(&[a, c, b, b, c, d]);
+                        }
+                    }
+                    Mesh::new(verts, indices)?.with_split_normals(85.0)
+                })?;
+                Ok((mesh, rot_scale))
+            }
+            "catenary" if args.len() == 8 => {
+                // `catenary M r ax ay az bx by bz sag`
+                let r = eval_num(args[0], env)?;
+                let a = Vec3::new(eval_num(args[1], env)?, eval_num(args[2], env)?, eval_num(args[3], env)?);
+                let b = Vec3::new(eval_num(args[4], env)?, eval_num(args[5], env)?, eval_num(args[6], env)?);
+                let sag = eval_num(args[7], env)?;
+                let segs = opt_num(opts, "segs", 20.0, env)?.round() as usize;
+                let key = format!("cat:{a:?}:{b:?}:{r:.5}:{sag:.5}:{segs}:{n}");
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    make_catenary(a, b, r, sag, segs, n)
+                })?;
+                Ok((mesh, rot_scale))
+            }
+            "branch" if args.len() >= 2 => {
+                // `branch M height base_radius [depth=4] [spread=36] [seed=1]`
+                let height = eval_num(args[0], env)?;
+                let r = eval_num(args[1], env)?;
+                let depth = opt_num(opts, "depth", 4.0, env)?.round() as usize;
+                let spread = opt_num(opts, "spread", 36.0, env)?;
+                let seed = opt_num(opts, "seed", 1.0, env)?.round() as u32;
+                let pos = if args.len() >= 5 {
+                    Vec3::new(eval_num(args[2], env)?, eval_num(args[3], env)?, eval_num(args[4], env)?)
+                } else {
+                    Vec3::ZERO
+                };
+                let key = format!("branch:{height:.4}:{r:.4}:{depth}:{spread:.2}:{seed}");
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    make_branch_tree(height, r, depth, spread, seed)
+                })?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            _ => Err(IrError::Compile(format!(
+                "invalid arguments for shape '{op}' (got {} args)",
+                args.len()
+            ))),
+        }
+    }
+}
+
+fn eval_num(s: &str, env: &EvalContext) -> Result<f32> {
+    Ok(eval_expr(&parse_expr(s)?, env)?.as_num()? as f32)
+}
+
+fn opt_num(opts: &[(&str, &str)], key: &str, default: f32, env: &EvalContext) -> Result<f32> {
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == key) {
+        eval_num(v, env)
+    } else {
+        Ok(default)
+    }
+}
+
+fn parse_rot_scale(opts: &[(&str, &str)], env: &EvalContext) -> Result<Mat4> {
+    let s = opt_num(opts, "s", 1.0, env)?;
+    let sx = s * opt_num(opts, "sx", 1.0, env)?;
+    let sy = s * opt_num(opts, "sy", 1.0, env)?;
+    let sz = s * opt_num(opts, "sz", 1.0, env)?;
+    let rx = opt_num(opts, "rx", 0.0, env)?.to_radians();
+    let ry = opt_num(opts, "ry", 0.0, env)?.to_radians();
+    let rz = opt_num(opts, "rz", 0.0, env)?.to_radians();
+    let rot = Mat4::from_rotation_y(ry) * Mat4::from_rotation_x(rx) * Mat4::from_rotation_z(rz);
+    Ok(rot * Mat4::from_scale(Vec3::new(sx, sy, sz)))
+}
+
+fn parse_transform_mat(args: &[&str], opts: &[(&str, &str)], env: &EvalContext) -> Result<Mat4> {
+    let trans = if args.len() == 3 {
+        Mat4::from_translation(Vec3::new(
+            eval_num(args[0], env)?,
+            eval_num(args[1], env)?,
+            eval_num(args[2], env)?,
+        ))
+    } else if args.is_empty() {
+        Mat4::IDENTITY
+    } else {
+        return Err(IrError::Compile(format!(
+            "expected 0 or 3 position coordinates, got {}",
+            args.len()
+        )));
+    };
+    Ok(trans * parse_rot_scale(opts, env)?)
+}
+
+fn parse_vec2_list(words: &[&str], env: &EvalContext) -> Result<Vec<Vec2>> {
+    let mut out = Vec::with_capacity(words.len());
+    for w in words {
+        let parts: Vec<&str> = w.split(',').collect();
+        if parts.len() != 2 {
+            return Err(IrError::Compile(format!("expected x,y coordinate pair, got '{w}'")));
+        }
+        out.push(Vec2::new(eval_num(parts[0], env)?, eval_num(parts[1], env)?));
+    }
+    Ok(out)
+}
+
+fn parse_vec3_list(words: &[&str], env: &EvalContext) -> Result<Vec<Vec3>> {
+    let mut out = Vec::with_capacity(words.len());
+    for w in words {
+        let parts: Vec<&str> = w.split(',').collect();
+        if parts.len() != 3 {
+            return Err(IrError::Compile(format!("expected x,y,z triple, got '{w}'")));
+        }
+        out.push(Vec3::new(
+            eval_num(parts[0], env)?,
+            eval_num(parts[1], env)?,
+            eval_num(parts[2], env)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_sdf_block(stmts: &[Statement], env: &EvalContext) -> Result<SdfNode> {
+    let mut children = Vec::new();
+    for s in stmts {
+        children.push(parse_sdf_stmt(s, env)?);
+    }
+    if children.is_empty() {
+        return Err(IrError::Compile("sdf block must contain at least one primitive".into()));
+    }
+    if children.len() == 1 {
+        Ok(children.pop().unwrap())
+    } else {
+        Ok(SdfNode::Union(children))
+    }
+}
+
+fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
+    let (args, opts) = stmt.split_fields();
+    let op = stmt.op.as_str();
+    let base = match op {
+        "ball" if args.len() == 4 || args.len() == 6 => {
+            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            let rx = eval_num(args[3], env)?;
+            let radii = if args.len() == 6 {
+                Vec3::new(rx, eval_num(args[4], env)?, eval_num(args[5], env)?)
+            } else {
+                Vec3::splat(rx)
+            };
+            SdfNode::Ball { center: c, radii }
+        }
+        "box" if args.len() == 6 => {
+            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            let half = Vec3::new(eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?) * 0.5;
+            let round = opt_num(&opts, "bevel", opt_num(&opts, "r", 0.0, env)?, env)?;
+            SdfNode::Box { center: c, half, round }
+        }
+        "capsule" if args.len() == 7 => {
+            let a = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            let b = Vec3::new(eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?);
+            let r = eval_num(args[6], env)?;
+            SdfNode::Capsule { a, b, r }
+        }
+        "torus" | "ring" if args.len() == 5 => {
+            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            SdfNode::Torus {
+                center: c,
+                major: eval_num(args[3], env)?,
+                minor: eval_num(args[4], env)?,
+            }
+        }
+        "cyl" if args.len() == 5 => {
+            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            SdfNode::Cylinder {
+                center: c,
+                radius: eval_num(args[3], env)?,
+                half_h: eval_num(args[4], env)? * 0.5,
+                round: opt_num(&opts, "bevel", 0.0, env)?,
+            }
+        }
+        "cone" if args.len() == 6 => {
+            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            SdfNode::Cone {
+                center: c,
+                r_bot: eval_num(args[3], env)?,
+                r_top: eval_num(args[4], env)?,
+                half_h: eval_num(args[5], env)? * 0.5,
+            }
+        }
+        "union" => {
+            let kids = stmt
+                .block_stmts()?
+                .iter()
+                .map(|s| parse_sdf_stmt(s, env))
+                .collect::<Result<Vec<_>>>()?;
+            SdfNode::Union(kids)
+        }
+        "smin" | "smooth_union" => {
+            let k = eval_num(args.first().copied().unwrap_or("0.05"), env)?;
+            let kids = stmt
+                .block_stmts()?
+                .iter()
+                .map(|s| parse_sdf_stmt(s, env))
+                .collect::<Result<Vec<_>>>()?;
+            SdfNode::SmoothUnion { k, children: kids }
+        }
+        "diff" | "sdiff" => {
+            let k = if op == "sdiff" {
+                eval_num(args.first().copied().unwrap_or("0.03"), env)?
+            } else {
+                0.0
+            };
+            let mut kids = stmt
+                .block_stmts()?
+                .iter()
+                .map(|s| parse_sdf_stmt(s, env))
+                .collect::<Result<Vec<_>>>()?;
+            if kids.len() < 2 {
+                return Err(IrError::Compile(format!("sdf {op} needs >= 2 children")));
+            }
+            let first = kids.remove(0);
+            let sub = if kids.len() == 1 {
+                kids.pop().unwrap()
+            } else {
+                SdfNode::Union(kids)
+            };
+            if k > 0.0 {
+                SdfNode::SmoothDiff {
+                    k,
+                    a: Box::new(first),
+                    b: Box::new(sub),
+                }
+            } else {
+                SdfNode::Diff {
+                    a: Box::new(first),
+                    b: Box::new(sub),
+                }
+            }
+        }
+        "intersect" | "sinter" => {
+            let kids = stmt
+                .block_stmts()?
+                .iter()
+                .map(|s| parse_sdf_stmt(s, env))
+                .collect::<Result<Vec<_>>>()?;
+            if op == "sinter" {
+                let k = eval_num(args.first().copied().unwrap_or("0.03"), env)?;
+                SdfNode::SmoothIntersect { k, children: kids }
+            } else {
+                SdfNode::Intersect(kids)
+            }
+        }
+        "round" => {
+            let r = eval_num(args.first().ok_or_else(|| IrError::Compile("sdf round needs radius".into()))?, env)?;
+            SdfNode::Round {
+                radius: r,
+                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
+            }
+        }
+        "onion" => {
+            let t = eval_num(args.first().ok_or_else(|| IrError::Compile("sdf onion needs thickness".into()))?, env)?;
+            SdfNode::Onion {
+                thickness: t,
+                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
+            }
+        }
+        "mirror" => {
+            let spec = args.first().copied().unwrap_or("x");
+            let axes = [spec.contains('x'), spec.contains('y'), spec.contains('z')];
+            SdfNode::Mirror {
+                axes,
+                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
+            }
+        }
+        "displace" => {
+            // `displace fbm|ridged|voronoi|noise freq amp { ... }`
+            if args.len() != 3 {
+                return Err(IrError::Compile(
+                    "sdf displace expects: displace fbm|ridged|voronoi|noise freq amp { ... }".into(),
+                ));
+            }
+            let kind = match args[0] {
+                "fbm" => NoiseKind::Fbm,
+                "ridged" => NoiseKind::Ridged,
+                "voronoi" => NoiseKind::Voronoi,
+                "noise" => NoiseKind::Noise,
+                other => return Err(IrError::Compile(format!("unknown displace noise '{other}'"))),
+            };
+            SdfNode::Displace {
+                kind,
+                freq: eval_num(args[1], env)?,
+                amp: eval_num(args[2], env)?,
+                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
+            }
+        }
+        other => return Err(IrError::Compile(format!("unknown sdf op '{other}'"))),
+    };
+
+    // Optional transform wrapper on any SDF node
+    let has_rot_scale = opts
+        .iter()
+        .any(|(k, _)| matches!(*k, "rx" | "ry" | "rz" | "s"));
+    if has_rot_scale {
+        let s = opt_num(&opts, "s", 1.0, env)?.abs().max(1e-4);
+        let rx = opt_num(&opts, "rx", 0.0, env)?.to_radians();
+        let ry = opt_num(&opts, "ry", 0.0, env)?.to_radians();
+        let rz = opt_num(&opts, "rz", 0.0, env)?.to_radians();
+        let m = Mat4::from_rotation_y(ry) * Mat4::from_rotation_x(rx) * Mat4::from_rotation_z(rz)
+            * Mat4::from_scale(Vec3::splat(s));
+        Ok(SdfNode::Transform {
+            inv: m.inverse(),
+            scale: s,
+            child: Box::new(base),
+        })
+    } else {
+        Ok(base)
+    }
+}
+
+fn parse_subd_block(stmts: &[Statement], env: &EvalContext) -> Result<ControlCage> {
+    let mut positions = Vec::new();
+    let mut faces = Vec::new();
+    let mut creases = BTreeMap::new();
+    for s in stmts {
+        let (args, _) = s.split_fields();
+        match s.op.as_str() {
+            "v" if args.len() == 3 => {
+                positions.push(Vec3::new(
+                    eval_num(args[0], env)?,
+                    eval_num(args[1], env)?,
+                    eval_num(args[2], env)?,
+                ));
+            }
+            "f" if args.len() >= 3 => {
+                let mut face = Vec::with_capacity(args.len());
+                for a in args {
+                    face.push(eval_num(a, env)?.round() as usize);
+                }
+                faces.push(face);
+            }
+            "crease" if args.len() == 3 => {
+                let a = eval_num(args[0], env)?.round() as usize;
+                let b = eval_num(args[1], env)?.round() as usize;
+                let sh = eval_num(args[2], env)?;
+                let key = if a < b { (a, b) } else { (b, a) };
+                creases.insert(key, sh);
+            }
+            other => {
+                return Err(IrError::Compile(format!(
+                    "subd expects `v x y z`, `f i0 i1 ...`, or `crease a b s`; got '{other}'"
+                )))
+            }
+        }
+    }
+    Ok(ControlCage {
+        positions,
+        faces,
+        creases,
+    })
+}
+
+fn transform_aabb(aabb: Aabb, mat: Mat4) -> Aabb {
+    let mut out = Aabb::empty();
+    for x in [aabb.min.x, aabb.max.x] {
+        for y in [aabb.min.y, aabb.max.y] {
+            for z in [aabb.min.z, aabb.max.z] {
+                out.expand_point(mat.transform_point3(Vec3::new(x, y, z)));
+            }
+        }
+    }
+    out
+}
+
+fn build_scene_bvh(instances: &[InstanceIr]) -> Bvh {
+    let mut tris = Vec::new();
+    for (idx, inst) in instances.iter().enumerate() {
+        let nmat = inst.matrix.inverse().transpose();
+        for (ti, tri) in inst.mesh.indices.chunks_exact(3).enumerate() {
+            let va = inst.mesh.vertices[tri[0] as usize];
+            let vb = inst.mesh.vertices[tri[1] as usize];
+            let vc = inst.mesh.vertices[tri[2] as usize];
+            tris.push(BvhTri {
+                v0: inst.matrix.transform_point3(Vec3::from(va.pos)),
+                v1: inst.matrix.transform_point3(Vec3::from(vb.pos)),
+                v2: inst.matrix.transform_point3(Vec3::from(vc.pos)),
+                n0: nmat.transform_vector3(Vec3::from(va.normal)).normalize_or_zero(),
+                n1: nmat.transform_vector3(Vec3::from(vb.normal)).normalize_or_zero(),
+                n2: nmat.transform_vector3(Vec3::from(vc.normal)).normalize_or_zero(),
+                item_index: idx as u32,
+                tri_index: ti as u32,
+            });
+        }
+    }
+    Bvh::build(tris)
+}

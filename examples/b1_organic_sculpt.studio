@@ -1,0 +1,123 @@
+// Benchmark B1: Hero Organic Sculpt (SDF Smooth Booleans + Catmull-Clark SubD + Curvature/AO Patina + Studio IBL)
+
+mat marble {
+  let vein = smooth(0.45, 0.88, ridged(wx*5.2 + fbm(wx*3, wy*3, wz*3)*0.6, wy*4.0, wz*5.2))
+  color = mix(#ece7de, #7b7a78, vein * 0.45)
+  rough = clamp(0.16 + vein * 0.14, 0.12, 0.45)
+  coat = 0.55
+  coat_rough = 0.08
+}
+
+mat aged_bronze {
+  let pat = smooth(0.38, 0.76, fbm(wx*8, wy*8, wz*8) * 0.5 + 0.5)
+  let cavity = clamp(1 - ao, 0, 1)
+  let edge = smooth(0.12, 0.58, curv)
+  let base = mix(#5c4328, #2f6c60, clamp(pat * 0.7 + cavity * 0.65, 0, 1))
+  color = mix(base, #d8ae5b, edge * 0.75)
+  rough = clamp(0.24 + pat * 0.36 + cavity * 0.25 - edge * 0.16, 0.14, 0.90)
+  metal = clamp(0.90 - cavity * 0.50, 0.18, 0.96)
+  bump = fbm(wx*22, wy*22, wz*22) * 0.35
+}
+
+mat gilded_gold #e0b44e rough=0.20 metal=0.96
+mat pedestal_slate #242830 rough=0.68 metal=0.05
+
+def marble_plinth {
+  box pedestal_slate 0 0.04 0 0.62 0.08 0.62 bevel=0.012
+  lathe marble 0,0.08 0.24,0.08 0.24,0.12 0.21,0.14 0.17,0.18 0.16,0.44 0.18,0.48 0.22,0.51 0.22,0.55 0,0.55 n=48
+  ring gilded_gold 0 0.55 0 0.20 0.012 n=48
+  ring gilded_gold 0 0.125 0 0.225 0.009 n=48
+}
+
+def guardian_crest {
+  // Catmull-Clark SubD sculpted sweeping organic shell/wings with creased dorsal ridge
+  subd aged_bronze levels=2 sharp=68 0 0.82 -0.06 {
+    v -0.26 0.18 -0.08
+    v  0.00 0.24  0.05
+    v  0.26 0.18 -0.08
+    v -0.34 -0.02 -0.05
+    v  0.00 0.02  0.08
+    v  0.34 -0.02 -0.05
+    v -0.18 -0.20 -0.02
+    v  0.00 -0.18  0.05
+    v  0.18 -0.20 -0.02
+    v -0.24 0.16 -0.14
+    v  0.00 0.22 -0.04
+    v  0.24 0.16 -0.14
+    v -0.30 -0.02 -0.12
+    v  0.00 0.00 -0.03
+    v  0.30 -0.02 -0.12
+    v -0.16 -0.18 -0.09
+    v  0.00 -0.16 -0.03
+    v  0.16 -0.18 -0.09
+    f 0 1 4 3
+    f 1 2 5 4
+    f 3 4 7 6
+    f 4 5 8 7
+    f 10 9 12 13
+    f 11 10 13 14
+    f 13 12 15 16
+    f 14 13 16 17
+    f 0 9 10 1
+    f 1 10 11 2
+    f 2 11 14 5
+    f 5 14 17 8
+    f 8 17 16 7
+    f 7 16 15 6
+    f 6 15 12 3
+    f 3 12 9 0
+    crease 0 1 2.0
+    crease 1 2 2.0
+    crease 1 4 2.5
+  }
+}
+
+def organic_bust {
+  // Smooth organic SDF sculpt with symmetry, carved orbital hollows, and organic surface displacement
+  sdf aged_bronze res=44 0 0.89 0 {
+    sdiff 0.015 {
+      displace fbm 9.0 0.0045 {
+        smin 0.065 {
+          // Torso & shoulders
+          ball 0 -0.24 0 0.19 0.14 0.13
+          capsule -0.16 -0.19 -0.01 0.16 -0.19 -0.01 0.085
+          // Neck & noble head
+          capsule 0 -0.18 0 0 0.02 0.01 0.062
+          ball 0 0.12 0.02 0.115 0.145 0.125
+          // Brow ridge & nose bridge
+          capsule -0.06 0.15 0.105 0.06 0.15 0.105 0.028
+          capsule 0 0.15 0.115 0 0.08 0.138 0.022
+          // Sweeping twin horns mirrored in X
+          mirror x {
+            capsule 0.07 0.21 0.01 0.18 0.30 -0.04 0.032
+            capsule 0.18 0.30 -0.04 0.22 0.42 -0.01 0.018
+            ball 0.10 0.10 0.08 0.036
+          }
+        }
+      }
+      // Carved eye sockets & collar recess
+      mirror x {
+        ball 0.046 0.125 0.118 0.028 0.022 0.032
+      }
+      torus 0 -0.12 0.02 0.095 0.016
+    }
+  }
+  // Golden halo ring behind the head
+  at 0 1.05 -0.10 rx=90 {
+    ring gilded_gold 0 0 0 0.24 0.012 n=48
+  }
+}
+
+scene organic_sculpt {
+  sky #151923 0.72 0.0 studio=1
+  sun #fff2dc 3.1 -0.55 0.75 0.55
+  light #ffe3b8 0.85 1.35 0.95 0.25 4.2
+  light #8ab8e8 -0.95 1.15 -0.65 0.30 2.6
+  camera 1.12 1.14 1.62 0.0 0.74 0.0 38
+
+  // Studio cyclorama floor
+  box pedestal_slate 0 -0.02 0 4.0 0.04 4.0
+  marble_plinth
+  guardian_crest
+  organic_bust
+}

@@ -1,0 +1,14 @@
+[package]
+name = "studio-pathtrace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+studio-geom = { path = "../studio-geom" }
+studio-ir = { path = "../studio-ir" }
+studio-render = { path = "../studio-render" }
+thiserror.workspace = true
+wgpu.workspace = true

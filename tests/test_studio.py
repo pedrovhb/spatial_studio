@@ -1,0 +1,151 @@
+"""End-to-end Python test suite for Spatial Studio."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+from PIL import Image
+
+from spatial_studio import (
+    CyclesBridge,
+    McpStudioServer,
+    ReplayLog,
+    SkydiveStudioAdapter,
+    StudioSession,
+)
+
+EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
+
+
+def _decode_png(data: bytes) -> Image.Image:
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    return img
+
+
+def test_five_tool_session_and_incremental_cache(tmp_path: Path) -> None:
+    session = StudioSession(width=320, height=320, bake_ao_rays=4)
+    src = (EXAMPLES_DIR / "b1_organic_sculpt.studio").read_text(encoding="utf-8")
+
+    # 1. Cold build
+    r1 = session.build(src)
+    assert r1.ok, r1.text
+    assert r1.png is not None
+    img1 = _decode_png(r1.png)
+    assert img1.size == (320, 320)
+    assert r1.stats["triangles"] > 500
+    assert r1.stats["mesh_cache_misses"] > 0
+
+    # 2. Surgical edit -> mesh cache hits should dominate
+    r2 = session.edit(
+        "organic_sculpt",
+        "camera 1.12 1.14 1.62 0.0 0.74 0.0 38",
+        "camera 1.20 1.22 1.70 0.0 0.74 0.0 38",
+    )
+    assert r2.ok, r2.text
+    assert r2.stats["mesh_cache_misses"] == 0
+    assert r2.stats["mesh_cache_hits"] >= 3
+
+    # 3. Diagnostic modes + 2x2 turnaround sheet + BVH spatial query
+    r_clay = session.view(mode="clay")
+    assert r_clay.ok and r_clay.png is not None
+
+    r_sheet = session.view(mode="sheet")
+    assert r_sheet.ok and r_sheet.png is not None
+    assert _decode_png(r_sheet.png).size == (320, 320)
+
+    r_q = session.query(path="")
+    assert r_q.ok and "root" in r_q.text
+
+    r_pick = session.query(pick=[160, 160])
+    assert r_pick.ok and ("Hit " in r_pick.text or "No hit." in r_pick.text)
+
+    # 4. Native WGSL compute path tracer
+    r_pt = session.view(mode="pathtrace", spp=4, bounces=3)
+    assert r_pt.ok and r_pt.png is not None
+    pt_img = _decode_png(r_pt.png)
+    assert pt_img.size == (320, 320)
+
+    # 5. Export GLB, USDA, HTML
+    glb_out = tmp_path / "b1.glb"
+    usd_out = tmp_path / "b1.usda"
+    html_out = tmp_path / "b1.html"
+    assert session.query(export_path=str(glb_out)).ok
+    assert session.query(export_path=str(usd_out)).ok
+    assert session.query(export_path=str(html_out)).ok
+    assert glb_out.read_bytes()[:4] == b"glTF"
+    assert usd_out.read_text(encoding="utf-8").startswith("#usda 1.0")
+    assert "webgl2" in html_out.read_text(encoding="utf-8")
+
+    # 6. Deterministic JSONL replay
+    log_path = tmp_path / "replay.jsonl"
+    session.replay.save(log_path)
+    loaded = ReplayLog.load(log_path)
+    fresh = StudioSession(width=256, height=256, bake_ao_rays=4)
+    results = loaded.replay(fresh, render_each=False)
+    assert all(res.ok for res in results)
+    assert fresh.engine.source() == session.engine.source()
+
+
+def test_skydive_adapter_turntable_and_4d_play() -> None:
+    src = (EXAMPLES_DIR / "b4_animated_harbor.studio").read_text(encoding="utf-8")
+    adapter = SkydiveStudioAdapter(width=256, height=256)
+
+    out_build = adapter.handle_tool_call("build", {"code": src})
+    assert out_build["ok"], out_build["text"]
+    assert out_build["emitted_frames"] == 1
+    assert adapter.latest_frame() is not None
+    assert adapter.latest_frame().rgb.shape == (256, 256, 3)
+
+    out_tt = adapter.handle_tool_call("view", {"mode": "turntable", "frames": 4})
+    assert out_tt["ok"], out_tt["text"]
+    assert out_tt["emitted_frames"] == 4
+
+    out_play = adapter.handle_tool_call("view", {"mode": "play", "t0": 0.0, "t1": 2.0, "frames": 4})
+    assert out_play["ok"], out_play["text"]
+    assert out_play["emitted_frames"] == 4
+    # Timestamps should reflect 4D clip progression
+    play_frames = adapter.frame_history[-4:]
+    assert play_frames[0].pts_s == 0.0
+    assert play_frames[-1].pts_s > 1.9
+
+
+def test_mcp_server_protocol() -> None:
+    srv = McpStudioServer(StudioSession(width=256, height=256, bake_ao_rays=4))
+    init = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    assert init["result"]["serverInfo"]["name"] == "spatial-studio"
+
+    listed = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    names = {t["name"] for t in listed["result"]["tools"]}
+    assert names == {"build", "add", "edit", "view", "query"}
+
+    src = (EXAMPLES_DIR / "b3_apothecary_workbench.studio").read_text(encoding="utf-8")
+    called = srv.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "build", "arguments": {"code": src}},
+        }
+    )
+    assert not called["result"]["isError"]
+    types = [c["type"] for c in called["result"]["content"]]
+    assert "text" in types and "image" in types
+
+
+def test_all_four_benchmarks_compile_and_render() -> None:
+    session = StudioSession(width=256, height=256, bake_ao_rays=4)
+    for fname in [
+        "b1_organic_sculpt.studio",
+        "b2_courtyard_facade.studio",
+        "b3_apothecary_workbench.studio",
+        "b4_animated_harbor.studio",
+    ]:
+        code = (EXAMPLES_DIR / fname).read_text(encoding="utf-8")
+        res = session.build(code)
+        assert res.ok, f"{fname} failed: {res.text}"
+        assert res.png is not None and len(res.png) > 1000
+        # Verify CyclesBridge reports availability cleanly without crashing
+        _ = CyclesBridge().available

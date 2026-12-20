@@ -1,0 +1,90 @@
+// Benchmark B4: 4D Animated Harbor Windmill & Lighthouse (time `t`, `joint` kinematics, animated water shader)
+
+mat harbor_water {
+  let r1 = sin(wx * 4.5 + t * 180) * cos(wz * 3.8 - t * 135)
+  let r2 = fbm(wx * 1.6 + t * 0.35, 0.0, wz * 1.6 - t * 0.25)
+  let foam = smooth(0.55, 0.92, r1 * 0.4 + r2 * 0.7)
+  color = mix(mix(#0b2b46, #1f5f82, clamp(r2 * 0.5 + 0.5, 0, 1)), #c4dce8, foam * 0.35)
+  rough = clamp(0.08 + foam * 0.25, 0.05, 0.55)
+  coat = 0.85
+  coat_rough = 0.05
+  bump = r1 * 0.35 + r2 * 0.45
+}
+
+mat dock_timber {
+  let g = fbm(wx * 6, wy * 12, wz * 2) * 0.5 + 0.5
+  color = mix(#4a3423, #6e5038, g) * (0.78 + ao * 0.22)
+  rough = 0.78
+  bump = g * 0.25
+}
+
+mat white_tower #ebe4d5 rough=0.70
+mat crimson_band #a82e28 rough=0.58
+mat sail_canvas #f2e6cf rough=0.84 sss=0.25
+mat iron_dark #262b30 rough=0.40 metal=0.85
+mat beacon_glow #ffe49c rough=0.10 emit=22.0
+mat boat_hull #2c5b7c rough=0.35 coat=0.45
+
+def windmill_tower {
+  // Tapered whitewashed stone tower with crimson band
+  cyl white_tower 0 1.45 0 0.72 2.90 0.46 bevel=0.02 n=28
+  cyl crimson_band 0 2.05 0 0.57 0.48 0.52 n=28
+  // Conical cap + beacon lantern room
+  cyl iron_dark 0 3.05 0 0.48 0.32 0.48 n=24
+  ball beacon_glow 0 3.08 0 0.22
+  cyl crimson_band 0 3.45 0 0.54 0.52 0.04 n=24
+
+  // Kinematic rotating windmill sails driven by time `t` (60 deg/s)
+  joint sails 0 2.48 0.58 0 0 1 t*60 {
+    cyl iron_dark 0 2.48 0.56 0.11 0.16 0.09 rx=90 n=20
+    for i 4 {
+      let a = i * 90
+      at 0 2.48 0.62 rz=a {
+        rod dock_timber 0 0 0 0 1.38 0 0.028
+        box sail_canvas 0.16 0.82 0.015 0.28 0.96 0.012 bevel=0.003
+      }
+    }
+  }
+
+  // Rotating lighthouse spotlight orb
+  joint beacon_arm 0 3.08 0 0 1 0 t*90 {
+    light #ffe094 0.45 3.08 0.0 0.35 8.5
+  }
+}
+
+def harbor_boat {
+  // Bobbing & pitching wooden sailboat on animated harbor water
+  let bob = sin(t * 120) * 0.055
+  let roll = sin(t * 120 + 40) * 4.5
+  at 1.85 0.08+bob 1.55 ry=-28 rz=roll {
+    box boat_hull 0 0.08 0 0.58 0.22 1.35 bevel=0.06
+    box dock_timber 0 0.20 0 0.48 0.04 1.20 bevel=0.01
+    rod dock_timber 0 0.22 0.05 0 1.38 0.05 0.022
+    box sail_canvas 0.06 0.85 -0.18 0.018 0.88 0.52 bevel=0.004 ry=sin(t*120)*8
+  }
+}
+
+scene animated_harbor {
+  timeline duration=6.0 fps=24 loop=1
+  sky #182742 0.58 0.018
+  sun #ffb878 2.8 -0.68 0.35 0.55
+  camera 4.5 2.9 6.4 0.1 1.65 0.2 44
+
+  // Animated water plane
+  box harbor_water 0 -0.05 0 16.0 0.10 16.0
+
+  // Timber pier + pilings
+  box dock_timber -0.2 0.22 0.2 3.2 0.12 2.8 bevel=0.015
+  for px -1.6,-0.2,1.2 pz -1.0,1.4 {
+    cyl dock_timber px -0.15 pz 0.10 0.90 0.10 n=16
+  }
+
+  // Windmill lighthouse on the pier
+  at -0.45 0.28 -0.15 ry=18 {
+    windmill_tower
+  }
+
+  // Mooring rope + bobbing boat
+  catenary iron_dark 0.014 1.20 0.32 1.10 1.65 0.22 1.35 0.18 segs=16
+  harbor_boat
+}

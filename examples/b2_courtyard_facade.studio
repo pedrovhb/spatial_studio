@@ -1,0 +1,151 @@
+// Benchmark B2: Architectural Courtyard Facade (2D Vector Decals + Voronoi Masonry + Catenary + Procedural Tree)
+
+tex ceramic_sign 256 {
+  clear #f4ebd8
+  rect #214a7a 0.04 0.04 0.92 0.92
+  rect #f4ebd8 0.09 0.09 0.82 0.82
+  rect #c47635 0.13 0.13 0.74 0.74
+  rect #f7f0e2 0.17 0.17 0.66 0.66
+  circle #214a7a 0.50 0.42 0.16
+  circle #e2b04a 0.50 0.42 0.09
+  ring #c47635 0.50 0.42 0.21 0.02
+  stripes #214a7a 0.24 0.68 0.52 0.035 3 0.05
+}
+
+tex azulejo_tile 256 {
+  clear #f5f2ea
+  checker #f5f2ea #d8e5f2 4
+  ring #225088 0.50 0.50 0.34 0.045
+  circle #225088 0.50 0.50 0.12
+  circle #f5f2ea 0.50 0.50 0.06
+  rect #225088 0.00 0.00 1.00 0.05
+  rect #225088 0.00 0.95 1.00 0.05
+  rect #225088 0.00 0.00 0.05 1.00
+  rect #225088 0.95 0.00 0.05 1.00
+}
+
+mat sign_mat {
+  color = sample(ceramic_sign, u, v)
+  rough = 0.24
+  coat = 0.75
+  coat_rough = 0.08
+}
+
+mat tile_wainscot {
+  color = sample(azulejo_tile, fract(wx * 2.5), fract(wy * 2.5))
+  rough = 0.22
+  coat = 0.80
+  coat_rough = 0.06
+}
+
+mat cobble_stone {
+  let v_e = voronoi_edge(wx * 3.8, wy * 3.8, wz * 3.8)
+  let v_c = voronoi_cell(wx * 3.8, wy * 3.8, wz * 3.8)
+  let mortar = 1 - smooth(0.05, 0.13, v_e)
+  let stone = mix(#756c62, #9b8f80, v_c)
+  color = mix(stone, #3a3630, mortar) * (0.72 + ao * 0.28)
+  rough = mix(0.66, 0.94, mortar)
+  bump = (1 - mortar) * 0.7 + fbm(wx*14, wy*14, wz*14) * 0.15
+}
+
+mat stucco_wall {
+  let b = brick(wx * 2.2, wy * 4.5, 0.08)
+  let w = fbm(wx * 3.5, wy * 3.5, wz * 3.5) * 0.5 + 0.5
+  let grime = smooth(0.0, 0.8, wy)
+  color = mix(#d48d56, #e8b57d, w) * (0.78 + grime * 0.22) * (0.85 + b * 0.15)
+  rough = clamp(0.76 + w * 0.18, 0.5, 0.96)
+  bump = fbm(wx * 12, wy * 12, wz * 12) * 0.35 + b * 0.12
+}
+
+mat limestone #d8ceb8 rough=0.72
+mat terracotta #a84d32 rough=0.68
+mat dark_timber #432c1d rough=0.65
+mat wrought_iron #23262a rough=0.38 metal=0.88
+mat warm_bulb #fff0c4 rough=0.12 emit=14.0
+mat olive_bark #564536 rough=0.88
+mat olive_leaf #526f43 rough=0.62 sss=0.35
+mat pebble_mat #8a8378 rough=0.78
+
+def arch_bay {
+  // Left & right stone piers with beveled caps
+  box limestone -1.05 1.15 0 0.44 2.30 0.48 bevel=0.018
+  box limestone  1.05 1.15 0 0.44 2.30 0.48 bevel=0.018
+  box limestone -1.05 2.34 0 0.54 0.14 0.56 bevel=0.015
+  box limestone  1.05 2.34 0 0.54 0.14 0.56 bevel=0.015
+  // Arch voussoirs around semicircle
+  for i 11 {
+    let ang = -75 + i * 15
+    let ax = sin(ang) * 0.96
+    let ay = 2.38 + cos(ang) * 0.96
+    at ax ay 0 rz=-ang {
+      box limestone 0 0 0 0.24 0.28 0.46 bevel=0.012
+    }
+  }
+  // Upper stucco spandrel & cornice
+  box stucco_wall 0 3.42 -0.05 2.60 1.25 0.36 bevel=0.01
+  box limestone 0 4.08 0.08 2.75 0.16 0.62 bevel=0.015
+  // Terracotta tiled overhang roof
+  for k 12 {
+    let tx = -1.21 + k * 0.22
+    at tx 4.30 0.25 rx=24 {
+      cyl terracotta 0 0 0 0.09 0.95 n=14
+    }
+  }
+}
+
+def courtyard_facade {
+  // Cobblestone courtyard ground
+  box cobble_stone 0 -0.08 1.2 7.2 0.16 5.6
+
+  // Back courtyard wall + azulejo tiled dado
+  box stucco_wall 0 2.1 -1.25 6.4 4.2 0.28
+  box tile_wainscot 0 0.62 -1.09 6.2 1.24 0.04
+
+  // Two arched arcade bays + recessed wooden double door
+  at -1.35 0 0 { arch_bay }
+  at  1.35 0 0 { arch_bay }
+  box dark_timber -1.35 1.10 -1.02 1.12 2.20 0.09 bevel=0.01
+  box dark_timber  1.35 1.10 -1.02 1.12 2.20 0.09 bevel=0.01
+  // Crisp 2D ceramic street plaque mounted on central pier
+  decal sign_mat 0.0 2.02 0.29 0.56 0.56
+
+  // Wrought-iron balcony railing above arches
+  box dark_timber 0 2.95 0.42 2.30 0.08 0.62 bevel=0.01
+  for r 13 {
+    let rxp = -1.08 + r * 0.18
+    rod wrought_iron rxp 2.99 0.70 rxp 3.72 0.70 0.012
+  }
+  rod wrought_iron -1.12 3.72 0.70 1.12 3.72 0.70 0.018
+
+  // Catenary festoon string lights draped across courtyard
+  catenary wrought_iron 0.01 -2.45 3.65 0.35 2.45 3.65 0.35 0.55 segs=24
+  for b 7 {
+    let u = (b + 1) / 8
+    let bx = -2.45 + 4.90 * u
+    let by = 3.65 - 4 * 0.55 * u * (1 - u) - 0.07
+    ball warm_bulb bx by 0.35 0.045
+  }
+  light #ffda98 0.0 3.05 0.45 0.25 5.0
+
+  // Terracotta planter + procedural branching olive tree on right foreground
+  at 2.15 0 1.35 {
+    lathe terracotta 0,0 0.28,0 0.36,0.52 0.40,0.56 0.38,0.62 0.32,0.62 0.30,0.52 0,0.52 n=32
+    branch olive_bark 1.45 0.065 0 0.48 0 depth=4 spread=34 seed=7
+    // Olive foliage puffs around upper crown
+    ball olive_leaf 0.00 1.75 0.00 0.52 0.38 0.48
+    ball olive_leaf 0.32 1.58 0.18 0.36 0.28 0.34
+    ball olive_leaf -0.28 1.62 -0.15 0.38 0.30 0.36
+  }
+
+  // Scattered courtyard pebbles on cobblestone ground
+  scatter box count=28 min_dist=0.35 slope_max=20 smin=0.7 smax=1.5 seed=11 {
+    ball pebble_mat 0 0.015 0 0.032 0.018 0.026
+  }
+}
+
+scene courtyard_scene {
+  sky #5a8cc4 0.65 0.012
+  sun #fff1d6 3.2 0.58 0.72 0.48
+  camera 2.9 2.35 4.8 0.0 1.75 0.0 42
+  courtyard_facade
+}

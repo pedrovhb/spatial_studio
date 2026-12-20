@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "spatial-studio"
+version = "0.1.0"
+description = "High-ceiling 3D/4D procedural modeling, WebGPU PBR + path-traced look-dev, and agent perception studio."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+skydive = [
+    "aiortc>=1.9",
+]
+
+[tool.maturin]
+manifest-path = "crates/studio-py/Cargo.toml"
+python-source = "python"
+module-name = "spatial_studio._core"
+features = ["pyo3/extension-module"]

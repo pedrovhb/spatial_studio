@@ -1,0 +1,14 @@
+[package]
+name = "studio-ir"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3.workspace = true
+glam.workspace = true
+rayon.workspace = true
+serde.workspace = true
+studio-canvas2d = { path = "../studio-canvas2d" }
+studio-geom = { path = "../studio-geom" }
+studio-lang = { path = "../studio-lang" }
+thiserror.workspace = true

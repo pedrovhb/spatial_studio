@@ -1,0 +1,437 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::expr::{BinOp, Expr, UnaryOp};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ShaderExprError {
+    #[error("unsupported variable '{0}' in shader expression")]
+    UnknownVar(String),
+    #[error("unsupported function '{0}' with {1} arguments in shader expression")]
+    UnknownFunc(String, usize),
+    #[error("type mismatch in shader expression: {0}")]
+    TypeMismatch(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgslType {
+    F32,
+    Vec3,
+}
+
+#[derive(Debug, Clone)]
+pub struct WgslEmitCtx {
+    pub locals: HashMap<String, WgslType>,
+    pub textures: HashMap<String, u32>,
+}
+
+impl WgslEmitCtx {
+    pub fn builtin_scalar_vars() -> HashSet<&'static str> {
+        [
+            "x", "y", "z", "wx", "wy", "wz", "nx", "ny", "nz", "u", "v", "ao", "curv", "t", "pi",
+            "tau",
+        ]
+        .into_iter()
+        .collect()
+    }
+}
+
+pub fn hex_to_linear_rgb(hex: &str) -> Result<[f32; 3], ShaderExprError> {
+    let digits = hex.strip_prefix('#').ok_or_else(|| {
+        ShaderExprError::TypeMismatch(format!("expected #rgb or #rrggbb, got '{hex}'"))
+    })?;
+    let expanded = if digits.len() == 3 {
+        digits
+            .chars()
+            .flat_map(|c| [c, c])
+            .collect::<String>()
+    } else if digits.len() >= 6 {
+        digits[..6].to_string()
+    } else {
+        return Err(ShaderExprError::TypeMismatch(format!(
+            "invalid hex color '{hex}'"
+        )));
+    };
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let byte = u8::from_str_radix(&expanded[c * 2..c * 2 + 2], 16)
+            .map_err(|_| ShaderExprError::TypeMismatch(format!("invalid hex color '{hex}'")))?;
+        out[c] = (byte as f32 / 255.0).powf(2.2);
+    }
+    Ok(out)
+}
+
+fn fmt_f32(v: f64) -> String {
+    let s = format!("{:.6}", v);
+    let trimmed = s.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        format!("{trimmed}0")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Emit checked WGSL expression string + its inferred WGSL type (`f32` or `vec3f`).
+pub fn emit_wgsl_expr(
+    expr: &Expr,
+    ctx: &WgslEmitCtx,
+) -> Result<(String, WgslType), ShaderExprError> {
+    match expr {
+        Expr::Num(v) => Ok((fmt_f32(*v), WgslType::F32)),
+        Expr::Color(hex) => {
+            let [r, g, b] = hex_to_linear_rgb(hex)?;
+            Ok((
+                format!(
+                    "vec3f({},{},{})",
+                    fmt_f32(r as f64),
+                    fmt_f32(g as f64),
+                    fmt_f32(b as f64)
+                ),
+                WgslType::Vec3,
+            ))
+        }
+        Expr::Ident(name) => {
+            if let Some(&ty) = ctx.locals.get(name) {
+                return Ok((format!("l_{name}"), ty));
+            }
+            match name.as_str() {
+                "x" => Ok(("in_local.x".into(), WgslType::F32)),
+                "y" => Ok(("in_local.y".into(), WgslType::F32)),
+                "z" => Ok(("in_local.z".into(), WgslType::F32)),
+                "wx" => Ok(("in_world.x".into(), WgslType::F32)),
+                "wy" => Ok(("in_world.y".into(), WgslType::F32)),
+                "wz" => Ok(("in_world.z".into(), WgslType::F32)),
+                "nx" => Ok(("in_normal.x".into(), WgslType::F32)),
+                "ny" => Ok(("in_normal.y".into(), WgslType::F32)),
+                "nz" => Ok(("in_normal.z".into(), WgslType::F32)),
+                "u" => Ok(("in_uv.x".into(), WgslType::F32)),
+                "v" => Ok(("in_uv.y".into(), WgslType::F32)),
+                "ao" => Ok(("in_ao".into(), WgslType::F32)),
+                "curv" => Ok(("in_curv".into(), WgslType::F32)),
+                "t" => Ok(("frame.timeParams.x".into(), WgslType::F32)),
+                "pi" | "PI" => Ok(("3.14159265".into(), WgslType::F32)),
+                "tau" | "TAU" => Ok(("6.2831853".into(), WgslType::F32)),
+                _ => Err(ShaderExprError::UnknownVar(name.clone())),
+            }
+        }
+        Expr::Field(base, field) => {
+            if let Expr::Call(name, args) = base.as_ref() {
+                if name == "voronoi" && args.len() == 3 {
+                    let a0 = expect_f32(&args[0], ctx)?;
+                    let a1 = expect_f32(&args[1], ctx)?;
+                    let a2 = expect_f32(&args[2], ctx)?;
+                    let comp = match field.as_str() {
+                        "dist" => "x",
+                        "edge" => "y",
+                        "cell" => "z",
+                        _ => {
+                            return Err(ShaderExprError::TypeMismatch(format!(
+                                "voronoi has fields .dist, .edge, .cell; got .{field}"
+                            )))
+                        }
+                    };
+                    return Ok((format!("voronoi3({a0},{a1},{a2}).{comp}"), WgslType::F32));
+                }
+            }
+            if let Expr::Ident(var) = base.as_ref() {
+                if ctx.locals.get(var) == Some(&WgslType::Vec3) {
+                    let comp = match field.as_str() {
+                        "x" | "r" | "dist" => "x",
+                        "y" | "g" | "edge" => "y",
+                        "z" | "b" | "cell" => "z",
+                        _ => {
+                            return Err(ShaderExprError::TypeMismatch(format!(
+                                "invalid vec3 field '.{field}'"
+                            )))
+                        }
+                    };
+                    return Ok((format!("l_{var}.{comp}"), WgslType::F32));
+                }
+            }
+            Err(ShaderExprError::TypeMismatch(format!(
+                "unsupported field access '.{field}'"
+            )))
+        }
+        Expr::Unary(op, inner) => {
+            let (s, ty) = emit_wgsl_expr(inner, ctx)?;
+            match op {
+                UnaryOp::Neg => Ok((format!("(-({s}))"), ty)),
+                UnaryOp::Not => {
+                    if ty != WgslType::F32 {
+                        return Err(ShaderExprError::TypeMismatch("cannot apply '!' to color".into()));
+                    }
+                    Ok((format!("select(0.0,1.0,({s})==0.0)"), WgslType::F32))
+                }
+            }
+        }
+        Expr::Binary(op, l, r) => {
+            let (ls, lt) = emit_wgsl_expr(l, ctx)?;
+            let (rs, rt) = emit_wgsl_expr(r, ctx)?;
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                    let sym = match op {
+                        BinOp::Add => "+",
+                        BinOp::Sub => "-",
+                        BinOp::Mul => "*",
+                        BinOp::Div => "/",
+                        _ => unreachable!(),
+                    };
+                    match (lt, rt) {
+                        (WgslType::F32, WgslType::F32) => {
+                            Ok((format!("(({ls}){sym}({rs}))"), WgslType::F32))
+                        }
+                        (WgslType::Vec3, WgslType::Vec3) => {
+                            Ok((format!("(({ls}){sym}({rs}))"), WgslType::Vec3))
+                        }
+                        (WgslType::Vec3, WgslType::F32) => {
+                            Ok((format!("(({ls}){sym}vec3f({rs}))"), WgslType::Vec3))
+                        }
+                        (WgslType::F32, WgslType::Vec3) => {
+                            Ok((format!("(vec3f({ls}){sym}({rs}))"), WgslType::Vec3))
+                        }
+                    }
+                }
+                BinOp::Rem => {
+                    ensure_f32(lt, rt)?;
+                    Ok((format!("modulo({ls},{rs})"), WgslType::F32))
+                }
+                BinOp::Pow => {
+                    ensure_f32(lt, rt)?;
+                    Ok((format!("pow(max(0.0,{ls}),{rs})"), WgslType::F32))
+                }
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    ensure_f32(lt, rt)?;
+                    let cmp = match op {
+                        BinOp::Eq => "==",
+                        BinOp::Ne => "!=",
+                        BinOp::Lt => "<",
+                        BinOp::Le => "<=",
+                        BinOp::Gt => ">",
+                        BinOp::Ge => ">=",
+                        _ => unreachable!(),
+                    };
+                    Ok((format!("select(0.0,1.0,({ls}){cmp}({rs}))"), WgslType::F32))
+                }
+                BinOp::And => {
+                    ensure_f32(lt, rt)?;
+                    Ok((
+                        format!("select(0.0,1.0,(({ls})!=0.0)&&( ({rs})!=0.0 ))"),
+                        WgslType::F32,
+                    ))
+                }
+                BinOp::Or => {
+                    ensure_f32(lt, rt)?;
+                    Ok((
+                        format!("select(0.0,1.0,(({ls})!=0.0)||( ({rs})!=0.0 ))"),
+                        WgslType::F32,
+                    ))
+                }
+            }
+        }
+        Expr::Call(name, args) => emit_wgsl_call(name, args, ctx),
+    }
+}
+
+fn expect_f32(expr: &Expr, ctx: &WgslEmitCtx) -> Result<String, ShaderExprError> {
+    let (s, ty) = emit_wgsl_expr(expr, ctx)?;
+    if ty != WgslType::F32 {
+        return Err(ShaderExprError::TypeMismatch("expected scalar f32".into()));
+    }
+    Ok(s)
+}
+
+fn expect_vec3(expr: &Expr, ctx: &WgslEmitCtx) -> Result<String, ShaderExprError> {
+    let (s, ty) = emit_wgsl_expr(expr, ctx)?;
+    match ty {
+        WgslType::Vec3 => Ok(s),
+        WgslType::F32 => Ok(format!("vec3f({s})")),
+    }
+}
+
+fn ensure_f32(a: WgslType, b: WgslType) -> Result<(), ShaderExprError> {
+    if a == WgslType::F32 && b == WgslType::F32 {
+        Ok(())
+    } else {
+        Err(ShaderExprError::TypeMismatch(
+            "comparison/modulo/power require scalar f32 operands".into(),
+        ))
+    }
+}
+
+fn emit_wgsl_call(
+    name: &str,
+    args: &[Expr],
+    ctx: &WgslEmitCtx,
+) -> Result<(String, WgslType), ShaderExprError> {
+    match name {
+        "rgb" if args.len() == 3 => {
+            let r = expect_f32(&args[0], ctx)?;
+            let g = expect_f32(&args[1], ctx)?;
+            let b = expect_f32(&args[2], ctx)?;
+            Ok((format!("vec3f({r},{g},{b})"), WgslType::Vec3))
+        }
+        "mix" if args.len() == 3 => {
+            let (a, ta) = emit_wgsl_expr(&args[0], ctx)?;
+            let (b, tb) = emit_wgsl_expr(&args[1], ctx)?;
+            let t = expect_f32(&args[2], ctx)?;
+            if ta == WgslType::Vec3 || tb == WgslType::Vec3 {
+                let va = if ta == WgslType::Vec3 { a } else { format!("vec3f({a})") };
+                let vb = if tb == WgslType::Vec3 { b } else { format!("vec3f({b})") };
+                Ok((format!("mix({va},{vb},clamp({t},0.0,1.0))"), WgslType::Vec3))
+            } else {
+                Ok((format!("mix({a},{b},{t})"), WgslType::F32))
+            }
+        }
+        "ramp" if args.len() >= 3 => {
+            // ramp(t, c0, c1, [c2, ...])
+            let t = expect_f32(&args[0], ctx)?;
+            let stops: Vec<String> = args[1..]
+                .iter()
+                .map(|a| expect_vec3(a, ctx))
+                .collect::<Result<_, _>>()?;
+            let n = stops.len() - 1;
+            let mut acc = stops[0].clone();
+            for i in 0..n {
+                let lo = i as f64 / n as f64;
+                let hi = (i + 1) as f64 / n as f64;
+                acc = format!(
+                    "mix({acc},{},clamp((({t})-{})/{},0.0,1.0))",
+                    stops[i + 1],
+                    fmt_f32(lo),
+                    fmt_f32(hi - lo)
+                );
+            }
+            Ok((acc, WgslType::Vec3))
+        }
+        "sample" if args.len() == 3 => {
+            let tex_name = match &args[0] {
+                Expr::Ident(id) => id,
+                _ => {
+                    return Err(ShaderExprError::TypeMismatch(
+                        "sample(texName, u, v) expects texture identifier as first arg".into(),
+                    ))
+                }
+            };
+            let &layer = ctx.textures.get(tex_name).ok_or_else(|| {
+                ShaderExprError::UnknownVar(format!("texture '{tex_name}'"))
+            })?;
+            let u = expect_f32(&args[1], ctx)?;
+            let v = expect_f32(&args[2], ctx)?;
+            Ok((
+                format!("sampleTex({layer}u,vec2f({u},{v})).rgb"),
+                WgslType::Vec3,
+            ))
+        }
+        "sample_alpha" if args.len() == 3 => {
+            let tex_name = match &args[0] {
+                Expr::Ident(id) => id,
+                _ => {
+                    return Err(ShaderExprError::TypeMismatch(
+                        "sample_alpha(texName, u, v) expects texture identifier".into(),
+                    ))
+                }
+            };
+            let &layer = ctx.textures.get(tex_name).ok_or_else(|| {
+                ShaderExprError::UnknownVar(format!("texture '{tex_name}'"))
+            })?;
+            let u = expect_f32(&args[1], ctx)?;
+            let v = expect_f32(&args[2], ctx)?;
+            Ok((
+                format!("sampleTex({layer}u,vec2f({u},{v})).a"),
+                WgslType::F32,
+            ))
+        }
+        "choose" if args.len() == 3 => {
+            let cond = expect_f32(&args[0], ctx)?;
+            let (yes, ty) = emit_wgsl_expr(&args[1], ctx)?;
+            let (no, tn) = emit_wgsl_expr(&args[2], ctx)?;
+            if ty != tn {
+                return Err(ShaderExprError::TypeMismatch(
+                    "choose() branches must have matching types".into(),
+                ));
+            }
+            Ok((format!("select({no},{yes},({cond})!=0.0)"), ty))
+        }
+        "sin" | "cos" | "tan" if args.len() == 1 => {
+            let x = expect_f32(&args[0], ctx)?;
+            Ok((format!("{name}d({x})"), WgslType::F32))
+        }
+        "atan2" if args.len() == 2 => {
+            let y = expect_f32(&args[0], ctx)?;
+            let x = expect_f32(&args[1], ctx)?;
+            Ok((format!("atan2d({y},{x})"), WgslType::F32))
+        }
+        "sqrt" | "abs" | "floor" | "ceil" | "round" | "fract" | "exp" | "sign"
+            if args.len() == 1 =>
+        {
+            let x = expect_f32(&args[0], ctx)?;
+            let arg = if name == "sqrt" {
+                format!("max(0.0,{x})")
+            } else {
+                x
+            };
+            Ok((format!("{name}({arg})"), WgslType::F32))
+        }
+        "rand" if args.len() == 1 => {
+            let x = expect_f32(&args[0], ctx)?;
+            Ok((format!("rand1({x})"), WgslType::F32))
+        }
+        "min" | "max" | "pow" if args.len() == 2 => {
+            let a = expect_f32(&args[0], ctx)?;
+            let b = expect_f32(&args[1], ctx)?;
+            if name == "pow" {
+                Ok((format!("pow(max(0.0,{a}),{b})"), WgslType::F32))
+            } else {
+                Ok((format!("{name}({a},{b})"), WgslType::F32))
+            }
+        }
+        "clamp" if args.len() == 3 => {
+            let x = expect_f32(&args[0], ctx)?;
+            let lo = expect_f32(&args[1], ctx)?;
+            let hi = expect_f32(&args[2], ctx)?;
+            Ok((format!("clamp({x},{lo},{hi})"), WgslType::F32))
+        }
+        "smooth" if args.len() == 3 => {
+            let lo = expect_f32(&args[0], ctx)?;
+            let hi = expect_f32(&args[1], ctx)?;
+            let x = expect_f32(&args[2], ctx)?;
+            Ok((format!("smoothstep({lo},{hi},{x})"), WgslType::F32))
+        }
+        "noise" | "fbm" | "ridged" if args.len() == 3 => {
+            let x = expect_f32(&args[0], ctx)?;
+            let y = expect_f32(&args[1], ctx)?;
+            let z = expect_f32(&args[2], ctx)?;
+            Ok((format!("{name}3({x},{y},{z})"), WgslType::F32))
+        }
+        "voronoi" if args.len() == 3 => {
+            let x = expect_f32(&args[0], ctx)?;
+            let y = expect_f32(&args[1], ctx)?;
+            let z = expect_f32(&args[2], ctx)?;
+            Ok((format!("voronoi3({x},{y},{z})"), WgslType::Vec3))
+        }
+        "voronoi_edge" if args.len() == 3 => {
+            let x = expect_f32(&args[0], ctx)?;
+            let y = expect_f32(&args[1], ctx)?;
+            let z = expect_f32(&args[2], ctx)?;
+            Ok((format!("voronoi3({x},{y},{z}).y"), WgslType::F32))
+        }
+        "voronoi_cell" if args.len() == 3 => {
+            let x = expect_f32(&args[0], ctx)?;
+            let y = expect_f32(&args[1], ctx)?;
+            let z = expect_f32(&args[2], ctx)?;
+            Ok((format!("voronoi3({x},{y},{z}).z"), WgslType::F32))
+        }
+        "brick" if args.len() == 3 => {
+            // brick(u, v, mortar) -> 1 inside brick, 0 in mortar
+            let u = expect_f32(&args[0], ctx)?;
+            let v = expect_f32(&args[1], ctx)?;
+            let m = expect_f32(&args[2], ctx)?;
+            Ok((format!("brickMask({u},{v},{m})"), WgslType::F32))
+        }
+        "weave" if args.len() == 2 => {
+            let u = expect_f32(&args[0], ctx)?;
+            let v = expect_f32(&args[1], ctx)?;
+            Ok((format!("weaveMask({u},{v})"), WgslType::F32))
+        }
+        _ => Err(ShaderExprError::UnknownFunc(name.to_string(), args.len())),
+    }
+}

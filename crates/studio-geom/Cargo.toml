@@ -1,0 +1,12 @@
+[package]
+name = "studio-geom"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+rayon.workspace = true
+serde.workspace = true
+studio-lang = { path = "../studio-lang" }
+thiserror.workspace = true

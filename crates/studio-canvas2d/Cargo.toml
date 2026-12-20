@@ -1,0 +1,10 @@
+[package]
+name = "studio-canvas2d"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+studio-lang = { path = "../studio-lang" }
+tiny-skia.workspace = true
+thiserror.workspace = true
+serde.workspace = true

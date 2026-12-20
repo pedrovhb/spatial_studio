@@ -1,0 +1,21 @@
+[package]
+name = "studio-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "spatial-studio"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+glam.workspace = true
+image.workspace = true
+serde_json.workspace = true
+studio-export = { path = "../studio-export" }
+studio-ir = { path = "../studio-ir" }
+studio-lang = { path = "../studio-lang" }
+studio-pathtrace = { path = "../studio-pathtrace" }
+studio-render = { path = "../studio-render" }
