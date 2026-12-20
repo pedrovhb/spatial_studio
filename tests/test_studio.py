@@ -149,3 +149,66 @@ def test_all_four_benchmarks_compile_and_render() -> None:
         assert res.png is not None and len(res.png) > 1000
         # Verify CyclesBridge reports availability cleanly without crashing
         _ = CyclesBridge().available
+
+
+def test_expressiveness_features_end_to_end() -> None:
+    code = """
+const GOLD = #d8ab4a
+fn ease_wave(u) = smoother(0, 1, 0.5 + 0.5 * sin(u * 360))
+
+tex placard 256 {
+  grad #182232 #0c121c dir=v
+  ring GOLD 0.5 0.5 0.44 0.02
+  arc #42d4ff 0.5 0.5 0.35 -140 50 0.024
+  text #ffffff 0.5 0.30 0.09 "ORBITAL" align=center
+  text GOLD 0.5 0.62 0.11 "MK-4" align=center
+}
+
+mat placard_mat {
+  color = sample(placard, u, v)
+  rough = remap(ease_wave(u), 0, 1, 0.25, 0.45)
+}
+
+mat brass GOLD rough=0.25 metal=0.92
+mat steel #8d97a4 rough=0.35 metal=0.88
+
+def branchlet d=2 len=0.14 r=0.018 {
+  cyl brass 0 (len*0.5) 0 r len (r*0.7)
+  if d > 0 {
+    at 0 len 0 rx=30 ry=35 { branchlet d=(d-1) len=(len*0.72) r=(r*0.7) }
+    at 0 len 0 rx=-28 ry=170 { branchlet d=(d-1) len=(len*0.72) r=(r*0.7) }
+  }
+}
+
+scene expressiveness_check {
+  sky #16202e 0.65 0.0 studio=1
+  sun #fff3de 2.6 -0.5 0.9 0.4
+  camera 1.4 1.0 1.6 0 0.25 0 38
+
+  group base {
+    sdf brass res=22 0 0.08 0 {
+      sdiff 0.015 {
+        cyl 0 0 0 0.26 0.14
+        for a 0..300..60 {
+          ball (0.26*cos(a)) 0 (0.26*sin(a)) 0.04
+        }
+      }
+    }
+  }
+  radial 8 r=0.42 { box brass 0 0.05 0 0.05 0.10 0.03 bevel=0.004 }
+  mirror x keep=1 { box brass 0.28 0.20 0 0.07 0.07 0.07 bevel=0.005 }
+  paint steel { grid 2 2 dx=0.18 dz=0.18 { cyl brass 0 0.03 0 0.02 0.06 } }
+  at 0 0.16 0 { branchlet d=2 len=0.14 r=0.018 }
+  decal placard_mat 0 0.30 0.34 0.28 0.28
+}
+"""
+    session = StudioSession(width=320, height=320, bake_ao_rays=4)
+    res = session.build(code)
+    assert res.ok, res.text
+    assert res.png is not None and len(res.png) > 2000
+    assert res.stats["parts"] == 23
+    # Warm edit check: zero mesh misses
+    res2 = session.view(time=1.0)
+    assert res2.ok, res2.text
+    assert res2.stats["mesh_cache_misses"] == 0
+

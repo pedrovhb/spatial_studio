@@ -1,0 +1,815 @@
+// Challenge 1: Victorian Brass Astronomical Orrery & Armillary Timepiece
+// Refined Museum-Grade 4D Procedural Scene on an Observatory Table
+
+// ============================================================================
+// 1. Global Constants & Kinematic Helper Functions
+// ============================================================================
+const TABLE_TOP   = 0.720
+const PED_H       = 0.156
+const DIAL_Y      = TABLE_TOP + PED_H        // 0.876 m (top of turned mahogany pedestal)
+const DIAL_TOP    = DIAL_Y + 0.018           // 0.894 m (engraved enamel/brass dial surface)
+const GEAR_Y      = DIAL_TOP + 0.030         // 0.924 m (primary meshing gear plane)
+const GALLERY_Y   = DIAL_TOP + 0.076         // 0.970 m (upper skeleton spider gallery)
+const SUN_Y       = 1.268                    // Center of Sun & armillary sphere (clears gallery!)
+const ARM_R_HORIZ = 0.288                    // Horizon ring radius
+const ARM_R_MERID = 0.272                    // Outer fixed prime meridian radius
+const ARM_R_INNER = 0.246                    // Inner rotating celestial cage radius
+const OBLIQUITY   = 23.44                    // Obliquity of the ecliptic (deg)
+
+const BASE_OMEGA  = 28.0                     // Primary main gear angular speed (deg/s)
+const BRASS_HI    = #f5d47a
+const BRASS_MID   = #b8842a
+const BRASS_DARK  = #3d2a0f
+const VERDIGRIS   = #28574b
+
+// Orbital angular position in degrees at animation time tm (seconds)
+fn orbit_deg(tm, period_s, phase_deg) = phase_deg + (360.0 / period_s) * tm
+
+// Counter-rotating meshing spur gear angle by exact tooth ratio
+fn gear_mesh(tm, omega, z_drive, z_driven, phase_deg) = -tm * omega * (z_drive / z_driven) + phase_deg
+
+// Subtle harmonic shimmer for burnished gilded Sun (inlined into WGSL)
+fn sun_pulse(tm) = 0.90 + 0.10 * sin(tm * 120.0)
+
+// ============================================================================
+// 2. 2D Procedural Texture Canvases (tex)
+// ============================================================================
+
+// Engraved antique brass & deep midnight-enamel zodiac/compass dial plate
+tex zodiac_dial 1024 {
+  clear #0a1426
+  // Concentric midnight-blue enamel radial depth rings (keeps square corners dark navy, masked to circle in shader)
+  circle #0f1f3a 0.50 0.50 0.49
+  circle #0b162a 0.50 0.50 0.365
+  circle #132544 0.50 0.50 0.255
+  circle #091222 0.50 0.50 0.148
+
+  // Concentric gilded brass engraving rings
+  ring #ecd07e 0.50 0.50 0.484 0.015
+  ring #a87e30 0.50 0.50 0.460 0.005
+  ring #ecd07e 0.50 0.50 0.365 0.009
+  ring #c29842 0.50 0.50 0.255 0.006
+  ring #ecd07e 0.50 0.50 0.148 0.006
+
+  // Solstice & equinox gilded arcs inside the zodiac track
+  arc #f2d580 0.50 0.50 0.312 -32 32 0.011 alpha=0.90
+  arc #f2d580 0.50 0.50 0.312 148 212 0.011 alpha=0.90
+  arc #5c8cc2 0.50 0.50 0.312 58 122 0.008 alpha=0.78
+  arc #5c8cc2 0.50 0.50 0.312 238 302 0.008 alpha=0.78
+
+  // Precision 5-degree graduation ticks & 30-degree zodiac sector rays
+  for a 0..355..5 {
+    let ca = cos(a)
+    let sa = sin(a)
+    if mod(a, 30) == 0 {
+      let x0 = 0.50 + 0.365 * ca
+      let y0 = 0.50 + 0.365 * sa
+      let x1 = 0.50 + 0.458 * ca
+      let y1 = 0.50 + 0.458 * sa
+      line #f5dc8e x0 y0 x1 y1 0.0075
+      let ix0 = 0.50 + 0.150 * ca
+      let iy0 = 0.50 + 0.150 * sa
+      let ix1 = 0.50 + 0.252 * ca
+      let iy1 = 0.50 + 0.252 * sa
+      line #b08a3e ix0 iy0 ix1 iy1 0.0040 alpha=0.80
+    } else {
+      if mod(a, 15) == 0 {
+        let x0 = 0.50 + 0.410 * ca
+        let y0 = 0.50 + 0.410 * sa
+        let x1 = 0.50 + 0.458 * ca
+        let y1 = 0.50 + 0.458 * sa
+        line #dfc06c x0 y0 x1 y1 0.0048
+      } else {
+        let x0 = 0.50 + 0.430 * ca
+        let y0 = 0.50 + 0.430 * sa
+        let x1 = 0.50 + 0.458 * ca
+        let y1 = 0.50 + 0.458 * sa
+        line #b08c42 x0 y0 x1 y1 0.0028
+      }
+    }
+  }
+
+  // 8-point Victorian compass rose star in central medallion
+  for k 0..3 {
+    let ang = k * 90
+    let c0 = cos(ang)
+    let s0 = sin(ang)
+    let c1 = cos(ang + 45)
+    let s1 = sin(ang + 45)
+    let c2 = cos(ang - 45)
+    let s2 = sin(ang - 45)
+    poly #f2d47c 0.50+0.242*c0,0.50+0.242*s0 0.50+0.056*c1,0.50+0.056*s1 0.50,0.50
+    poly #8c6622 0.50+0.242*c0,0.50+0.242*s0 0.50,0.50 0.50+0.056*c2,0.50+0.056*s2
+  }
+  circle #d9b252 0.50 0.50 0.072
+  circle #0c172b 0.50 0.50 0.048
+
+  // Bold high-contrast Roman numerals & cardinal engravings
+  text #fff0c4 0.50 0.082 0.058 "XII" align=center weight=0.18
+  text #fff0c4 0.50 0.858 0.058 "VI" align=center weight=0.18
+  text #fff0c4 0.880 0.470 0.058 "III" align=center weight=0.18
+  text #fff0c4 0.120 0.470 0.058 "IX" align=center weight=0.18
+
+  text #edd082 0.778 0.192 0.038 "NE" align=center weight=0.16
+  text #edd082 0.778 0.768 0.038 "SE" align=center weight=0.16
+  text #edd082 0.222 0.768 0.038 "SW" align=center weight=0.16
+  text #edd082 0.222 0.192 0.038 "NW" align=center weight=0.16
+
+  // Crisp observatory maker inscriptions oriented for hero viewing
+  text #fff2cb 0.50 0.175 0.036 "ROYAL ORRERY" align=center weight=0.16 track=0.22
+  text #f2d98e 0.50 0.775 0.036 "LONDON 1884" align=center weight=0.16 track=0.20
+  text #dfc274 0.50 0.295 0.028 "N" align=center weight=0.17
+  text #dfc274 0.50 0.675 0.028 "S" align=center weight=0.17
+  text #dfc274 0.692 0.484 0.028 "E" align=center weight=0.17
+  text #dfc274 0.308 0.484 0.028 "W" align=center weight=0.17
+}
+
+// Celestial Notebook — Right Page: Star Hemisphere & Orbital Ephemeris Diagram
+tex star_chart_page 512 {
+  grad #f0e2c2 #d8c092 dir=d
+  rect #3b2816 0.04 0.04 0.92 0.92 alpha=0.88
+  rect #eee0be 0.056 0.056 0.888 0.888
+  rect #593b20 0.074 0.074 0.852 0.852 alpha=0.60
+  rect #eee0be 0.080 0.080 0.840 0.840
+
+  text #24160a 0.50 0.102 0.056 "EPHEMERIS 1884" align=center weight=0.17 track=0.16
+  line #5e3f20 0.13 0.185 0.87 0.185 0.006
+
+  // Deep indigo celestial planisphere chart
+  circle #121f36 0.50 0.495 0.262 alpha=0.96
+  ring #b58c3c 0.50 0.495 0.268 0.013
+  ring #d4b264 0.50 0.495 0.188 0.006 alpha=0.80
+  ring #d4b264 0.50 0.495 0.105 0.005 alpha=0.72
+  arc #f2d074 0.50 0.580 0.238 -150 -30 0.007 alpha=0.92
+  line #968256 0.235 0.495 0.765 0.495 0.0035 alpha=0.70
+  line #968256 0.50 0.230 0.50 0.760 0.0035 alpha=0.70
+
+  // Constellation stars & gilded connecting paths
+  line #f7e8c2 0.35 0.41 0.44 0.36 0.004 alpha=0.90
+  line #f7e8c2 0.44 0.36 0.54 0.39 0.004 alpha=0.90
+  line #f7e8c2 0.54 0.39 0.63 0.46 0.004 alpha=0.90
+  line #f7e8c2 0.63 0.46 0.57 0.56 0.004 alpha=0.90
+  line #f7e8c2 0.57 0.56 0.44 0.58 0.004 alpha=0.90
+  line #f7e8c2 0.44 0.58 0.37 0.50 0.004 alpha=0.90
+  circle #fff6d6 0.35 0.41 0.012
+  circle #fff6d6 0.44 0.36 0.015
+  circle #fff6d6 0.54 0.39 0.013
+  circle #fff6d6 0.63 0.46 0.016
+  circle #fff6d6 0.57 0.56 0.012
+  circle #fff6d6 0.44 0.58 0.014
+  circle #fff6d6 0.37 0.50 0.011
+  circle #f7cb52 0.50 0.495 0.020
+
+  line #5e3f20 0.13 0.798 0.87 0.798 0.005
+  text #2e1d0e 0.50 0.822 0.038 "SOL-TERRA-SATURN" align=center weight=0.15
+  text #59381c 0.50 0.876 0.032 "OBLIQ 23.44 DEG" align=center weight=0.14
+}
+
+// Celestial Notebook — Left Page: Ruled Astronomical Observations Log
+tex notes_page 512 {
+  grad #efe0be #d4ba8a dir=d
+  rect #3b2816 0.04 0.04 0.92 0.92 alpha=0.84
+  rect #ede0be 0.056 0.056 0.888 0.888
+
+  text #24160a 0.50 0.098 0.052 "OBSERVATIONS" align=center weight=0.17 track=0.14
+  line #7a2c1e 0.12 0.175 0.88 0.175 0.007
+
+  for r 0..10 {
+    let ry = 0.232 + r * 0.056
+    line #856d4a 0.12 ry 0.88 ry 0.0032 alpha=0.58
+    if mod(r, 2) == 0 {
+      line #302012 0.15 ry-0.016 0.66 ry-0.016 0.008 alpha=0.78
+      line #7a2c1e 0.71 ry-0.016 0.85 ry-0.016 0.008 alpha=0.78
+    } else {
+      line #3f2c1b 0.15 ry-0.016 0.56 ry-0.016 0.007 alpha=0.68
+      line #302012 0.62 ry-0.016 0.80 ry-0.016 0.007 alpha=0.68
+    }
+  }
+  circle #221810 0.27 0.876 0.036 alpha=0.85
+  circle #ede0be 0.286 0.876 0.029
+  ring #4d351e 0.49 0.876 0.037 0.007
+  circle #b0822c 0.49 0.876 0.014
+  text #301f10 0.74 0.858 0.034 "FOLIO IV" align=center weight=0.15
+}
+
+// ============================================================================
+// 3. Multi-Channel Procedural PBR Materials (mat)
+// ============================================================================
+
+mat weathered_brass {
+  let pat = smooth(0.34, 0.76, fbm(wx * 10.0, wy * 10.0, wz * 10.0) * 0.5 + 0.5)
+  let grime = clamp(1.0 - ao, 0.0, 1.0)
+  let edge = smooth(0.14, 0.58, curv)
+  let base = mix(BRASS_MID, BRASS_DARK, clamp(grime * 0.76 + pat * 0.32, 0.0, 1.0))
+  let tarnished = mix(base, VERDIGRIS, pat * grime * 0.45)
+  color = mix(tarnished, BRASS_HI, edge * 0.78)
+  rough = clamp(0.22 + pat * 0.24 + grime * 0.30 - edge * 0.12, 0.12, 0.78)
+  metal = clamp(0.93 - pat * grime * 0.32, 0.40, 0.98)
+  bump = fbm(wx * 52.0, wy * 26.0, wz * 52.0) * 0.20
+}
+
+mat polished_brass {
+  let edge = smooth(0.10, 0.52, curv)
+  let grime = clamp(1.0 - ao, 0.0, 1.0)
+  let brush = fbm(wx * 75.0, wy * 38.0, wz * 75.0) * 0.5 + 0.5
+  color = mix(mix(#d4a03c, #593d14, grime * 0.62), #fae08e, edge * 0.68)
+  rough = clamp(0.14 + brush * 0.08 + grime * 0.24 - edge * 0.06, 0.08, 0.52)
+  metal = 0.97
+  bump = (brush - 0.5) * 0.09
+}
+
+mat darkened_bronze {
+  let pat = fbm(wx * 14.0, wy * 14.0, wz * 14.0) * 0.5 + 0.5
+  let edge = smooth(0.16, 0.62, curv)
+  let grime = clamp(1.0 - ao, 0.0, 1.0)
+  color = mix(mix(#3b2814, #1c1208, grime * 0.72), #a87e34, edge * 0.68)
+  rough = clamp(0.30 + pat * 0.18 + grime * 0.22 - edge * 0.12, 0.16, 0.76)
+  metal = 0.89
+  bump = pat * 0.22
+}
+
+// Deep, richly varnished Victorian mahogany for the turned pedestal
+mat mahogany_turned {
+  let n = fbm(wx * 5.5, wy * 20.0, wz * 5.5) * 0.5 + 0.5
+  let ring_v = 0.5 + 0.5 * sin(hypot(wx, wz) * 105.0 + wy * 16.0 + n * 11.0)
+  let grain = smooth(0.18, 0.86, ring_v)
+  let base = mix(#1f0905, #4a190d, grain)
+  color = base * (0.64 + ao * 0.36)
+  rough = clamp(0.28 + grain * 0.16, 0.20, 0.56)
+  coat = 0.36
+  coat_rough = 0.18
+  bump = grain * 0.15
+}
+
+// Deep espresso-walnut observatory tabletop for dramatic contrast under gold brass
+mat table_mahogany {
+  let n = fbm(wx * 3.0, wy * 12.0, wz * 6.0) * 0.5 + 0.5
+  let ring_v = 0.5 + 0.5 * sin(wz * 38.0 + wx * 9.0 + n * 12.0)
+  let grain = smooth(0.20, 0.85, ring_v)
+  color = mix(#140a06, #2b150c, grain) * (0.72 + ao * 0.28)
+  rough = clamp(0.36 + grain * 0.18, 0.24, 0.65)
+  coat = 0.26
+  coat_rough = 0.22
+  bump = grain * 0.14
+}
+
+// Circular-masked cloisonne midnight enamel + engraved gold dial shader
+mat dial_enamel {
+  let tex_c = sample(zodiac_dial, u, v)
+  let dist_c = hypot(u - 0.5, v - 0.5)
+  let lum = tex_c.x * 0.30 + tex_c.y * 0.59 + tex_c.z * 0.11
+  let is_gold = smooth(0.32, 0.68, lum)
+  color = tex_c * (0.82 + ao * 0.18)
+  rough = mix(0.22, 0.20, is_gold)
+  metal = mix(0.06, 0.90, is_gold)
+  coat = 0.38
+  coat_rough = 0.12
+  alpha = step(dist_c, 0.492)
+  alpha_cut = 0.50
+}
+
+mat star_page_mat {
+  let paper = sample(star_chart_page, u, v)
+  let fib = fbm(wx * 80.0, wy * 80.0, wz * 80.0) * 0.5 + 0.5
+  color = paper * (0.93 + fib * 0.07) * (0.84 + ao * 0.16)
+  rough = 0.88
+  bump = fib * 0.10
+}
+
+mat notes_page_mat {
+  let paper = sample(notes_page, u, v)
+  let fib = fbm(wx * 80.0, wy * 80.0, wz * 80.0) * 0.5 + 0.5
+  color = paper * (0.93 + fib * 0.07) * (0.84 + ao * 0.16)
+  rough = 0.88
+  bump = fib * 0.10
+}
+
+mat parchment_edges #d9c8a4 rough=0.90
+
+mat leather_book {
+  let cell = voronoi_edge(wx * 95.0, wy * 95.0, wz * 95.0)
+  let wear = smooth(0.20, 0.65, curv)
+  color = mix(#2e0b0d, #541b16, wear * 0.65 + cell * 0.25) * (0.76 + ao * 0.24)
+  rough = clamp(0.58 - wear * 0.12, 0.38, 0.78)
+  coat = 0.16
+  coat_rough = 0.32
+  bump = cell * 0.30
+}
+
+mat ebony_handle {
+  let g = fbm(wx * 22.0, wy * 22.0, wz * 22.0) * 0.5 + 0.5
+  color = mix(#0c0a0a, #1c1716, g)
+  rough = 0.28
+  coat = 0.34
+  coat_rough = 0.18
+}
+
+mat optical_glass #e6f4f8 rough=0.04 trans=0.90 ior=1.52 coat=0.68 coat_rough=0.04
+
+// Vivid Saturated Planetary & Solar Finishes
+mat gilded_sun {
+  let p = sun_pulse(t)
+  let h = fbm(wx * 48.0, wy * 48.0, wz * 48.0) * 0.5 + 0.5
+  let e = smooth(0.08, 0.45, curv)
+  color = mix(#d97e0c, #ffd046, clamp(h * 0.55 + e * 0.45, 0.0, 1.0))
+  rough = 0.18
+  metal = 0.92
+  emit = 0.62 * p
+  bump = h * 0.16
+}
+
+mat earth_globe {
+  let cont = smooth(0.45, 0.54, fbm(x * 72.0 + 1.4, y * 72.0, z * 72.0 + 2.2) * 0.5 + 0.5)
+  let polar = smooth(0.80, 0.92, abs(ny))
+  let land = mix(#145224, #7d622c, fbm(x * 135.0, y * 135.0, z * 135.0) * 0.5 + 0.5)
+  let ocean = mix(#061d4a, #0e3d7a, fbm(x * 55.0, y * 55.0, z * 55.0) * 0.5 + 0.5)
+  color = mix(mix(ocean, land, cont), #e6e0ce, polar * 0.85)
+  rough = mix(0.28, 0.56, cont)
+  coat = 0.08
+  coat_rough = 0.22
+}
+
+mat saturn_globe {
+  let band = 0.5 + 0.5 * sin(y * 260.0 + fbm(x * 55.0, y * 35.0, z * 55.0) * 2.8)
+  color = mix(#8f6022, #deb362, band)
+  rough = 0.40
+  coat = 0.06
+}
+
+mat saturn_rings {
+  let r = hypot(x, z)
+  let band = 0.5 + 0.5 * sin(r * 920.0)
+  color = mix(#7d5822, #e0c17c, band)
+  rough = 0.40
+  metal = 0.45
+}
+
+mat mars_globe {
+  let n = fbm(x * 115.0, y * 115.0, z * 115.0) * 0.5 + 0.5
+  color = mix(#5e1408, #b53414, n)
+  rough = 0.54
+  coat = 0.05
+}
+
+mat venus_globe {
+  let swirl = fbm(x * 85.0, y * 120.0, z * 85.0) * 0.5 + 0.5
+  color = mix(#a8792e, #e3be76, swirl)
+  rough = 0.38
+  coat = 0.08
+}
+
+mat mercury_globe #7d776e rough=0.30 metal=0.76
+mat moon_silver #d8d5cc rough=0.34 metal=0.58
+
+// ============================================================================
+// 4. Parametric Mechanical & Ornate Assemblies (def)
+// ============================================================================
+
+// Genuine open-spoked Victorian clockwork spur gear with radial teeth
+def open_gear r=0.050 teeth=20 thick=0.009 spokes=5 hub_r=0.013 {
+  let tooth_l = clamp(r * 0.19, 0.0050, 0.012)
+  let tooth_w = clamp((6.283 * r / teeth) * 0.45, 0.0024, 0.0078)
+  let r_in = r * 0.76
+  let r_out = r * 0.96
+  let ht = thick * 0.5
+  // Hollow open outer rim
+  lathe weathered_brass r_in,-ht r_out,-ht r_out,ht r_in,ht r_in,-ht n=36 sharp=45
+  // Central boss hub
+  cyl polished_brass 0 0 0 hub_r thick*1.38 hub_r bevel=0.0015 n=20
+  // Radial spokes connecting hub to rim
+  radial spokes r=0 start=0 span=360 axis=y face=1 {
+    box weathered_brass (hub_r+r_in)*0.5 0 0 (r_in-hub_r+0.003) thick*0.66 thick*0.56 bevel=0.0008
+  }
+  // Radial gear teeth around outer perimeter
+  radial teeth r=r_out+tooth_l*0.36 start=0 span=360 axis=y face=1 {
+    box polished_brass 0 0 0 tooth_l thick*0.90 tooth_w bevel=0.0009
+  }
+}
+
+// Sculpted SDF Victorian brass ball-and-claw pedestal foot (bottom cleanly at y=0)
+def brass_claw_foot {
+  sdf weathered_brass res=32 0 0.019 0 {
+    smin 0.005 {
+      // Brass orb gripped by talons (center y=-0.003, r=0.016 -> world bottom y=0.000)
+      ball 0 -0.003 0 0.016
+      // Upper collar socket meeting turned mahogany base at y=0.032
+      cyl 0 0.011 0 0.021 0.012
+      // 3 symmetric clutching talons gripping the orb
+      mirror x {
+        capsule 0.012 0.012 0.009 0.015 -0.006 0.012 0.0048
+        capsule 0.012 0.012 -0.009 0.015 -0.006 -0.012 0.0048
+      }
+      capsule 0 0.012 0.014 0 -0.006 0.017 0.0050
+    }
+  }
+}
+
+// Turned Mahogany Pedestal Base with Brass Moldings & Prominent SDF Claw Feet
+def orrery_pedestal_base {
+  // 4 sculpted brass ball-and-claw feet prominently seated at pedestal rim (local y=0)
+  radial 4 r=0.202 start=45 span=360 axis=y face=1 {
+    brass_claw_foot
+  }
+
+  // Turned Victorian mahogany pedestal profile (y=0.028 to y=PED_H=0.156)
+  lathe mahogany_turned 0,0.028 0.224,0.028 0.230,0.038 0.214,0.052 0.200,0.058 0.174,0.078 0.158,0.098 0.165,0.114 0.194,0.130 0.224,0.144 0.224,0.156 0,0.156 n=60 sharp=55
+
+  // Inlaid polished brass trim rings hugging the turned wood coves & plinth
+  ring polished_brass 0 0.040 0 0.228 0.0050 n=60
+  ring weathered_brass 0 0.098 0 0.160 0.0048 n=52
+  ring polished_brass 0 0.146 0 0.224 0.0052 n=60
+
+  // 12 decorative gilded brass rosette studs around the upper mahogany cove
+  radial 12 r=0.180 start=15 span=360 axis=y face=1 {
+    ball polished_brass 0 0.122 0 0.0058
+  }
+}
+
+// Engraved Brass Zodiac & Compass Horizon Dial Plate Assembly
+def dial_plate_assembly {
+  // Heavy beveled brass bezel housing (local y=0 to y=0.018)
+  cyl weathered_brass 0 0.009 0 0.226 0.018 0.218 bevel=0.003 n=60
+  // Outer raised gilded bezel lip
+  ring polished_brass 0 0.018 0 0.215 0.0058 n=60
+  // Inner recessed bronze bezel frame
+  ring darkened_bronze 0 0.0185 0 0.205 0.0032 n=60
+
+  // Circular-masked engraved 2D enamel & gold dial plate (flush at y=0.0188, rotated to face 3/4 hero view)
+  decal dial_enamel 0 0.0188 0 0.410 0.410 rx=-90 ry=34
+
+  // 24 raised 3D brass graduation ticks on the outer bezel rim
+  radial 24 r=0.213 start=0 span=360 axis=y face=1 {
+    if mod(i, 6) == 0 {
+      box polished_brass 0 0.022 0 0.015 0.0048 0.0048 bevel=0.0006
+    } else {
+      box weathered_brass 0 0.021 0 0.009 0.0032 0.0026 bevel=0.0004
+    }
+  }
+}
+
+// Seamless Curved Victorian Brass Quadrant Support Cradle Arm (connects bezel cleanly to horizon ring)
+def quadrant_cradle_arm {
+  // Outer quarter-arch curve: u=0 at (0.208, DIAL_TOP) -> u=1 at (ARM_R_HORIZ=0.288, SUN_Y=1.268)
+  sweep weathered_brass 26 0.0068-0.0016*u 0.208+(ARM_R_HORIZ-0.208)*sin(u*90) DIAL_TOP+(SUN_Y-DIAL_TOP)*(1.0-cos(u*90)) 0 n=12
+  // Inner reinforcing scroll brace connecting (0.168, DIAL_TOP+0.004) seamlessly into outer arch at u=0.55
+  // At u=0.55 on outer arch: r = 0.208 + 0.080*sin(49.5) = 0.2688, y = DIAL_TOP + 0.374*(1 - cos(49.5)) = DIAL_TOP + 0.1311
+  sweep polished_brass 18 0.0040 0.168+0.1008*u+0.016*sin(u*180) DIAL_TOP+0.004+0.1271*u-0.014*sin(u*180) 0 n=10
+  // Brass mounting flange feet on bezel
+  cyl polished_brass 0.208 DIAL_TOP+0.006 0 0.012 0.012 0.009 bevel=0.002 n=16
+  cyl polished_brass 0.168 DIAL_TOP+0.005 0 0.009 0.010 0.007 bevel=0.0015 n=14
+  // Upper brass clamp bracket cradling the horizon ring
+  box polished_brass ARM_R_HORIZ SUN_Y-0.009 0 0.024 0.016 0.018 bevel=0.002
+}
+
+// Exposed Skeletonized Brass Clockwork Gear Train (4D animated meshing gears)
+def clockwork_gear_train {
+  // Central vertical fluted brass drive column from dial plate up to the Sun
+  lathe polished_brass 0,DIAL_TOP 0.030,DIAL_TOP 0.030,DIAL_TOP+0.012 0.018,DIAL_TOP+0.020 0.013,GALLERY_Y+0.015 0.010,SUN_Y-0.044 0.017,SUN_Y-0.037 0.008,SUN_Y-0.032 0,SUN_Y-0.032 n=32
+
+  // 4 slender turned brass gallery pillars supporting the upper skeleton spider ring
+  radial 4 r=0.136 start=45 span=360 axis=y face=1 {
+    lathe weathered_brass 0,DIAL_TOP 0.009,DIAL_TOP 0.009,DIAL_TOP+0.008 0.0052,DIAL_TOP+0.018 0.0068,DIAL_TOP+0.042 0.0050,GALLERY_Y-0.008 0.0085,GALLERY_Y 0,GALLERY_Y n=16
+    ball polished_brass 0 GALLERY_Y+0.007 0 0.0065
+  }
+
+  // Open brass spider-gallery ring framing the gear train
+  ring weathered_brass 0 GALLERY_Y 0 0.136 0.0068 n=48
+  box weathered_brass 0 GALLERY_Y 0 0.270 0.0065 0.011 bevel=0.0012
+  box weathered_brass 0 GALLERY_Y 0 0.011 0.0065 0.270 bevel=0.0012
+  // Turned brass saddle pedestal on gallery supporting the base of the Prime Meridian Ring (at y=SUN_Y-ARM_R_MERID=0.996)
+  lathe polished_brass 0,GALLERY_Y+0.003 0.022,GALLERY_Y+0.003 0.018,GALLERY_Y+0.012 0.014,SUN_Y-ARM_R_MERID-0.006 0.018,SUN_Y-ARM_R_MERID-0.006 0,SUN_Y-ARM_R_MERID-0.006 n=24
+
+  // --- Animated Meshing Gear 1: Central Main Drive Wheel (24T, +28 deg/s) ---
+  joint gear_main 0 GEAR_Y 0 0 1 0 (t * BASE_OMEGA) {
+    at 0 GEAR_Y 0 {
+      open_gear r=0.060 teeth=24 thick=0.010 spokes=6 hub_r=0.016
+    }
+  }
+
+  // --- Animated Meshing Gear 2: Front-Right Bronze Idler Gear (16T, exact -24/16 ratio) ---
+  // Pitch distance = 0.060 + 0.041 + 0.002 = 0.103 placed at angle 26 deg (front-right, clear of 45 deg pillar)
+  let gx2 = 0.103 * cos(26)
+  let gz2 = 0.103 * sin(26)
+  cyl darkened_bronze gx2 (DIAL_TOP+GALLERY_Y)*0.5 gz2 0.0045 (GALLERY_Y-DIAL_TOP) 0.0045 n=14
+  joint gear_idler gx2 GEAR_Y gz2 0 1 0 gear_mesh(t, BASE_OMEGA, 24, 16, 11.25) {
+    at gx2 GEAR_Y gz2 {
+      paint darkened_bronze {
+        open_gear r=0.041 teeth=16 thick=0.0095 spokes=5 hub_r=0.011
+      }
+      // Bright brass eccentric timing pin on one spoke so rotation is unmistakable!
+      cyl polished_brass 0.024 0.008 0 0.0042 0.007 0.0042 n=12
+    }
+  }
+
+  // --- Animated Meshing Gear 3: Upper Concentric Drive Wheel (20T, -21 deg/s) ---
+  let gy_up = GEAR_Y + 0.022
+  joint gear_upper 0 gy_up 0 0 1 0 (-t * BASE_OMEGA * 0.75) {
+    at 0 gy_up 0 {
+      paint polished_brass {
+        open_gear r=0.046 teeth=20 thick=0.0085 spokes=5 hub_r=0.014
+      }
+    }
+  }
+
+  // --- Animated Meshing Gear 4: Front-Left Pinion Gear (12T, meshes with Upper 20T) ---
+  let gx4 = -0.077 * cos(28)
+  let gz4 =  0.077 * sin(28)
+  cyl darkened_bronze gx4 (DIAL_TOP+GALLERY_Y)*0.5 gz4 0.004 (GALLERY_Y-DIAL_TOP) 0.004 n=14
+  joint gear_pinion gx4 gy_up gz4 0 1 0 gear_mesh(t, -BASE_OMEGA * 0.75, 20, 12, 15.0) {
+    at gx4 gy_up gz4 {
+      open_gear r=0.029 teeth=12 thick=0.0085 spokes=4 hub_r=0.009
+    }
+  }
+
+  // --- Animated Side Winding Crank & Vertical Bevel Wheel (at angle 0 deg, completely clear of 45 deg cradle arms!) ---
+  let wx0 = 0.166
+  let wy0 = DIAL_TOP + 0.042
+  let wz0 = 0.000
+  // Horizontal bronze bearing housing extending cleanly along +X from gallery
+  box darkened_bronze 0.140 wy0 0 0.052 0.018 0.018 bevel=0.002
+  joint winding_crank wx0 wy0 wz0 1 0 0 (t * 52.0) {
+    at wx0 wy0 wz0 rz=-90 {
+      // Vertical exposed brass winding gear
+      open_gear r=0.026 teeth=14 thick=0.007 spokes=4 hub_r=0.0085
+      // Crank shaft, brass lever arm, and turned ebony handle
+      cyl polished_brass 0 0.018 0 0.0042 0.036 0.0042 n=14
+      box polished_brass 0.018 0.034 0 0.040 0.0055 0.0085 bevel=0.001
+      at 0.036 0.036 0 {
+        lathe ebony_handle 0,0 0.0055,0 0.008,0.013 0.0065,0.026 0.003,0.030 0,0.030 n=16
+      }
+    }
+  }
+}
+
+// Sculpted Victorian Planetary Arm + Hollow Concentric Brass Sleeve Collar
+def planet_arm r_orb=0.12 y_collar=1.10 {
+  // Hollow lathe collar sleeve hugging central shaft (r_in=0.0135 clears spindle r=0.012 cleanly!)
+  lathe polished_brass 0.0135,y_collar-0.007 0.0195,y_collar-0.007 0.0205,y_collar-0.004 0.0205,y_collar+0.004 0.0195,y_collar+0.007 0.0135,y_collar+0.007 0.0135,y_collar-0.007 n=24 sharp=45
+  // Counterweight finial extending opposite the planet arm
+  rod weathered_brass -0.019 y_collar 0 -0.036 y_collar 0 0.0026
+  ball polished_brass -0.038 y_collar 0 0.0055
+  // Sweeping S-curved brass rod extending out and up to ecliptic plane
+  sweep weathered_brass 20 0.0034-0.0008*u 0.019+(r_orb-0.019)*u y_collar+(SUN_Y-0.020-y_collar)*pow(u,1.35) 0 n=10
+  // Vertical brass stem holding planet cleanly at SUN_Y
+  cyl polished_brass r_orb SUN_Y-0.013 0 0.0028 0.016 0.0022 n=12
+  ring polished_brass r_orb SUN_Y-0.017 0 0.0058 0.0016 n=16
+}
+
+// Complete 4D Mechanical Planetary Orrery (Sun + 5 Planets + Nested Moon Orbit)
+def planetary_orrery {
+  // Central Gilded Burnished Sun at (0, SUN_Y, 0) with meridian bands & solar rays
+  group sun {
+    ball gilded_sun 0 SUN_Y 0 0.038 n=32
+    ring polished_brass 0 SUN_Y 0 0.041 0.0024 n=36
+    at 0 SUN_Y 0 rx=90 {
+      ring polished_brass 0 0 0 0.041 0.0020 n=36
+    }
+    light #ffc766 0 SUN_Y 0 0.09 0.10 shadow=0
+  }
+
+  // 1. Mercury — Fast inner orbit (period = 4.2s -> +257 deg at t=3.0)
+  group mercury {
+    joint orbit_mercury 0 SUN_Y 0 0 1 0 orbit_deg(t, 4.2, -75.0) {
+      planet_arm r_orb=0.072 y_collar=1.182
+      ball mercury_globe 0.072 SUN_Y 0 0.010 n=20
+    }
+  }
+
+  // 2. Venus — Warm amber-gold globe (period = 6.8s -> +159 deg at t=3.0)
+  group venus {
+    joint orbit_venus 0 SUN_Y 0 0 1 0 orbit_deg(t, 6.8, -140.0) {
+      planet_arm r_orb=0.102 y_collar=1.156
+      ball venus_globe 0.102 SUN_Y 0 0.014 n=24
+    }
+  }
+
+  // 3. Earth + Nested Moon Joint (period = 9.5s -> +114 deg; Moon period = 2.1s -> +514 deg)
+  group earth_system {
+    joint orbit_earth 0 SUN_Y 0 0 1 0 orbit_deg(t, 9.5, -28.0) {
+      planet_arm r_orb=0.136 y_collar=1.130
+      at 0.136 SUN_Y 0 rz=OBLIQUITY {
+        ball earth_globe 0 0 0 0.0185 n=28
+        ring polished_brass 0 0 0 0.0215 0.0013 n=28
+      }
+      // Mini brass lunar drive gear beneath Earth
+      at 0.136 SUN_Y-0.023 0 {
+        cyl polished_brass 0 0 0 0.011 0.0045 0.011 n=16
+      }
+      // Nested child kinematic joint for the Moon orbiting Earth!
+      group moon {
+        joint orbit_moon 0.136 SUN_Y 0 0 1 0 orbit_deg(t, 2.1, -30.0) {
+          rod polished_brass 0.136 SUN_Y-0.022 0 0.166 SUN_Y-0.022 0 0.0018
+          rod polished_brass 0.166 SUN_Y-0.022 0 0.166 SUN_Y+0.005 0 0.0016
+          ball moon_silver 0.166 SUN_Y+0.007 0 0.0062 n=16
+        }
+      }
+    }
+  }
+
+  // 4. Mars — Rich rust-red jasper globe (period = 13.0s -> +83 deg at t=3.0)
+  group mars {
+    joint orbit_mars 0 SUN_Y 0 0 1 0 orbit_deg(t, 13.0, -162.0) {
+      planet_arm r_orb=0.168 y_collar=1.102
+      ball mars_globe 0.168 SUN_Y 0 0.0135 n=22
+    }
+  }
+
+  // 5. Saturn — Grand ringed outer showcase planet (starts front-left at -115 deg -> sweeps to front-right at -25 deg at t=3.0!)
+  group saturn {
+    joint orbit_saturn 0 SUN_Y 0 0 1 0 orbit_deg(t, 12.0, -115.0) {
+      planet_arm r_orb=0.200 y_collar=1.074
+      at 0.200 SUN_Y 0 rx=25 rz=-16 {
+        ball saturn_globe 0 0 0 0.0195 n=28
+        lathe saturn_rings 0.025,-0.0013 0.038,-0.0013 0.038,0.0013 0.025,0.0013 0.025,-0.0013 n=44 sharp=40
+        ring polished_brass 0 0 0 0.0395 0.0012 n=44
+      }
+    }
+  }
+}
+
+// Ornate Armillary Sphere Cage (Fixed Horizon & Meridian + Precessing Celestial Cage)
+def armillary_cage_assembly {
+  // 4 curved brass quadrant cradle arms sweeping cleanly from dial bezel to horizon ring
+  radial 4 r=0 start=45 span=360 axis=y face=1 {
+    quadrant_cradle_arm
+  }
+
+  // Wide Horizontal Horizon Ring at SUN_Y
+  at 0 SUN_Y 0 {
+    lathe weathered_brass ARM_R_HORIZ-0.015,-0.0065 ARM_R_HORIZ+0.015,-0.0065 ARM_R_HORIZ+0.015,0.0065 ARM_R_HORIZ-0.015,0.0065 ARM_R_HORIZ-0.015,-0.0065 n=72 sharp=45
+    ring polished_brass 0 0.0065 0 ARM_R_HORIZ+0.015 0.0022 n=72
+    ring polished_brass 0 -0.0065 0 ARM_R_HORIZ+0.015 0.0022 n=72
+    radial 36 r=ARM_R_HORIZ start=0 span=360 axis=y face=1 {
+      if mod(i, 3) == 0 {
+        box polished_brass 0 0.0075 0 0.019 0.0024 0.0032
+      } else {
+        box darkened_bronze 0 0.0072 0 0.011 0.0018 0.0019
+      }
+    }
+  }
+
+  // Outer Fixed Prime Meridian Ring (vertical in XY plane, base sits at y=0.996 cleanly above gallery y=0.970)
+  at 0 SUN_Y 0 rx=90 {
+    lathe weathered_brass ARM_R_MERID-0.008,-0.0065 ARM_R_MERID+0.008,-0.0065 ARM_R_MERID+0.008,0.0065 ARM_R_MERID-0.008,0.0065 ARM_R_MERID-0.008,-0.0065 n=72 sharp=45
+    ring polished_brass 0 0 0 ARM_R_MERID+0.008 0.0022 n=72
+    radial 36 r=ARM_R_MERID start=0 span=360 axis=y face=1 {
+      box polished_brass 0 0.007 0 0.010 0.0018 0.0020
+    }
+  }
+
+  // Turned Brass Spire Finial crowning the Prime Meridian Ring (top at y=1.630)
+  at 0 SUN_Y+ARM_R_MERID+0.008 0 {
+    lathe polished_brass 0,0 0.018,0 0.015,0.008 0.008,0.016 0.013,0.025 0.009,0.034 0.011,0.042 0.004,0.062 0.0015,0.080 0,0.084 n=28
+    ring weathered_brass 0 0.025 0 0.014 0.0024 n=24
+  }
+
+  // --- Slowly Rotating Inner Celestial Armillary Cage (tilted by OBLIQUITY) ---
+  joint celestial_rotation 0 SUN_Y 0 -0.3978 0.9175 0 (t * 16.0) {
+    at 0 SUN_Y 0 rz=OBLIQUITY {
+      ring polished_brass 0 0 0 ARM_R_INNER 0.0044 n=64
+      ring weathered_brass 0  0.0978 0 0.2257 0.0034 n=56
+      ring weathered_brass 0 -0.0978 0 0.2257 0.0034 n=56
+      ring polished_brass 0  0.2257 0 0.0978 0.0028 n=40
+      ring polished_brass 0 -0.2257 0 0.0978 0.0028 n=40
+
+      at 0 0 0 rx=90 {
+        ring weathered_brass 0 0 0 ARM_R_INNER-0.002 0.0034 n=64
+      }
+      at 0 0 0 rz=90 {
+        ring weathered_brass 0 0 0 ARM_R_INNER-0.002 0.0034 n=64
+      }
+
+      // Broad Slanted Ecliptic Zodiac Band with 12 gilded medallions
+      at 0 0 0 rz=-OBLIQUITY {
+        lathe weathered_brass ARM_R_INNER+0.003,-0.014 ARM_R_INNER+0.009,-0.014 ARM_R_INNER+0.009,0.014 ARM_R_INNER+0.003,0.014 ARM_R_INNER+0.003,-0.014 n=64 sharp=45
+        ring polished_brass 0  0.014 0 ARM_R_INNER+0.009 0.0018 n=64
+        ring polished_brass 0 -0.014 0 ARM_R_INNER+0.009 0.0018 n=64
+        radial 12 r=ARM_R_INNER+0.010 start=15 span=360 axis=y face=1 {
+          ball polished_brass 0 0 0 0.0050 0.0072 0.0072
+        }
+      }
+
+      // Celestial Polar Axis Spear (shortened south tail clears clockwork gallery cleanly!)
+      rod polished_brass 0 -ARM_R_INNER-0.016 0 0 ARM_R_INNER+0.044 0 0.0028
+      cyl polished_brass 0 ARM_R_INNER+0.056 0 0.0085 0.024 0.0005 n=16
+      ball polished_brass 0 -ARM_R_INNER-0.018 0 0.0065
+    }
+  }
+}
+
+// ============================================================================
+// 5. Observatory Tabletop Storytelling Props (Notebook & Magnifying Loupe)
+// ============================================================================
+
+// Open Leather-Bound Celestial Ephemeris Notebook (bottom cleanly at local y=0)
+def celestial_notebook {
+  box leather_book -0.095 0.0035 0 0.184 0.007 0.244 bevel=0.0015
+  box leather_book  0.095 0.0035 0 0.184 0.007 0.244 bevel=0.0015
+  // Flat-bottomed beveled leather spine resting cleanly at y=0 (zero table clipping)
+  box leather_book 0 0.0045 0 0.022 0.009 0.246 bevel=0.0025
+
+  box parchment_edges -0.090 0.0135 0 0.172 0.014 0.232 bevel=0.001
+  box parchment_edges  0.090 0.0135 0 0.172 0.014 0.232 bevel=0.001
+
+  decal notes_page_mat -0.090 0.0210 0 0.168 0.228 rx=-90
+  decal star_page_mat   0.090 0.0210 0 0.168 0.228 rx=-90
+
+  // Symmetric brass corner protectors via mirror
+  mirror xz {
+    box polished_brass 0.178 0.0048 0.114 0.020 0.0092 0.020 bevel=0.001
+  }
+  // Thin brass bookmark rod laid across the center gutter
+  rod polished_brass 0 0.0220 -0.116 0.015 0.0220 0.128 0.0018
+  ball polished_brass 0.016 0.0220 0.132 0.0042
+}
+
+// Victorian Brass & Ebony Magnifying Loupe (entire bezel & handle bottom >= y=0, zero table clipping!)
+def brass_magnifying_loupe {
+  // Heavy turned brass lens bezel ring resting flat on tabletop (y=0.000 to y=0.022)
+  lathe weathered_brass 0.046,0.000 0.059,0.000 0.061,0.003 0.061,0.019 0.057,0.022 0.046,0.022 0.046,0.000 n=44 sharp=45
+  ring polished_brass 0 0.022 0 0.054 0.0024 n=44
+  ring polished_brass 0 0.0025 0 0.056 0.0022 n=44
+
+  // Thick biconvex optical glass lens seated inside the bezel
+  ball optical_glass 0 0.011 0 0.047 0.0075 0.047 n=32
+
+  // Brass neck ferrule & turned ebony handle centered at y=0.013 (max r=0.0125 -> bottom y=+0.0005 > 0!)
+  at 0.060 0.0130 0 rz=-90 {
+    lathe polished_brass 0,0 0.0085,0 0.0095,0.008 0.0070,0.020 0.0090,0.028 0,0.028 n=20
+    lathe ebony_handle 0,0.028 0.0085,0.028 0.0110,0.062 0.0125,0.100 0.0110,0.132 0.0075,0.146 0,0.146 n=24
+    lathe polished_brass 0,0.146 0.0078,0.146 0.0088,0.154 0.0042,0.164 0,0.166 n=20
+  }
+}
+
+// ============================================================================
+// 6. Complete 4D Scene Assembly (scene)
+// ============================================================================
+scene victorian_orrery {
+  timeline duration=6.0 fps=24 loop=1
+
+  // Moody museum observatory lighting for dramatic metallic chiaroscuro
+  sky #0b0e16 0.28 0.0 studio=1
+  // Warm golden museum spotlight sun from front-left-above
+  sun #ffe2b0 3.2 -0.56 0.72 0.54
+  // Cool moonlight-indigo rim light from back-left to separate brass silhouette from dark backdrop
+  light #7eaef0 -0.90 1.80 -0.82 0.35 4.8
+  // Warm low fill from front-right to gleam off the meshing gears, loupe & bezel
+  light #ffd296 1.05 1.24 0.96 0.30 3.8
+
+  // Hero 3/4 camera framing the full spire finial, planets inside horizon bowl, dial plate, notebook & full loupe
+  camera 0.88 1.58 1.24 0.00 1.13 0.03 42
+
+  // Observatory Mahogany Table (compact museum display proportions -> tight 2x2 turnaround sheet!)
+  group observatory_table {
+    // Tabletop slab: thickness 0.050, center y = 0.695 -> exact top at TABLE_TOP = 0.720
+    box table_mahogany 0 TABLE_TOP-0.025 0 1.32 0.050 0.84 bevel=0.008
+    // Brass edge trim molding along apron
+    box weathered_brass 0 TABLE_TOP-0.052 0 1.26 0.008 0.78 bevel=0.002
+    // Under-table apron frame
+    box table_mahogany 0 TABLE_TOP-0.088 0 1.20 0.068 0.72 bevel=0.004
+    // 4 symmetric table legs via 2D grid down to y=0.0
+    grid 2 2 dx=1.12 dz=0.64 centered=1 {
+      box table_mahogany 0 (TABLE_TOP-0.050)*0.5 0 0.068 TABLE_TOP-0.050 0.068 bevel=0.006
+      box polished_brass 0 0.045 0 0.072 0.090 0.072 bevel=0.004
+    }
+    // 4 inlaid brass corner medallions flush on tabletop
+    grid 2 2 dx=1.20 dz=0.72 centered=1 {
+      cyl polished_brass 0 TABLE_TOP+0.0008 0 0.016 0.0016 0.016 n=20
+    }
+  }
+
+  // Hero Centerpiece: Turned Mahogany Pedestal resting cleanly on TABLE_TOP
+  group orrery_pedestal 0 TABLE_TOP 0 {
+    orrery_pedestal_base
+  }
+
+  // Engraved Brass Zodiac & Compass Dial Plate resting cleanly on pedestal top (DIAL_Y)
+  group dial_plate 0 DIAL_Y 0 {
+    dial_plate_assembly
+  }
+
+  // Exposed Animated Mechanical Clockwork Gear Train
+  group gear_train {
+    clockwork_gear_train
+  }
+
+  // Concentric 4D Planetary Orrery
+  group orrery_planets {
+    planetary_orrery
+  }
+
+  // Ornate Armillary Sphere Cage & Precessing Celestial Rings
+  group armillary_sphere {
+    armillary_cage_assembly
+  }
+
+  // Open Celestial Ephemeris Notebook on left-front of tabletop
+  group celestial_notebook -0.39 TABLE_TOP 0.18 ry=24 {
+    celestial_notebook
+  }
+
+  // Victorian Brass & Ebony Magnifying Loupe placed prominently on right-foreground of tabletop!
+  group brass_loupe 0.35 TABLE_TOP -0.06 ry=-32 {
+    brass_magnifying_loupe
+  }
+}

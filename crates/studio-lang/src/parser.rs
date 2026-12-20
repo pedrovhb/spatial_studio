@@ -327,7 +327,12 @@ pub fn parse_program(src: &str) -> Result<Vec<TopLevel>> {
                     line: stmt.span.line,
                     message: format!("'{}' requires a name", stmt.op),
                 })?;
-                if !is_ident(&name) || matches!(name.as_str(), "scene" | "mat" | "def" | "tex") {
+                if !is_ident(&name)
+                    || matches!(
+                        name.as_str(),
+                        "scene" | "mat" | "def" | "tex" | "const" | "let" | "fn"
+                    )
+                {
                     return Err(LangError::Syntax {
                         line: stmt.span.line,
                         message: format!("invalid top-level name '{name}'"),
@@ -335,11 +340,49 @@ pub fn parse_program(src: &str) -> Result<Vec<TopLevel>> {
                 }
                 (stmt.op.clone(), name)
             }
+            "const" | "let" => {
+                let first = stmt.words.first().ok_or_else(|| LangError::Syntax {
+                    line: stmt.span.line,
+                    message: format!("'{}' requires a variable name and expression", stmt.op),
+                })?;
+                let name = first.split('=').next().unwrap_or("").to_string();
+                if !is_ident(&name)
+                    || matches!(
+                        name.as_str(),
+                        "scene" | "mat" | "def" | "tex" | "const" | "let" | "fn"
+                    )
+                {
+                    return Err(LangError::Syntax {
+                        line: stmt.span.line,
+                        message: format!("invalid constant name '{name}'"),
+                    });
+                }
+                ("const".to_string(), name)
+            }
+            "fn" => {
+                let first = stmt.words.first().ok_or_else(|| LangError::Syntax {
+                    line: stmt.span.line,
+                    message: "fn requires signature: fn name(p1, p2) = expr".into(),
+                })?;
+                let name = first.split('(').next().unwrap_or("").to_string();
+                if !is_ident(&name)
+                    || matches!(
+                        name.as_str(),
+                        "scene" | "mat" | "def" | "tex" | "const" | "let" | "fn"
+                    )
+                {
+                    return Err(LangError::Syntax {
+                        line: stmt.span.line,
+                        message: format!("invalid function name '{name}'"),
+                    });
+                }
+                ("fn".to_string(), name)
+            }
             other => {
                 return Err(LangError::Syntax {
                     line: stmt.span.line,
                     message: format!(
-                        "top-level statement must be tex, mat, def, or scene; got '{other}'"
+                        "top-level statement must be const, let, fn, tex, mat, def, or scene; got '{other}'"
                     ),
                 });
             }

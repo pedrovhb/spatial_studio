@@ -63,7 +63,9 @@ impl Project {
             self.order.push(entry.name.clone());
         }
         self.sources.insert(entry.name.clone(), entry.source);
-        self.screen = entry.name;
+        if matches!(entry.kind.as_str(), "tex" | "mat" | "def" | "scene") {
+            self.screen = entry.name;
+        }
         self.inspection.clear();
     }
 

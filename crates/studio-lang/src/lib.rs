@@ -8,7 +8,7 @@ pub mod parser;
 pub mod project;
 pub mod wgsl;
 
-pub use expr::{eval_expr, parse_expr, EvalContext, Expr, Value};
+pub use expr::{eval_expr, parse_expr, parse_fn_decl, substitute_expr, EvalContext, Expr, UserFn, Value};
 pub use parser::{parse_program, parse_statements, Block, Span, Statement, TopLevel};
 pub use project::{Project, ProjectChange};
 pub use wgsl::{emit_wgsl_expr, ShaderExprError};

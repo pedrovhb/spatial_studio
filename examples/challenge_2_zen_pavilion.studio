@@ -1,0 +1,1052 @@
+// Challenge 2: Japanese Zen Tea Pavilion & Bonsai Courtyard Garden (Refined Pass)
+// Showcases: const, fn, tex (grad/text/ring/arc/poly), multi-channel PBR mat (ny/ao/curv/fbm/voronoi/sss/weave/coat),
+// recursive def (gnarled Japanese maple bonsai), sdf (smin/sdiff/displace/for/mirror for stone toro lantern,
+// tsukubai water basin, ruffled maple foliage clouds, organic stepping stones & craggy mossy boulders),
+// surface (curved Japanese roof & rippled koi pond), mirror + grid (timber joinery, shoji lattice, rafters),
+// drape (hanging 3-panel indigo silk noren), drop (veranda tea set & cushions), and scatter (pebbles & fallen leaves).
+
+// ============================================================================
+// 1. GLOBAL CONSTANTS & HELPER FUNCTIONS
+// ============================================================================
+
+const VERANDA_Y = 0.42
+const PAV_X     = -1.05
+const PAV_Z     = -1.40
+const EAVE_Y    = 2.52
+
+const POND_X    = 2.38
+const POND_Z    = 1.48
+const WATER_Y   = 0.055
+
+const LANTERN_X = 0.72
+const LANTERN_Z = 1.92
+
+const TREE_X    = 2.82
+const TREE_Z    = -0.52
+
+const TSUK_X    = 1.72
+const TSUK_Z    = 0.34
+
+const CEDAR_DARK   = #331d10
+const CEDAR_WARM   = #784826
+const MOSS_DEEP    = #1b3211
+const MOSS_LUSH    = #426920
+const MAPLE_DEEP   = #4f0907
+const MAPLE_RED    = #b31c12
+const MAPLE_SCARL  = #d64516
+const MAPLE_AMBER  = #e58a22
+const INDIGO_CLOTH = #14223b
+const WARM_LANTERN = #ffc970
+
+// Graceful concave Japanese roof curve (sori) from ridge (0) to eave (1)
+fn roof_drop(s) = 1.18 * (s ** 1.62)
+// Subtle upward corner flare at outer roof corners
+fn corner_flare(ax, az) = 0.16 * (ax ** 3) * (az ** 2)
+// Concentric pond water capillary ripples emanating near tsukubai overflow (u=0.22, v=0.24)
+fn pond_ripple(u, v) = 0.009 * sin(hypot(u - 0.22, v - 0.24) * 1440) * exp(-hypot(u - 0.22, v - 0.24) * 3.6)
+// Deterministic organic wave for bonsai branch angles
+fn branch_wave(seed, d) = sin(seed * 57.3 + d * 113.7)
+
+// ============================================================================
+// 2. 2D PROCEDURAL TEXTURES (`tex` with `grad`, `text`, geometric crests)
+// ============================================================================
+
+// Carved dark cedar wooden signboard hanging under the pavilion eave
+tex pavilion_sign 512 {
+  grad #362012 #1d1008 dir=v
+  // Outer carved gold-leaf frame & inner dark recessed panel
+  rect #c49a4c 0.03 0.06 0.94 0.88
+  rect #26150b 0.055 0.11 0.89 0.78
+  rect #7d5b2d 0.075 0.145 0.85 0.71
+  rect #201209 0.088 0.17 0.824 0.66
+  // Corner brass joinery studs
+  for cx 0.115,0.885 {
+    for cy 0.22,0.78 {
+      circle #d4ab58 cx cy 0.015
+    }
+  }
+  // Red hanko (calligrapher seal stamp) tucked neatly on left
+  rect #b0261a 0.115 0.34 0.056 0.30
+  rect #201209 0.123 0.37 0.040 0.24
+  rect #b0261a 0.130 0.39 0.026 0.20
+  line #f2e2c2 0.136 0.43 0.150 0.43 0.007
+  line #f2e2c2 0.143 0.43 0.143 0.55 0.007
+  // Crisp well-margined vector stroke typography
+  text #f2e0b4 0.56 0.37 0.132 "SABI AN" align=center weight=0.14 track=0.18
+  line #c49a4c 0.23 0.58 0.85 0.58 0.012
+  text #d4bc88 0.56 0.69 0.060 "ZEN TEA PAVILION" align=center weight=0.12 track=0.15
+}
+
+// Hanging indigo silk noren crest texture (Zen enso brush circle & motto)
+tex noren_crest 512 {
+  grad #182b4a #0e192e dir=v
+  // Woven indigo kasuri horizontal stripes
+  for y 0.08..0.92..0.14 {
+    rect #223b66 0.0 y 1.0 0.014 alpha=0.50
+  }
+  // White Zen enso circle via arc
+  arc #efe8d8 0.50 0.42 0.24 -25 295 0.058
+  arc #d8cfbc 0.50 0.42 0.23 15 265 0.026 alpha=0.65
+  // Crimson seal stamp
+  rect #b0281e 0.65 0.56 0.07 0.09
+  text #efe8d8 0.50 0.79 0.085 "WA KEI" align=center weight=0.13 track=0.20
+}
+
+// Interior tokonoma hanging scroll (kakejiku)
+tex tokonoma_scroll 512 {
+  grad #dfd3b8 #cbbd9c dir=v
+  // Deep forest-sage silk brocade mounting borders
+  rect #2e3d2d 0.0 0.0 1.0 0.14
+  rect #2e3d2d 0.0 0.86 1.0 0.14
+  rect #4a5944 0.0 0.14 0.09 0.72
+  rect #4a5944 0.91 0.14 0.09 0.72
+  rect #c49d4e 0.09 0.14 0.82 0.016
+  rect #c49d4e 0.09 0.844 0.82 0.016
+  // Sumi-e ink mountain silhouette & enso moon
+  arc #1d1b18 0.50 0.36 0.14 -20 305 0.038
+  poly #34312c 0.12,0.74 0.34,0.52 0.56,0.68 0.74,0.48 0.88,0.74 alpha=0.78
+  poly #1b1a17 0.12,0.78 0.42,0.60 0.68,0.72 0.88,0.64 0.88,0.78 alpha=0.90
+  text #1b1916 0.50 0.20 0.058 "QUIET MIND" align=center weight=0.12 track=0.16
+  rect #ad261a 0.76 0.76 0.06 0.06
+}
+
+// ============================================================================
+// 3. MULTI-CHANNEL PROCEDURAL PBR MATERIALS (`mat`)
+// ============================================================================
+
+// Weathered warm Japanese hinoki / cedar timber (posts, shoji frames, rafters)
+mat weathered_cedar {
+  let g1 = fbm(wx * 2.4, wy * 16.0, wz * 2.4) * 0.5 + 0.5
+  let rings = 0.5 + 0.5 * sin(wx * 32.0 + wz * 28.0 + g1 * 14.0)
+  let grain = smooth(0.16, 0.86, rings)
+  let age = smooth(0.35, 0.82, fbm(wx * 3.8, wy * 2.2, wz * 3.8) * 0.5 + 0.5)
+  let base = mix(CEDAR_DARK, CEDAR_WARM, grain * 0.78 + 0.12)
+  let weathered = mix(base, #524234, age * 0.24)
+  color = weathered * (0.64 + ao * 0.36)
+  rough = clamp(0.56 + (1 - grain) * 0.22 + age * 0.12, 0.38, 0.92)
+  bump = grain * 0.28 + fbm(wx * 18, wy * 26, wz * 18) * 0.16
+}
+
+// Charred / dark oiled yakisugi structural beam & roof trim timber
+mat dark_timber {
+  let g = fbm(wx * 3.5, wy * 18.0, wz * 3.5) * 0.5 + 0.5
+  let streak = smooth(0.25, 0.80, 0.5 + 0.5 * sin(wx * 38 + wz * 38 + g * 12))
+  color = mix(#160e0a, #301f14, streak * 0.65 + g * 0.35) * (0.68 + ao * 0.32)
+  rough = clamp(0.52 + (1 - streak) * 0.28, 0.36, 0.90)
+  coat = 0.14
+  coat_rough = 0.34
+  bump = streak * 0.30 + g * 0.16
+}
+
+// Polished warm cypress veranda floorboards (engawa)
+mat engawa_plank {
+  let plank_idx = floor((wz + 4.0) * 5.2)
+  let edge_gap = smooth(0.92, 0.99, fract((wz + 4.0) * 5.2))
+  let g = fbm(wx * 2.2 + plank_idx * 1.7, wy * 6.0, wz * 18.0) * 0.5 + 0.5
+  let ring_v = smooth(0.18, 0.85, 0.5 + 0.5 * sin(wx * 18.0 + g * 15.0))
+  let wood = mix(#52301a, #8d5830, ring_v * 0.72 + fract(plank_idx * 0.37) * 0.22)
+  color = mix(wood, #1c1008, edge_gap * 0.88) * (0.70 + ao * 0.30)
+  rough = clamp(0.30 + (1 - ring_v) * 0.18 + edge_gap * 0.5, 0.20, 0.88)
+  coat = 0.42
+  coat_rough = 0.16
+  bump = (1 - edge_gap) * (ring_v * 0.16) - edge_gap * 0.48
+}
+
+// Moss-on-carved-granite using ny (upward normal), ao (crevices), curv, and fbm
+mat mossy_granite {
+  let n1 = fbm(wx * 6.8, wy * 6.8, wz * 6.8) * 0.5 + 0.5
+  let speckle = fbm(wx * 42.0, wy * 42.0, wz * 42.0) * 0.5 + 0.5
+  let lichen = smooth(0.58, 0.82, fbm(wx * 14.0 + 3.1, wy * 14.0, wz * 14.0) * 0.5 + 0.5)
+  let stone_base = mix(#47453f, #77746b, speckle * 0.72 + n1 * 0.28)
+  let stone_worn = mix(stone_base, #949184, smooth(0.16, 0.55, curv) * 0.45)
+  let stone_lichen = mix(stone_worn, #758060, lichen * 0.32)
+  // Lush deep-emerald moss thrives on upward-facing (ny > 0.42) & sheltered crevice (1 - ao) surfaces
+  let moss_mask = smooth(0.42, 0.84, ny + (n1 - 0.48) * 0.52 + (1 - ao) * 0.28)
+  let moss_col = mix(MOSS_DEEP, MOSS_LUSH, smooth(0.28, 0.78, fbm(wx * 18, wy * 18, wz * 18) * 0.5 + 0.5))
+  color = mix(stone_lichen, moss_col, moss_mask * 0.90) * (0.62 + ao * 0.38)
+  rough = mix(clamp(0.78 + (1 - speckle) * 0.16, 0.65, 0.96), 0.95, moss_mask)
+  bump = mix(speckle * 0.36 + n1 * 0.28, fbm(wx * 30, wy * 30, wz * 30) * 0.60, moss_mask)
+}
+
+// Darker wet mossy basalt/river boulders around the koi pond
+mat wet_pond_stone {
+  let n1 = fbm(wx * 5.8, wy * 5.8, wz * 5.8) * 0.5 + 0.5
+  let n2 = ridged(wx * 9.0, wy * 9.0, wz * 9.0)
+  let wet = 1 - smooth(0.03, 0.19, wy)
+  let moss = smooth(0.52, 0.88, ny + (n1 - 0.52) * 0.48) * (1 - wet * 0.85)
+  let rock = mix(#2a2d2e, #545650, n1 * 0.65 + n2 * 0.35)
+  let wet_rock = mix(rock, #121616, wet * 0.68)
+  let moss_col = mix(#193010, #3f641e, fbm(wx * 20, wy * 20, wz * 20) * 0.5 + 0.5)
+  color = mix(wet_rock, moss_col, moss * 0.84) * (0.64 + ao * 0.36)
+  rough = mix(mix(0.78, 0.12, wet), 0.94, moss)
+  coat = wet * 0.88
+  coat_rough = 0.06
+  bump = n2 * 0.45 + n1 * 0.32
+}
+
+// Velvet moss garden mound under the bonsai maple & rock triad
+mat velvet_moss {
+  let m1 = fbm(wx * 9.0, wy * 9.0, wz * 9.0) * 0.5 + 0.5
+  let m2 = fbm(wx * 36.0, wy * 36.0, wz * 36.0) * 0.5 + 0.5
+  let col = mix(#1e3612, #4d7522, clamp(m1 * 0.62 + m2 * 0.38 + ny * 0.12, 0, 1))
+  color = col * (0.68 + ao * 0.32)
+  rough = 0.95
+  sss = 0.14
+  bump = m2 * 0.58 + m1 * 0.22
+}
+
+// Raked white shirakawa Zen gravel (crisp parallel waves + concentric rings around rock triad & lantern)
+mat raked_gravel {
+  let d_rock = hypot(wx + 2.65, wz - 1.55)
+  let d_lant = hypot(wx - LANTERN_X, wz - LANTERN_Z)
+  let ring_rock = 1 - smooth(0.55, 1.48, d_rock)
+  let ring_lant = 1 - smooth(0.36, 1.05, d_lant)
+  let g_lin = 0.5 + 0.5 * sin(wz * 18.0 + sin(wx * 1.1) * 1.4)
+  let g_r1  = 0.5 + 0.5 * sin(d_rock * 20.0)
+  let g_r2  = 0.5 + 0.5 * sin(d_lant * 20.0)
+  let groove = mix(mix(g_lin, g_r1, ring_rock), g_r2, ring_lant)
+  let grit = fbm(wx * 48.0, wy * 48.0, wz * 48.0) * 0.5 + 0.5
+  let tone = mix(#7d776a, #e2ddd0, groove * 0.74 + grit * 0.26)
+  color = tone * (0.72 + ao * 0.28)
+  rough = clamp(0.88 + (1 - groove) * 0.10, 0.80, 0.98)
+  bump = groove * 0.95 + grit * 0.24
+}
+
+// Translucent Japanese shoji washi paper with warm candlelit subsurface glow
+mat shoji_paper {
+  let fiber = fbm(wx * 26.0, wy * 26.0, wz * 26.0) * 0.5 + 0.5
+  let warm_grad = smooth(0.45, 2.25, wy)
+  color = mix(#f2d9a8, #fff0cf, fiber * 0.30 + (1 - warm_grad) * 0.45)
+  rough = 0.78
+  sss = 0.82
+  emit = 0.78 * (1.0 - warm_grad * 0.42)
+  bump = fiber * 0.10
+}
+
+// Glazed dark charcoal Japanese ceramic roof tiles (ibushi-kawara) with subtle mossy eaves
+mat kawara_roof {
+  let col_rib = 0.5 + 0.5 * sin(wx * 28.0)
+  let row_step = fract(wz * 5.6)
+  let tile_n = fbm(wx * 6.0, wy * 6.0, wz * 6.0) * 0.5 + 0.5
+  let moss_t = smooth(0.64, 0.94, ny + (tile_n - 0.60) * 0.52) * smooth(2.5, 3.1, wy)
+  let ceramic = mix(#1d2026, #383e47, col_rib * 0.45 + tile_n * 0.35 + (1 - row_step) * 0.20)
+  color = mix(ceramic, #314a1e, moss_t * 0.45) * (0.70 + ao * 0.30)
+  rough = clamp(0.32 + tile_n * 0.22 + moss_t * 0.48, 0.22, 0.92)
+  coat = 0.52 * (1 - moss_t)
+  coat_rough = 0.15
+  bump = col_rib * 0.48 + smooth(0.85, 0.98, row_step) * 0.38
+}
+
+// Deep reflective tranquil koi pond water with ripple shimmer
+mat koi_water {
+  let d = hypot(wx - TSUK_X - 0.30, wz - TSUK_Z - 0.55)
+  let rip = sin(d * 34.0) * exp(-d * 1.45)
+  let micro = fbm(wx * 5.2, 0.0, wz * 5.2)
+  let edge_d = hypot(wx - POND_X, wz - POND_Z)
+  let depth_col = mix(#06191c, #113430, smooth(0.35, 1.15, edge_d))
+  color = mix(depth_col, #2d5a54, clamp(rip * 0.28 + micro * 0.18 + 0.10, 0, 0.45))
+  rough = 0.04
+  coat = 0.96
+  coat_rough = 0.025
+  trans = 0.34
+  bump = rip * 0.36 + micro * 0.16
+}
+
+// Falling clear water stream from bamboo spout
+mat water_stream #cceef4 rough=0.04 trans=0.84 coat=0.92
+
+// Gnarled dark gray-brown Japanese maple bark with basal moss & fissures
+mat maple_bark {
+  let f1 = fbm(wx * 8.0, wy * 14.0, wz * 8.0) * 0.5 + 0.5
+  let ridge = ridged(wx * 14.0, wy * 6.0, wz * 14.0)
+  let moss = smooth(0.54, 0.88, ny + (f1 - 0.52) * 0.5) * (1 - smooth(0.25, 1.25, wy))
+  let bark = mix(#261c16, #4e3f34, f1 * 0.62 + ridge * 0.38)
+  color = mix(bark, #36571d, moss * 0.78) * (0.68 + ao * 0.32)
+  rough = 0.90
+  bump = ridge * 0.52 + f1 * 0.28
+}
+
+// Rich matte-velvet autumn Japanese maple foliage (crimson -> scarlet -> sunlit amber)
+mat maple_foliage {
+  let n1 = fbm(wx * 5.8, wy * 5.8, wz * 5.8) * 0.5 + 0.5
+  let leaf_cell = voronoi_cell(wx * 26.0, wy * 26.0, wz * 26.0)
+  let n2 = fbm(wx * 22.0, wy * 22.0, wz * 22.0) * 0.5 + 0.5
+  let sun_top = clamp(ny * 0.48 + n1 * 0.38 + leaf_cell * 0.22, 0, 1)
+  let mid = mix(MAPLE_DEEP, MAPLE_RED, smooth(0.15, 0.58, sun_top))
+  let bright = mix(mid, MAPLE_SCARL, smooth(0.50, 0.78, sun_top + n2 * 0.15))
+  color = mix(bright, MAPLE_AMBER, smooth(0.74, 0.96, sun_top + leaf_cell * 0.18)) * (0.66 + ao * 0.34)
+  rough = 0.91
+  sss = 0.22
+  bump = n2 * 0.65 + leaf_cell * 0.35
+}
+
+// Deeper shaded burgundy inner-canopy foliage for dramatic layered contrast
+mat maple_foliage_deep {
+  let n = fbm(wx * 16.0, wy * 16.0, wz * 16.0) * 0.5 + 0.5
+  let lc = voronoi_cell(wx * 28.0, wy * 28.0, wz * 28.0)
+  color = mix(#380605, #8a150e, n * 0.65 + lc * 0.35) * (0.64 + ao * 0.36)
+  rough = 0.93
+  sss = 0.15
+  bump = n * 0.55 + lc * 0.30
+}
+
+// Woven deep indigo silk noren curtain with crest texture
+mat noren_silk {
+  let w = weave(u * 40.0, v * 40.0)
+  let tex_col = sample(noren_crest, u, v)
+  color = tex_col * (0.85 + w * 0.15) * (0.76 + ao * 0.24)
+  rough = 0.84
+  sss = 0.24
+  bump = w * 0.22
+}
+
+// Wooden signboard face using `tex` with `text`
+mat signboard_mat {
+  color = sample(pavilion_sign, u, v)
+  rough = 0.44
+  coat = 0.26
+  coat_rough = 0.22
+}
+
+// Hanging interior scroll face
+mat scroll_mat {
+  color = sample(tokonoma_scroll, u, v)
+  rough = 0.82
+}
+
+// Woven rush tatami mat
+mat tatami_rush {
+  let w = weave(wx * 28.0, wz * 28.0)
+  let tone = fbm(wx * 3.0, 0.0, wz * 3.0) * 0.5 + 0.5
+  color = mix(#8e965c, #b4b876, w * 0.45 + tone * 0.45) * (0.76 + ao * 0.24)
+  rough = 0.86
+  bump = w * 0.28
+}
+
+// Warm earthen Japanese plaster wall (juraku-kabe)
+mat earthen_plaster {
+  let n = fbm(wx * 5.0, wy * 5.0, wz * 5.0) * 0.5 + 0.5
+  let grit = fbm(wx * 28.0, wy * 28.0, wz * 28.0) * 0.5 + 0.5
+  let damp = 1 - smooth(0.0, 0.55, wy)
+  color = mix(#bfa987, #d6c5a3, n * 0.65 + grit * 0.35) * (1 - damp * 0.20) * (0.72 + ao * 0.28)
+  rough = 0.92
+  bump = grit * 0.26 + n * 0.14
+}
+
+// Fresh bamboo culm (green-gold with subtle glossy nodes)
+mat fresh_bamboo {
+  let node = smooth(0.86, 0.98, fract(wy * 4.5 + wx * 4.5))
+  let streak = fbm(wx * 24.0, wy * 4.0, wz * 24.0) * 0.5 + 0.5
+  color = mix(mix(#496b2a, #7b9640, streak), #aba862, node * 0.65)
+  rough = 0.36
+  coat = 0.36
+  coat_rough = 0.18
+}
+
+// Natural weathered gray-slate stepping stones with subtle moss edge
+mat stepping_stone {
+  let n = fbm(wx * 7.5, wy * 7.5, wz * 7.5) * 0.5 + 0.5
+  let grit = fbm(wx * 34.0, wy * 34.0, wz * 34.0) * 0.5 + 0.5
+  let edge_m = smooth(0.65, 0.95, (1 - ny) + n * 0.35) * 0.35
+  let rock = mix(#4a4844, #706d66, n * 0.65 + grit * 0.35)
+  color = mix(rock, #365020, edge_m) * (0.74 + ao * 0.26)
+  rough = 0.82
+  bump = grit * 0.30 + n * 0.20
+}
+
+// Accent & prop materials
+mat plinth_slate    #1b1d22 rough=0.76 metal=0.05
+mat black_lacquer   #0c0909 rough=0.10 coat=0.95 coat_rough=0.04
+mat raku_ceramic    #26201e rough=0.34 coat=0.58 coat_rough=0.16
+mat cast_iron_tea   #1a1a1c rough=0.54 metal=0.84
+mat matcha_green    #448222 rough=0.32 sss=0.25
+mat crimson_cushion #7d1914 rough=0.86
+mat indigo_trim     #162236 rough=0.86
+mat lantern_flame   #ffbe55 rough=0.10 emit=22.0
+mat andon_glow      #ffd482 rough=0.18 emit=11.0
+mat koi_orange      #e84612 rough=0.20 coat=0.82
+mat koi_gold        #f0a420 rough=0.20 coat=0.82
+mat koi_white       #f2eee6 rough=0.20 coat=0.82
+mat pond_bed_dark   #0c1614 rough=0.94
+mat river_pebble    #42403c rough=0.72
+mat gold_accent     #cfa248 rough=0.22 metal=0.92
+
+// ============================================================================
+// 4. RECURSIVE BONSAI / JAPANESE MAPLE TREE (`def` recursion + ruffled `sdf` pads)
+// ============================================================================
+
+// Ruffled organic cloud-like autumn maple foliage pad sculpted via `sdf` + `displace`
+def maple_foliage_pad scale=1.0 seed=1 {
+  let s = scale
+  let rot = branch_wave(seed, 5) * 35.0
+  at 0 0 0 ry=rot s=s {
+    // Upper sunlit ruffled crimson-to-amber leaf cloud (SDF with fbm displacement = organic leafy silhouette!)
+    sdf maple_foliage res=22 0 0.03 0 {
+      displace fbm 9.5 0.036 {
+        smin 0.055 {
+          ball  0.00 0.02  0.00 0.24 0.085 0.20
+          ball  0.16 0.00  0.09 0.16 0.068 0.14
+          ball -0.15 0.01 -0.07 0.17 0.065 0.14
+          ball  0.03 0.04 -0.14 0.15 0.060 0.13
+          ball -0.05 0.03  0.14 0.14 0.058 0.12
+        }
+      }
+    }
+    // Shaded burgundy under-canopy volume for natural depth
+    sdf maple_foliage_deep res=18 0 -0.03 0 {
+      displace fbm 10.0 0.028 {
+        smin 0.045 {
+          ball  0.02 0.00  0.00 0.19 0.060 0.16
+          ball -0.12 0.00  0.06 0.13 0.048 0.11
+          ball  0.11 0.00 -0.06 0.12 0.048 0.11
+        }
+      }
+    }
+  }
+}
+
+// Recursive gnarled Japanese maple branching assembly
+def maple_branch depth=4 len=0.68 rad=0.088 seed=1 {
+  let bend = 10.0 * branch_wave(seed, depth)
+  let twist = 16.0 * branch_wave(seed + 3, depth)
+  let h1 = len * 0.54
+  let h2 = len * 0.50
+  let r_mid = rad * 0.80
+  let r_tip = rad * 0.62
+
+  // Lower curved segment
+  rod maple_bark 0 0 0 0 h1 0 rad r_mid
+  // Upper gnarled continuation segment
+  at 0 h1 0 rx=bend rz=twist*0.42 {
+    rod maple_bark 0 0 0 0 h2 0 r_mid r_tip
+
+    if depth>1 {
+      // Primary sweeping child bough (cantilevered graceful horizontal spread)
+      let lean_z = 28.0 + 9.0 * branch_wave(seed, depth + 2)
+      let lean_x = 16.0 * branch_wave(seed + 7, depth)
+      let yaw1 = 44.0 + 26.0 * branch_wave(seed + 1, depth)
+      at 0 h2*0.95 0 ry=yaw1 rx=lean_x rz=lean_z {
+        maple_branch depth=depth-1 len=len*0.75 rad=r_tip*0.86 seed=seed*2+1
+      }
+      // Secondary counter-balancing bough
+      let yaw2 = -114.0 + 24.0 * branch_wave(seed + 5, depth)
+      let lean_z2 = 32.0 + 8.0 * branch_wave(seed + 4, depth)
+      at 0 h2*0.84 0 ry=yaw2 rx=-lean_x*0.65 rz=lean_z2 {
+        maple_branch depth=depth-1 len=len*0.66 rad=r_tip*0.76 seed=seed*3+2
+      }
+      // Tertiary crown leader at upper branching levels
+      if depth>=3 {
+        at 0 h2*0.98 0 ry=158 rx=12 rz=18 {
+          maple_branch depth=depth-2 len=len*0.56 rad=r_tip*0.66 seed=seed*5+4
+        }
+      }
+    } else {
+      // Terminal twigs + ruffled layered autumn maple foliage clouds
+      at 0 h2 0 {
+        maple_foliage_pad scale=1.06 seed=seed
+      }
+      at 0 h2*0.68 0 ry=72 rz=34 {
+        rod maple_bark 0 0 0 0 len*0.52 0 r_tip*0.72 r_tip*0.35
+        at 0 len*0.52 0 {
+          maple_foliage_pad scale=0.80 seed=seed+9
+        }
+      }
+    }
+  }
+}
+
+def bonsai_maple_tree {
+  group bonsai_tree {
+    // Mossy earth mound anchoring the specimen Japanese maple
+    sdf velvet_moss res=36 0 0.08 0 {
+      displace fbm 4.5 0.025 {
+        smin 0.12 {
+          ball 0 -0.10 0 0.90 0.24 0.82
+          ball -0.32 -0.12 0.24 0.54 0.18 0.48
+          ball 0.34 -0.14 -0.22 0.50 0.18 0.46
+        }
+      }
+    }
+    // Gnarled buttressed nebari root flare sculpted with SDF smooth union
+    sdf maple_bark res=36 0 0.20 0 {
+      displace fbm 10.0 0.014 {
+        smin 0.055 {
+          capsule 0 -0.10 0 -0.10 0.44 0.08 0.115
+          for a 0..300..60 {
+            let rx = cos(a) * 0.34
+            let rz = sin(a) * 0.34
+            capsule 0 -0.02 0 rx -0.14 rz 0.044
+          }
+        }
+      }
+    }
+    // Main sweeping trunk arching gracefully forward-left over the pond & tsukubai (seamless nebari taper!)
+    at -0.08 0.44 0.05 ry=-18 rz=20 rx=10 {
+      maple_branch depth=4 len=0.76 rad=0.108 seed=3
+    }
+    // Lower bonsai accent bough reaching gracefully over the koi pond
+    at -0.02 0.42 0.07 ry=-52 rz=48 rx=12 {
+      maple_branch depth=3 len=0.58 rad=0.066 seed=11
+    }
+  }
+}
+
+// ============================================================================
+// 5. MOSSY CARVED STONE TORO LANTERN (`sdf` with smin, sdiff, displace, for)
+// ============================================================================
+
+def stone_toro_lantern {
+  group lantern {
+    // Sculpted mossy granite Kasuga/Yukimi hybrid toro lantern resting cleanly on ground (Y=0)
+    sdf mossy_granite res=50 0 0.68 0 {
+      sdiff 0.010 {
+        displace fbm 13.0 0.005 {
+          smin 0.026 {
+            // Hexagonal flared stone base (kiso)
+            cyl 0 -0.62 0 0.23 0.12
+            for a 0..300..60 {
+              capsule cos(a)*0.11 -0.64 sin(a)*0.11 cos(a)*0.22 -0.64 sin(a)*0.22 0.040
+            }
+            // Tapered carved shaft (sao) with central lotus collar
+            capsule 0 -0.56 0 0 -0.12 0 0.078
+            torus 0 -0.34 0 0.085 0.018
+            // Middle platform (chudai) with carved lotus petals
+            cyl 0 -0.08 0 0.205 0.085
+            for a 0..300..60 {
+              ball cos(a)*0.165 -0.10 sin(a)*0.165 0.048 0.038 0.048
+            }
+            // Firebox chamber (hibukuro) solid before window carving
+            cyl 0 0.10 0 0.142 0.27
+            // Sweeping umbrella cap (kasa) with 6 upturned corner scrolls
+            cyl 0 0.28 0 0.34 0.095
+            cyl 0 0.35 0 0.21 0.085
+            for a 0..300..60 {
+              capsule cos(a)*0.12 0.33 sin(a)*0.12 cos(a)*0.36 0.26 sin(a)*0.36 0.034
+              ball cos(a)*0.36 0.285 sin(a)*0.36 0.034 0.028 0.034
+            }
+            // Lotus bud jewel finial (hoju)
+            ball 0 0.44 0 0.070 0.052 0.070
+            capsule 0 0.45 0 0 0.56 0 0.034
+          }
+        }
+        // Carved interior firebox hollow + 6 radial window apertures via `for`
+        cyl 0 0.10 0 0.096 0.22
+        for a 0..300..60 {
+          capsule cos(a)*0.07 0.055 sin(a)*0.07 cos(a)*0.19 0.145 sin(a)*0.19 0.044
+        }
+      }
+    }
+    // Warm glowing candle core inside carved firebox
+    cyl lantern_flame 0 0.77 0 0.044 0.115 0.036 n=16
+    light #ffb04c 0 0.80 0 0.22 7.5
+  }
+}
+
+// ============================================================================
+// 6. STONE TSUKUBAI WATER BASIN, BAMBOO KAKEHI SPOUT & KOI POND
+// ============================================================================
+
+def tsukubai_basin {
+  group tsukubai {
+    // Low cobble bed raising the tsukubai prominently in view
+    sdf wet_pond_stone res=28 0 0.04 0 {
+      displace fbm 8.0 0.015 {
+        smin 0.04 {
+          ball  0.00 -0.02  0.00 0.36 0.08 0.34
+          ball -0.22 -0.01  0.18 0.14 0.07 0.12
+          ball  0.22 -0.01  0.16 0.13 0.06 0.12
+        }
+      }
+    }
+    // Carved mossy granite tsukubai basin hollowed via `sdiff` + `displace`
+    sdf mossy_granite res=42 0 0.28 0 {
+      sdiff 0.014 {
+        displace fbm 8.5 0.012 {
+          smin 0.045 {
+            ball 0 -0.02 0 0.26 0.23 0.25
+            ball 0.05 -0.14 0.04 0.23 0.11 0.22
+          }
+        }
+        // Hollow circular water bowl carved cleanly into top
+        ball 0 0.14 0 0.162 0.135 0.162
+        cyl 0 0.23 0 0.162 0.14
+      }
+    }
+    // Gleaming dark water pool inside the carved tsukubai bowl
+    cyl koi_water 0 0.38 0 0.155 0.024 0.155 n=24
+
+    // Fresh green bamboo kakehi water spout behind the basin
+    at -0.04 0 -0.34 {
+      cyl fresh_bamboo 0 0.38 0 0.036 0.76 0.033 n=18
+      for ny 0.20,0.42,0.64 {
+        ring fresh_bamboo 0 ny 0 0.037 0.005 n=18
+      }
+      // Angled bamboo delivery spout reaching cleanly over the carved bowl
+      rod fresh_bamboo 0 0.62 0 0.04 0.55 0.31 0.025 0.021
+      // Black hemp twine lashing around spout joint
+      ring dark_timber 0 0.62 0.02 0.040 0.009 n=16
+      // Translucent pouring water arc splashing into the basin
+      sweep water_stream 14 0.010*(1-0.25*u) 0.04+0.02*u 0.54-0.16*(u**1.8) 0.31+0.05*u n=10
+    }
+
+    // Traditional bamboo water ladle (hishaku) resting across the stone rim
+    at 0.02 0.46 0.07 ry=24 {
+      rod fresh_bamboo -0.24 0 0 0.15 0 0 0.009
+      cyl fresh_bamboo 0.15 0.008 0 0.036 0.056 0.038 n=18
+    }
+  }
+}
+
+def koi_fish x=0 z=0 yaw=0 scale=1.0 body_mat=koi_orange accent_mat=koi_white {
+  at x WATER_Y-0.012 z ry=yaw s=scale {
+    // Sleek S-curved koi body
+    sweep body_mat 16 0.046*sin(u*180)*(1.18-0.48*u) -0.18+0.36*u 0.0 0.028*sin(u*360) n=12
+    // Dorsal Kohaku color markings
+    ball accent_mat  0.05 0.026  0.006 0.056 0.020 0.028 n=12
+    ball accent_mat -0.06 0.022 -0.006 0.044 0.018 0.024 n=12
+    // Tapered forked tail fin via `extrude`
+    at -0.175 -0.004 0.006 rx=90 ry=10 {
+      extrude accent_mat 0.007 0,0 -0.095,-0.045 -0.065,0 -0.095,0.045
+    }
+  }
+}
+
+def koi_pond_assembly {
+  group pond {
+    // Dark recessed river-bed floor
+    cyl pond_bed_dark POND_X 0.006 POND_Z 1.08 0.012 1.08 n=36
+
+    // Rippled reflective elliptical water surface using polar `surface` (upward +Y normal, zero protruding corners!)
+    at POND_X WATER_Y POND_Z {
+      surface koi_water 24 44 (0.01+0.99*u)*1.02*cos(v*360) pond_ripple(0.5+0.5*u*cos(v*360),0.5-0.5*u*sin(v*360)) -(0.01+0.99*u)*0.86*sin(v*360)
+    }
+
+    // Craggy, low-profile mossy basalt shoreline rocks cleanly framing the pond (no veranda collision!)
+    at POND_X 0.0 POND_Z {
+      sdf wet_pond_stone res=46 0 0.10 0 {
+        displace fbm 6.4 0.038 {
+          smin 0.042 {
+            // Back-right natural boulder cluster
+            ball  0.96 0.10 -0.52 0.40 0.24 0.34
+            ball  1.12 0.02  0.02 0.34 0.17 0.38
+            ball  0.92 0.03  0.54 0.36 0.18 0.34
+            // Front low shoreline stones
+            ball  0.34 -0.03 0.84 0.38 0.13 0.24
+            ball -0.32 -0.03 0.82 0.36 0.13 0.25
+            ball -0.84 -0.01 0.46 0.32 0.15 0.28
+            // Left-back low stepping edge leaving tsukubai & veranda completely open!
+            ball -0.92  0.00 -0.18 0.26 0.14 0.30
+            ball -0.52  0.04 -0.78 0.38 0.17 0.28
+            ball  0.22  0.08 -0.84 0.44 0.20 0.30
+          }
+        }
+      }
+    }
+
+    // Three vibrant swimming koi fish (Kohaku red/white & Yamabuki gold/white)
+    koi_fish x=POND_X+0.12 z=POND_Z+0.14 yaw=36 scale=1.08 body_mat=koi_orange accent_mat=koi_white
+    koi_fish x=POND_X-0.30 z=POND_Z+0.30 yaw=-52 scale=0.92 body_mat=koi_white accent_mat=koi_orange
+    koi_fish x=POND_X+0.34 z=POND_Z-0.24 yaw=142 scale=0.95 body_mat=koi_gold accent_mat=koi_white
+
+    // Floating lily pads on the water
+    for lp 5 {
+      let ang = lp * 68 + 18
+      let rr = 0.42 + (lp % 2) * 0.24
+      cyl velvet_moss POND_X+cos(ang)*rr WATER_Y+0.007 POND_Z+sin(ang)*rr 0.088 0.005 0.088 n=16
+    }
+  }
+}
+
+// ============================================================================
+// 7. JAPANESE ZEN TEA PAVILION (mirror + grid + surface roof + drape + drop)
+// ============================================================================
+
+// Sliding shoji screen panel built with `grid` kumiko wood lattice
+def shoji_panel w=0.78 h=1.88 {
+  // Translucent warm glowing washi paper core
+  box shoji_paper 0 h*0.5 0 w-0.05 h-0.06 0.008
+  // Perimeter cedar frame rails
+  box weathered_cedar 0 0.03 0 w 0.06 0.034 bevel=0.003
+  box weathered_cedar 0 h-0.03 0 w 0.06 0.034 bevel=0.003
+  mirror x {
+    box weathered_cedar w*0.5-0.022 h*0.5 0 0.044 h 0.034 bevel=0.003
+  }
+  // Lower cedar kick-panel (koshi-ita)
+  box weathered_cedar 0 0.22 0 w-0.04 0.36 0.022 bevel=0.002
+  // Fine horizontal & vertical kumiko lattice bars via `grid`
+  at 0 1.12 0 {
+    grid 4 6 1 dx=(w-0.14)/3 dy=(h-0.48)/5 dz=1 centered=1 {
+      box weathered_cedar 0 0 0 0.014 (h-0.48)/5+0.01 0.018
+      box weathered_cedar 0 0 0 (w-0.14)/3+0.01 0.012 0.018
+    }
+  }
+}
+
+// Traditional low veranda tea set resting on engawa via `drop`
+def veranda_tea_service {
+  group tea_set {
+    // Low gleaming black-lacquered chabudai tea table
+    box black_lacquer 0 0.24 0 0.68 0.032 0.46 bevel=0.006
+    mirror xz {
+      box black_lacquer 0.28 0.115 0.17 0.042 0.23 0.042 bevel=0.004
+    }
+    // Cast-iron tetsubin / kyusu teapot (lathe + curved spout + arched iron handle)
+    at -0.12 0.256 -0.02 {
+      lathe cast_iron_tea 0,0 0.052,0 0.072,0.035 0.074,0.075 0.058,0.105 0.034,0.112 0.036,0.124 0.012,0.132 0,0.136 n=28
+      sweep cast_iron_tea 10 0.013*(1-0.42*u) 0.062+0.055*u 0.055+0.055*(u**1.4) 0 n=10
+      at 0 0.115 0 {
+        ring cast_iron_tea 0 0.032 0 0.052 0.006 rx=90 n=24
+      }
+    }
+    // Two raku ceramic matcha tea bowls (chawan) with vibrant green matcha
+    for bx 0.09,0.22 {
+      let bz = choose(bx > 0.15, -0.06, 0.08)
+      at bx 0.256 bz {
+        lathe raku_ceramic 0,0 0.028,0 0.048,0.025 0.052,0.062 0.046,0.064 0.040,0.022 0,0.018 n=24
+        cyl matcha_green 0 0.044 0 0.043 0.008 0.043 n=20
+      }
+    }
+    // Small red lacquer tea caddy (natsume)
+    at -0.02 0.256 0.11 {
+      lathe crimson_cushion 0,0 0.022,0 0.028,0.03 0.028,0.062 0.024,0.072 0,0.072 n=20
+    }
+  }
+}
+
+// Interior glowing Japanese andon paper floor lantern
+def andon_lantern {
+  box dark_timber 0 0.02 0 0.24 0.04 0.24 bevel=0.004
+  box dark_timber 0 0.44 0 0.22 0.028 0.22 bevel=0.003
+  mirror xz {
+    box dark_timber 0.098 0.23 0.098 0.022 0.42 0.022 bevel=0.002
+  }
+  box andon_glow 0 0.24 0 0.17 0.34 0.17
+  light #ffc064 0 0.30 0 0.22 7.5
+}
+
+// Curved tiled Japanese pavilion roof built with `surface` + exposed rafters (`mirror`) + curved gable (`extrude`)
+def pavilion_roof {
+  // Front & back sweeping concave sori tile roof slopes (upward +Y normal)
+  surface kawara_roof 28 36 (v-0.5)*5.30 1.24-roof_drop(u)+corner_flare(abs(v*2-1),u) u*2.28
+  mirror z keep=0 {
+    surface kawara_roof 28 36 (v-0.5)*5.30 1.24-roof_drop(u)+corner_flare(abs(v*2-1),u) u*2.28
+  }
+
+  // Solid underside cedar roof soffit slightly beneath tiles
+  at 0 -0.055 0 {
+    surface weathered_cedar 20 28 (v-0.5)*5.18 1.20-roof_drop(u)+corner_flare(abs(v*2-1),u) u*2.22
+    mirror z keep=0 {
+      surface weathered_cedar 20 28 (v-0.5)*5.18 1.20-roof_drop(u)+corner_flare(abs(v*2-1),u) u*2.22
+    }
+  }
+
+  // Prominent curved glazed ceramic ridge tiles (kawara ribs) mirrored front/back
+  mirror z {
+    for rx -2.50..2.50..0.25 {
+      let ax = abs(rx) / 2.65
+      let fl = corner_flare(ax, 1.0)
+      sweep dark_timber 10 0.028 rx 1.25-roof_drop(u)+corner_flare(ax,u) u*2.28 n=8
+      // Cylindrical eave-end round tile cap (nokimarugawara)
+      at rx 0.06+fl 2.28 rx=90 {
+        cyl dark_timber 0 0 0 0.042 0.06 0.042 n=12
+      }
+    }
+  }
+
+  // Exposed cedar rafters (taruki) beneath overhanging eaves
+  mirror z {
+    for rx -2.40..2.40..0.30 {
+      let ax = abs(rx) / 2.65
+      let fl = corner_flare(ax, 1.0)
+      beam weathered_cedar rx 0.62 1.05 rx 0.01+fl 2.18 0.048 0.065
+    }
+  }
+
+  // Heavy main ridge beam (omune) with layered ceramic coping & upturned onigawara ends
+  box dark_timber 0 1.27 0 5.15 0.16 0.24 bevel=0.018
+  box kawara_roof 0 1.38 0 5.26 0.08 0.30 bevel=0.012
+  mirror x {
+    // Upturned onigawara ridge-end ornament with gold family crest ring
+    at 2.60 1.38 0 rz=-16 {
+      box kawara_roof 0 0.08 0 0.16 0.28 0.32 bevel=0.018
+      ring gold_accent 0.085 0.08 0 0.062 0.012 rz=90 n=20
+    }
+    // Curved-profile gable infill (tsuma) strictly following concave roof_drop curve so NOTHING pokes above tiles!
+    at 2.02 0.0 0 ry=90 {
+      extrude earthen_plaster 0.12 -1.90,0.06 -1.35,0.42 -0.80,0.78 -0.35,1.04 0,1.16 0.35,1.04 0.80,0.78 1.35,0.42 1.90,0.06
+      // Decorative dark timber vertical gable struts trimmed strictly below the curve
+      box dark_timber  0.00 0.60 0.06 0.06 1.08 0.04 bevel=0.004
+      box dark_timber -0.58 0.46 0.06 0.05 0.78 0.04 bevel=0.004
+      box dark_timber  0.58 0.46 0.06 0.05 0.78 0.04 bevel=0.004
+      box dark_timber -1.16 0.28 0.06 0.05 0.44 0.04 bevel=0.004
+      box dark_timber  1.16 0.28 0.06 0.05 0.44 0.04 bevel=0.004
+      // Horizontal gable tie beam
+      box dark_timber  0.00 0.46 0.06 2.10 0.07 0.05 bevel=0.004
+    }
+  }
+}
+
+def tea_pavilion_structure {
+  group pavilion PAV_X 0 PAV_Z {
+    // --- Foundation stones (soseki) resting cleanly at Y=0.0 & timber stilts ---
+    for px -1.55,-0.52,0.52,1.55,2.22 {
+      for pz -1.15,0.05,1.22,2.08 {
+        if pz<2.0||px>-1.6 {
+          cyl stepping_stone px 0.065 pz 0.12 0.13 0.10 n=12
+          box dark_timber px 0.24 pz 0.11 0.28 0.11 bevel=0.006
+        }
+      }
+    }
+
+    // Under-floor skirt beams (neda)
+    box dark_timber 0.32 0.36 0.48 3.92 0.10 3.32 bevel=0.008
+
+    // --- Veranda (Engawa) Deck & Tatami Interior Floor (top at VERANDA_Y = 0.42) ---
+    box engawa_plank 0.32 VERANDA_Y-0.025 0.48 4.02 0.05 3.44 bevel=0.006
+
+    // Tatami mats inside main chashitsu room
+    at 0.0 VERANDA_Y+0.009 0.02 {
+      grid 2 2 dx=1.46 dz=1.10 centered=1 {
+        box tatami_rush 0 0 0 1.42 0.018 1.06 bevel=0.002
+        mirror z {
+          box indigo_trim 0 0.002 0.52 1.42 0.018 0.032
+        }
+      }
+    }
+
+    // --- Main Structural Timber Columns (Hashira) & Top Plates ---
+    for px -1.55,-0.52,0.52,1.55 {
+      for pz -1.15,1.20 {
+        box weathered_cedar px 1.47 pz 0.125 2.12 0.125 bevel=0.008
+      }
+    }
+    // Outer veranda corner posts supporting deep overhanging roof eave
+    box weathered_cedar -1.55 1.47 2.08 0.12 2.12 0.12 bevel=0.008
+    box weathered_cedar  2.22 1.47 2.08 0.12 2.12 0.12 bevel=0.008
+    box weathered_cedar  2.22 1.47 -1.15 0.12 2.12 0.12 bevel=0.008
+
+    // Horizontal lintels (nageshi), sill tracks, and eave beams
+    box dark_timber 0.32 EAVE_Y-0.04 2.08 3.96 0.13 0.14 bevel=0.008
+    box dark_timber 0.32 EAVE_Y-0.04 -1.15 3.96 0.13 0.14 bevel=0.008
+    box dark_timber -1.55 EAVE_Y-0.04 0.46 0.14 0.13 3.38 bevel=0.008
+    box dark_timber  2.22 EAVE_Y-0.04 0.46 0.14 0.13 3.38 bevel=0.008
+    box weathered_cedar 0.0 2.32 1.20 3.22 0.09 0.11 bevel=0.005
+    box weathered_cedar 1.55 2.32 0.02 0.11 0.09 2.42 bevel=0.005
+
+    // Traditional veranda balustrade on left side & back-right corner
+    box weathered_cedar -1.55 0.88 1.64 0.065 0.055 0.88 bevel=0.005
+    box weathered_cedar -1.55 0.64 1.64 0.045 0.04 0.84 bevel=0.004
+    box weathered_cedar  2.22 0.88 -0.58 0.065 0.055 1.15 bevel=0.005
+    box weathered_cedar  2.22 0.64 -0.58 0.045 0.04 1.10 bevel=0.004
+
+    // --- Back & Left Earthen Plaster Walls + Tokonoma Alcove Scroll ---
+    box earthen_plaster 0.0 1.47 -1.15 3.06 2.08 0.10 bevel=0.004
+    box earthen_plaster -1.55 1.47 0.02 0.10 2.08 2.30 bevel=0.004
+    // Decorative transoms (ranma) with cedar slats above shoji lintel
+    at 0.0 2.42 1.20 {
+      grid 18 1 dx=0.16 dz=1 centered=1 {
+        box weathered_cedar 0 0 0 0.024 0.14 0.032
+      }
+    }
+    // Tokonoma hanging scroll (kakejiku) positioned cleanly in sightline of open doorway
+    decal scroll_mat 0.18 1.44 -1.08 0.70 1.22
+    rod dark_timber -0.22 2.05 -1.07 0.58 2.05 -1.07 0.012
+    rod dark_timber -0.24 0.83 -1.07 0.60 0.83 -1.07 0.015
+
+    // --- Sliding Shoji Lattice Screens ---
+    at -1.12 VERANDA_Y 1.20 { shoji_panel w=0.80 h=1.88 }
+    at  1.12 VERANDA_Y 1.20 { shoji_panel w=0.80 h=1.88 }
+    at -0.68 VERANDA_Y 1.16 { shoji_panel w=0.78 h=1.88 }
+    // Right wall facing bonsai maple & pond
+    at 1.55 VERANDA_Y -0.56 ry=90 { shoji_panel w=1.10 h=1.88 }
+    at 1.55 VERANDA_Y  0.58 ry=90 { shoji_panel w=1.10 h=1.88 }
+
+    // --- Interior Warm Glowing Andon Floor Lantern ---
+    at -0.18 VERANDA_Y+0.02 -0.22 {
+      andon_lantern
+    }
+    // Warm golden tea-room glow spilling onto veranda & shoji
+    light #ffbd66 0.15 1.65 0.35 0.45 6.8
+
+    // --- Carved Wooden Signboard (`tex` with `text`) cleanly centered under front eave ---
+    at 0.42 2.26 2.16 {
+      box dark_timber 0 0 -0.022 0.98 0.34 0.038 bevel=0.006
+      decal signboard_mat 0 0 0.002 0.94 0.30
+    }
+
+    // --- Hanging 3-Panel Indigo Silk Noren Curtain (`drape` with pin=top) ---
+    rod fresh_bamboo -1.46 2.18 2.08 -0.26 2.18 2.08 0.018
+    group noren {
+      drape noren_silk -1.24 2.17 2.08 0.34 0.62 nx=14 nz=18 pin=top steps=90
+      drape noren_silk -0.86 2.17 2.08 0.34 0.62 nx=14 nz=18 pin=top steps=90
+      drape noren_silk -0.48 2.17 2.08 0.34 0.62 nx=14 nz=18 pin=top steps=90
+    }
+
+    // --- Veranda Tea Table & Silk Zabuton Cushions (grounded accurately via `drop`) ---
+    drop {
+      at 1.06 VERANDA_Y+0.08 1.62 ry=-12 {
+        veranda_tea_service
+      }
+    }
+    drop {
+      at 0.48 VERANDA_Y+0.08 1.64 ry=14 {
+        box crimson_cushion 0 0.032 0 0.38 0.064 0.38 bevel=0.024
+      }
+    }
+    drop {
+      at 1.64 VERANDA_Y+0.08 1.58 ry=-18 {
+        box crimson_cushion 0 0.032 0 0.38 0.064 0.38 bevel=0.024
+      }
+    }
+
+    // --- Sweeping Curved Tiled Japanese Roof (`surface`) ---
+    at 0.32 EAVE_Y-0.02 0.46 {
+      pavilion_roof
+    }
+  }
+}
+
+// ============================================================================
+// 8. COURTYARD GROUND, ORGANIC STEPPING STONES, ROCK TRIAD, WALL & SCATTER
+// ============================================================================
+
+def garden_back_wall {
+  group back_wall {
+    box stepping_stone 0.0 0.14 -3.40 8.80 0.28 0.30 bevel=0.012
+    box earthen_plaster 0.0 0.96 -3.40 8.70 1.40 0.22 bevel=0.008
+    for wx -4.0..4.0..1.6 {
+      box dark_timber wx 0.96 -3.40 0.14 1.46 0.26 bevel=0.006
+    }
+    at 0.0 1.72 -3.40 {
+      mirror z {
+        at 0 0 0.18 rx=22 {
+          box kawara_roof 0 0 0 9.00 0.06 0.46 bevel=0.008
+        }
+      }
+      box dark_timber 0 0.09 0 9.06 0.08 0.12 bevel=0.008
+    }
+
+    // Traditional left-back bamboo screen fence (kenninji-gaki) framing the pavilion
+    at -4.32 0 -1.75 {
+      box dark_timber 0 0.72 -1.48 0.09 1.44 0.09 bevel=0.005
+      box dark_timber 0 0.72  0.00 0.09 1.44 0.09 bevel=0.005
+      box dark_timber 0 0.72  1.48 0.09 1.44 0.09 bevel=0.005
+      for bz -1.42..1.42..0.08 {
+        cyl fresh_bamboo 0 0.68 bz 0.022 1.36 0.022 n=8
+      }
+      for by 0.24,0.72,1.20 {
+        rod fresh_bamboo 0.03 by -1.48 0.03 by 1.48 0.024
+        rod dark_timber  0.03 by -1.48 0.03 by 1.48 0.008
+      }
+    }
+  }
+}
+
+def karesansui_rock_triad {
+  // Traditional Sanzon-seki (3-stone Buddhist triad) resting in raked gravel on left
+  group rock_triad -2.65 0.0 1.55 {
+    sdf mossy_granite res=42 0 0.28 0 {
+      displace fbm 6.2 0.034 {
+        smin 0.035 {
+          ball  0.00  0.14  0.00 0.30 0.48 0.26
+          ball -0.44 -0.10  0.16 0.27 0.26 0.22
+          ball  0.42 -0.15 -0.12 0.32 0.20 0.24
+        }
+      }
+    }
+    sdf velvet_moss res=30 0 0.02 0 {
+      displace fbm 6.5 0.014 {
+        ball 0.0 -0.02 0.0 0.72 0.085 0.56
+      }
+    }
+  }
+}
+
+// Irregular flat-topped organic garden stepping stone (tobiishi) using beveled multi-point polygon extrude
+def tobiishi_stone sx=1.0 sz=1.0 {
+  at 0 0.075 0 rx=90 sx=sx sz=sz {
+    extrude stepping_stone 0.075 -0.26,-0.14 -0.08,-0.24 0.16,-0.21 0.28,-0.06 0.23,0.16 0.04,0.23 -0.19,0.19 -0.29,0.04 bevel=0.016
+  }
+}
+
+def stepping_stone_path {
+  group stepping_stones {
+    // Large carved granite veranda step stone (kutsunugi-ishi) in front of entrance
+    at -0.95 0.0 1.02 ry=4 {
+      box stepping_stone 0 0.105 0 0.86 0.21 0.44 bevel=0.035
+    }
+    // Irregular organic curved stepping stone path across raked gravel
+    at -1.48 0.0 1.62 ry=24  { tobiishi_stone sx=1.08 sz=0.88 }
+    at -1.16 0.0 2.24 ry=-34 { tobiishi_stone sx=0.94 sz=1.06 }
+    at -0.58 0.0 2.74 ry=52  { tobiishi_stone sx=1.12 sz=0.92 }
+    at  0.12 0.0 3.04 ry=-18 { tobiishi_stone sx=0.96 sz=0.86 }
+    // Branching path leading from veranda toward stone lantern & tsukubai basin
+    at -0.22 0.0 1.44 ry=-42 { tobiishi_stone sx=0.96 sz=0.82 }
+    at  0.26 0.0 1.36 ry=28  { tobiishi_stone sx=0.88 sz=0.90 }
+    at  0.84 0.0 1.12 ry=-58 { tobiishi_stone sx=0.86 sz=0.78 }
+    at  1.16 0.0 0.72 ry=15  { tobiishi_stone sx=0.82 sz=0.74 }
+  }
+}
+
+// ============================================================================
+// 9. MAIN SCENE ASSEMBLY
+// ============================================================================
+
+scene zen_tea_pavilion {
+  // Crisp late-afternoon golden-hour atmosphere (very subtle fog so contrast & wood richness sing!)
+  sky #466a94 0.44 0.0016
+  sun #ffd69c 3.75 0.64 0.48 0.58
+  // Soft cool twilight sky fill from left-front for gentle shadow readability
+  light #94b8e6 -3.8 4.2 3.2 0.9 2.6
+  // Framed hero 3/4 view showing full upturned roof ridge with sky margin, bonsai maple, stone lantern, tsukubai, koi pond & gravel
+  camera 5.95 3.12 6.50 0.12 1.38 -0.28 38
+
+  // Courtyard base plinth & raked white shirakawa gravel surface (top at Y = 0.0)
+  group courtyard_ground {
+    box plinth_slate 0 -0.22 0.10 9.40 0.36 7.80 bevel=0.02
+    box raked_gravel 0 -0.02 0.10 9.00 0.04 7.40 bevel=0.008
+    mirror z {
+      box dark_timber 0 0.035 3.82 9.08 0.08 0.12 bevel=0.008
+    }
+    mirror x {
+      box dark_timber 4.52 0.035 0.10 0.12 0.08 7.56 bevel=0.008
+    }
+  }
+
+  // Enclosing plaster back wall & bamboo fence
+  garden_back_wall
+
+  // Traditional wooden Japanese Zen tea pavilion
+  tea_pavilion_structure
+
+  // Reflective koi pond with craggy mossy boulders & swimming koi
+  koi_pond_assembly
+
+  // Carved mossy stone tsukubai basin & bamboo kakehi spout
+  at TSUK_X 0.0 TSUK_Z ry=-28 {
+    tsukubai_basin
+  }
+
+  // Mossy carved stone toro lantern beside the stepping-stone junction
+  at LANTERN_X 0.0 LANTERN_Z ry=22 {
+    stone_toro_lantern
+  }
+
+  // Sculpted gnarled recursive Japanese maple bonsai tree overhanging the pond
+  at TREE_X 0.0 TREE_Z {
+    bonsai_maple_tree
+  }
+
+  // Raked gravel stone triad & organic stepping-stone path
+  karesansui_rock_triad
+  stepping_stone_path
+
+  // Scatter fallen crimson & amber maple leaves across courtyard ground & moss
+  scatter courtyard_ground count=52 min_dist=0.26 slope_max=15 smin=0.75 smax=1.35 seed=29 {
+    ball maple_foliage 0 0.006 0 0.052 0.004 0.030 n=8
+  }
+  // Scatter small natural river pebbles along gravel & pond perimeter
+  scatter courtyard_ground count=36 min_dist=0.38 slope_max=18 smin=0.7 smax=1.45 seed=43 {
+    ball river_pebble 0 0.012 0 0.036 0.018 0.028 n=10
+  }
+}

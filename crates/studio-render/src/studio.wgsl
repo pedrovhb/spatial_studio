@@ -47,6 +47,14 @@ fn tand(x: f32) -> f32 { return tan(radians(x)); }
 fn atan2d(y: f32, x: f32) -> f32 { return degrees(atan2(y, x)); }
 fn modulo(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }
 fn rand1(x: f32) -> f32 { return fract(sin(x * 12.9898 + 1.7) * 43758.5453); }
+fn smootherstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = clamp((x - lo) / max(1e-6, hi - lo), 0.0, 1.0);
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+fn remap(x: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let den = select(b - a, 1e-6, abs(b - a) < 1e-6);
+    return c + (d - c) * ((x - a) / den);
+}
 
 fn hash3(p: vec3f) -> f32 {
     var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));

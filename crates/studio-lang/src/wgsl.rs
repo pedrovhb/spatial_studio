@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::expr::{BinOp, Expr, UnaryOp};
+use crate::expr::{substitute_expr, BinOp, Expr, UnaryOp, UserFn, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShaderExprError {
@@ -18,10 +18,12 @@ pub enum WgslType {
     Vec3,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WgslEmitCtx {
     pub locals: HashMap<String, WgslType>,
     pub textures: HashMap<String, u32>,
+    pub consts: HashMap<String, Value>,
+    pub fns: HashMap<String, UserFn>,
 }
 
 impl WgslEmitCtx {
@@ -94,24 +96,42 @@ pub fn emit_wgsl_expr(
                 return Ok((format!("l_{name}"), ty));
             }
             match name.as_str() {
-                "x" => Ok(("in_local.x".into(), WgslType::F32)),
-                "y" => Ok(("in_local.y".into(), WgslType::F32)),
-                "z" => Ok(("in_local.z".into(), WgslType::F32)),
-                "wx" => Ok(("in_world.x".into(), WgslType::F32)),
-                "wy" => Ok(("in_world.y".into(), WgslType::F32)),
-                "wz" => Ok(("in_world.z".into(), WgslType::F32)),
-                "nx" => Ok(("in_normal.x".into(), WgslType::F32)),
-                "ny" => Ok(("in_normal.y".into(), WgslType::F32)),
-                "nz" => Ok(("in_normal.z".into(), WgslType::F32)),
-                "u" => Ok(("in_uv.x".into(), WgslType::F32)),
-                "v" => Ok(("in_uv.y".into(), WgslType::F32)),
-                "ao" => Ok(("in_ao".into(), WgslType::F32)),
-                "curv" => Ok(("in_curv".into(), WgslType::F32)),
-                "t" => Ok(("frame.timeParams.x".into(), WgslType::F32)),
-                "pi" | "PI" => Ok(("3.14159265".into(), WgslType::F32)),
-                "tau" | "TAU" => Ok(("6.2831853".into(), WgslType::F32)),
-                _ => Err(ShaderExprError::UnknownVar(name.clone())),
+                "x" => return Ok(("in_local.x".into(), WgslType::F32)),
+                "y" => return Ok(("in_local.y".into(), WgslType::F32)),
+                "z" => return Ok(("in_local.z".into(), WgslType::F32)),
+                "wx" => return Ok(("in_world.x".into(), WgslType::F32)),
+                "wy" => return Ok(("in_world.y".into(), WgslType::F32)),
+                "wz" => return Ok(("in_world.z".into(), WgslType::F32)),
+                "nx" => return Ok(("in_normal.x".into(), WgslType::F32)),
+                "ny" => return Ok(("in_normal.y".into(), WgslType::F32)),
+                "nz" => return Ok(("in_normal.z".into(), WgslType::F32)),
+                "u" => return Ok(("in_uv.x".into(), WgslType::F32)),
+                "v" => return Ok(("in_uv.y".into(), WgslType::F32)),
+                "ao" => return Ok(("in_ao".into(), WgslType::F32)),
+                "curv" => return Ok(("in_curv".into(), WgslType::F32)),
+                "t" => return Ok(("frame.timeParams.x".into(), WgslType::F32)),
+                "pi" | "PI" => return Ok(("3.14159265".into(), WgslType::F32)),
+                "tau" | "TAU" => return Ok(("6.2831853".into(), WgslType::F32)),
+                _ => {}
             }
+            if let Some(val) = ctx.consts.get(name) {
+                return match val {
+                    Value::Num(v) => Ok((fmt_f32(*v), WgslType::F32)),
+                    Value::Str(hex) => {
+                        let [r, g, b] = hex_to_linear_rgb(hex)?;
+                        Ok((
+                            format!(
+                                "vec3f({},{},{})",
+                                fmt_f32(r as f64),
+                                fmt_f32(g as f64),
+                                fmt_f32(b as f64)
+                            ),
+                            WgslType::Vec3,
+                        ))
+                    }
+                };
+            }
+            Err(ShaderExprError::UnknownVar(name.clone()))
         }
         Expr::Field(base, field) => {
             if let Expr::Call(name, args) = base.as_ref() {
@@ -262,6 +282,19 @@ fn emit_wgsl_call(
     args: &[Expr],
     ctx: &WgslEmitCtx,
 ) -> Result<(String, WgslType), ShaderExprError> {
+    if let Some(ufn) = ctx.fns.get(name) {
+        if args.len() != ufn.params.len() {
+            return Err(ShaderExprError::UnknownFunc(name.to_string(), args.len()));
+        }
+        let mut bindings = HashMap::new();
+        for (p, a) in ufn.params.iter().zip(args.iter()) {
+            bindings.insert(p.clone(), a.clone());
+        }
+        let expanded = substitute_expr(&ufn.body, &bindings);
+        let mut next_ctx = ctx.clone();
+        next_ctx.fns.remove(name); // prevent infinite WGSL expansion
+        return emit_wgsl_expr(&expanded, &next_ctx);
+    }
     match name {
         "rgb" if args.len() == 3 => {
             let r = expect_f32(&args[0], ctx)?;
@@ -269,7 +302,7 @@ fn emit_wgsl_call(
             let b = expect_f32(&args[2], ctx)?;
             Ok((format!("vec3f({r},{g},{b})"), WgslType::Vec3))
         }
-        "mix" if args.len() == 3 => {
+        "mix" | "lerp" if args.len() == 3 => {
             let (a, ta) = emit_wgsl_expr(&args[0], ctx)?;
             let (b, tb) = emit_wgsl_expr(&args[1], ctx)?;
             let t = expect_f32(&args[2], ctx)?;
@@ -371,9 +404,34 @@ fn emit_wgsl_call(
             };
             Ok((format!("{name}({arg})"), WgslType::F32))
         }
+        "ln" | "log" if args.len() == 1 => {
+            let x = expect_f32(&args[0], ctx)?;
+            Ok((format!("log(max(1e-6,{x}))"), WgslType::F32))
+        }
         "rand" if args.len() == 1 => {
             let x = expect_f32(&args[0], ctx)?;
             Ok((format!("rand1({x})"), WgslType::F32))
+        }
+        "hypot" if args.len() == 2 => {
+            let a = expect_f32(&args[0], ctx)?;
+            let b = expect_f32(&args[1], ctx)?;
+            Ok((format!("length(vec2f({a},{b}))"), WgslType::F32))
+        }
+        "hypot3" if args.len() == 3 => {
+            let a = expect_f32(&args[0], ctx)?;
+            let b = expect_f32(&args[1], ctx)?;
+            let c = expect_f32(&args[2], ctx)?;
+            Ok((format!("length(vec3f({a},{b},{c}))"), WgslType::F32))
+        }
+        "mod" if args.len() == 2 => {
+            let a = expect_f32(&args[0], ctx)?;
+            let b = expect_f32(&args[1], ctx)?;
+            Ok((format!("modulo({a},{b})"), WgslType::F32))
+        }
+        "step" if args.len() == 2 => {
+            let e = expect_f32(&args[0], ctx)?;
+            let x = expect_f32(&args[1], ctx)?;
+            Ok((format!("step({e},{x})"), WgslType::F32))
         }
         "min" | "max" | "pow" if args.len() == 2 => {
             let a = expect_f32(&args[0], ctx)?;
@@ -395,6 +453,20 @@ fn emit_wgsl_call(
             let hi = expect_f32(&args[1], ctx)?;
             let x = expect_f32(&args[2], ctx)?;
             Ok((format!("smoothstep({lo},{hi},{x})"), WgslType::F32))
+        }
+        "smoother" if args.len() == 3 => {
+            let lo = expect_f32(&args[0], ctx)?;
+            let hi = expect_f32(&args[1], ctx)?;
+            let x = expect_f32(&args[2], ctx)?;
+            Ok((format!("smootherstep({lo},{hi},{x})"), WgslType::F32))
+        }
+        "remap" if args.len() == 5 => {
+            let x = expect_f32(&args[0], ctx)?;
+            let a = expect_f32(&args[1], ctx)?;
+            let b = expect_f32(&args[2], ctx)?;
+            let c = expect_f32(&args[3], ctx)?;
+            let d = expect_f32(&args[4], ctx)?;
+            Ok((format!("remap({x},{a},{b},{c},{d})"), WgslType::F32))
         }
         "noise" | "fbm" | "ridged" if args.len() == 3 => {
             let x = expect_f32(&args[0], ctx)?;

@@ -59,9 +59,16 @@ pub enum Expr {
     Call(String, Vec<Expr>),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserFn {
+    pub params: Vec<String>,
+    pub body: Expr,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EvalContext {
     pub vars: HashMap<String, Value>,
+    pub fns: HashMap<String, UserFn>,
 }
 
 impl EvalContext {
@@ -74,11 +81,67 @@ impl EvalContext {
         self.vars.insert(name.into(), value);
     }
 
+    pub fn set_fn(&mut self, name: impl Into<String>, func: UserFn) {
+        self.fns.insert(name.into(), func);
+    }
+
     pub fn get_num(&self, name: &str) -> Option<f64> {
         match self.vars.get(name) {
             Some(Value::Num(v)) => Some(*v),
             _ => None,
         }
+    }
+}
+
+/// Parse a top-level `fn name(a, b) = expr` (or `fn name(a, b) expr`) from Statement words.
+pub fn parse_fn_decl(words: &[String]) -> Result<(String, UserFn)> {
+    let joined = words.join(" ");
+    let lparen = joined
+        .find('(')
+        .ok_or_else(|| LangError::Expr("fn declaration requires '(params)'".into()))?;
+    let name = joined[..lparen].trim().to_string();
+    let after_l = &joined[lparen + 1..];
+    let rparen = after_l
+        .find(')')
+        .ok_or_else(|| LangError::Expr("fn declaration missing ')'".into()))?;
+    let params_str = after_l[..rparen].trim();
+    let params: Vec<String> = if params_str.is_empty() {
+        Vec::new()
+    } else {
+        params_str
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    let mut rhs = after_l[rparen + 1..].trim();
+    if let Some(stripped) = rhs.strip_prefix('=') {
+        rhs = stripped.trim();
+    }
+    if rhs.is_empty() {
+        return Err(LangError::Expr(format!("fn '{name}' requires a body expression")));
+    }
+    let body = parse_expr(rhs)?;
+    Ok((name, UserFn { params, body }))
+}
+
+/// Substitute parameter names with argument expressions inside an AST (used for WGSL inlining).
+pub fn substitute_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
+    match expr {
+        Expr::Num(v) => Expr::Num(*v),
+        Expr::Color(c) => Expr::Color(c.clone()),
+        Expr::Ident(id) => bindings.get(id).cloned().unwrap_or_else(|| Expr::Ident(id.clone())),
+        Expr::Field(base, f) => Expr::Field(Box::new(substitute_expr(base, bindings)), f.clone()),
+        Expr::Unary(op, inner) => Expr::Unary(*op, Box::new(substitute_expr(inner, bindings))),
+        Expr::Binary(op, l, r) => Expr::Binary(
+            *op,
+            Box::new(substitute_expr(l, bindings)),
+            Box::new(substitute_expr(r, bindings)),
+        ),
+        Expr::Call(name, args) => Expr::Call(
+            name.clone(),
+            args.iter().map(|a| substitute_expr(a, bindings)).collect(),
+        ),
     }
 }
 
@@ -529,6 +592,13 @@ pub fn voronoi3(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
 }
 
 pub fn eval_expr(expr: &Expr, ctx: &EvalContext) -> Result<Value> {
+    eval_expr_depth(expr, ctx, 0)
+}
+
+fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value> {
+    if depth > 16 {
+        return Err(LangError::Expr("function recursion depth limit (16) exceeded".into()));
+    }
     match expr {
         Expr::Num(v) => Ok(Value::Num(*v)),
         Expr::Color(c) => Ok(Value::Str(c.clone())),
@@ -550,9 +620,9 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalContext) -> Result<Value> {
         Expr::Field(base, field) => {
             if let Expr::Call(name, args) = base.as_ref() {
                 if name == "voronoi" && args.len() == 3 {
-                    let x = eval_expr(&args[0], ctx)?.as_num()?;
-                    let y = eval_expr(&args[1], ctx)?.as_num()?;
-                    let z = eval_expr(&args[2], ctx)?.as_num()?;
+                    let x = eval_expr_depth(&args[0], ctx, depth)?.as_num()?;
+                    let y = eval_expr_depth(&args[1], ctx, depth)?.as_num()?;
+                    let z = eval_expr_depth(&args[2], ctx, depth)?.as_num()?;
                     let (dist, edge, cell) = voronoi3(x, y, z);
                     return match field.as_str() {
                         "dist" => Ok(Value::Num(dist)),
@@ -565,7 +635,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalContext) -> Result<Value> {
             Err(LangError::Expr(format!("unsupported field access '.{field}'")))
         }
         Expr::Unary(op, inner) => {
-            let v = eval_expr(inner, ctx)?.as_num()?;
+            let v = eval_expr_depth(inner, ctx, depth)?.as_num()?;
             Ok(Value::Num(match op {
                 UnaryOp::Neg => -v,
                 UnaryOp::Not => if v == 0.0 { 1.0 } else { 0.0 },
@@ -573,23 +643,23 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalContext) -> Result<Value> {
         }
         Expr::Binary(op, l, r) => {
             if matches!(op, BinOp::And) {
-                let lv = eval_expr(l, ctx)?.as_num()?;
+                let lv = eval_expr_depth(l, ctx, depth)?.as_num()?;
                 if lv == 0.0 {
                     return Ok(Value::Num(0.0));
                 }
-                let rv = eval_expr(r, ctx)?.as_num()?;
+                let rv = eval_expr_depth(r, ctx, depth)?.as_num()?;
                 return Ok(Value::Num(if rv != 0.0 { 1.0 } else { 0.0 }));
             }
             if matches!(op, BinOp::Or) {
-                let lv = eval_expr(l, ctx)?.as_num()?;
+                let lv = eval_expr_depth(l, ctx, depth)?.as_num()?;
                 if lv != 0.0 {
                     return Ok(Value::Num(1.0));
                 }
-                let rv = eval_expr(r, ctx)?.as_num()?;
+                let rv = eval_expr_depth(r, ctx, depth)?.as_num()?;
                 return Ok(Value::Num(if rv != 0.0 { 1.0 } else { 0.0 }));
             }
-            let a = eval_expr(l, ctx)?.as_num()?;
-            let b = eval_expr(r, ctx)?.as_num()?;
+            let a = eval_expr_depth(l, ctx, depth)?.as_num()?;
+            let b = eval_expr_depth(r, ctx, depth)?.as_num()?;
             let res = match op {
                 BinOp::Add => a + b,
                 BinOp::Sub => a - b,
@@ -620,29 +690,49 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalContext) -> Result<Value> {
             }
             Ok(Value::Num(res))
         }
-        Expr::Call(name, args) => eval_call(name, args, ctx),
+        Expr::Call(name, args) => eval_call(name, args, ctx, depth),
     }
 }
 
-fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext) -> Result<Value> {
+fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext, depth: usize) -> Result<Value> {
     if name == "choose" && args.len() == 3 {
-        let cond = eval_expr(&args[0], ctx)?.as_num()?;
-        return eval_expr(if cond != 0.0 { &args[1] } else { &args[2] }, ctx);
+        let cond = eval_expr_depth(&args[0], ctx, depth)?.as_num()?;
+        return eval_expr_depth(if cond != 0.0 { &args[1] } else { &args[2] }, ctx, depth);
     }
     if name == "pick" && args.len() >= 2 {
-        let idx = eval_expr(&args[0], ctx)?.as_num()?.floor() as isize;
+        let idx = eval_expr_depth(&args[0], ctx, depth)?.as_num()?.floor() as isize;
         let choices = &args[1..];
         let k = idx.rem_euclid(choices.len() as isize) as usize;
-        return eval_expr(&choices[k], ctx);
+        return eval_expr_depth(&choices[k], ctx, depth);
     }
+    // Check user-defined pure functions first (supports arbitrary numeric or string/color values)
+    if let Some(ufn) = ctx.fns.get(name) {
+        if args.len() != ufn.params.len() {
+            return Err(LangError::Expr(format!(
+                "fn '{name}' expects {} arguments, got {}",
+                ufn.params.len(),
+                args.len()
+            )));
+        }
+        let mut child = ctx.clone();
+        for (p, a) in ufn.params.iter().zip(args.iter()) {
+            let v = eval_expr_depth(a, ctx, depth)?;
+            child.set(p.clone(), v);
+        }
+        return eval_expr_depth(&ufn.body, &child, depth + 1);
+    }
+
     let nums: Vec<f64> = args
         .iter()
-        .map(|a| eval_expr(a, ctx)?.as_num())
+        .map(|a| eval_expr_depth(a, ctx, depth)?.as_num())
         .collect::<Result<_>>()?;
     let val = match (name, nums.as_slice()) {
         ("sin", [x]) => x.to_radians().sin(),
         ("cos", [x]) => x.to_radians().cos(),
         ("tan", [x]) => x.to_radians().tan(),
+        ("asin", [x]) => x.clamp(-1.0, 1.0).asin().to_degrees(),
+        ("acos", [x]) => x.clamp(-1.0, 1.0).acos().to_degrees(),
+        ("atan", [x]) => x.atan().to_degrees(),
         ("atan2", [y, x]) => y.atan2(*x).to_degrees(),
         ("sqrt", [x]) => {
             if *x < 0.0 {
@@ -650,6 +740,8 @@ fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext) -> Result<Value> {
             }
             x.sqrt()
         }
+        ("hypot", [a, b]) => (a * a + b * b).sqrt(),
+        ("hypot3", [a, b, c]) => (a * a + b * b + c * c).sqrt(),
         ("abs", [x]) => x.abs(),
         ("sign", [x]) => if *x > 0.0 { 1.0 } else if *x < 0.0 { -1.0 } else { 0.0 },
         ("floor", [x]) => x.floor(),
@@ -657,15 +749,30 @@ fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext) -> Result<Value> {
         ("round", [x]) => x.round(),
         ("fract", [x]) => x - x.floor(),
         ("exp", [x]) => x.exp(),
-        ("ln", [x]) => x.ln(),
+        ("ln" | "log", [x]) => x.ln(),
         ("min", [a, b]) => a.min(*b),
         ("max", [a, b]) => a.max(*b),
         ("pow", [a, b]) => a.powf(*b),
-        ("mix", [a, b, t]) => a + (b - a) * t,
+        ("mod", [a, b]) => {
+            if *b == 0.0 {
+                return Err(LangError::Expr("mod by zero".into()));
+            }
+            a - b * (a / b).floor()
+        }
+        ("mix" | "lerp", [a, b, t]) => a + (b - a) * t,
         ("clamp", [x, lo, hi]) => x.clamp(*lo, *hi),
+        ("step", [edge, x]) => if *x < *edge { 0.0 } else { 1.0 },
         ("smooth", [lo, hi, x]) => {
             let t = ((x - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
+        }
+        ("smoother", [lo, hi, x]) => {
+            let t = ((x - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0);
+            t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+        }
+        ("remap", [x, a, b, c, d]) => {
+            let den = if (b - a).abs() < 1e-12 { 1e-12 } else { b - a };
+            c + (d - c) * ((x - a) / den)
         }
         ("rand", [seed]) => ((seed * 12.9898 + 1.7).sin() * 43758.5453).fract().abs(),
         ("noise", [x, y, z]) => value_noise3(*x, *y, *z),

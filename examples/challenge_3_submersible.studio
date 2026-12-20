@@ -1,0 +1,1148 @@
+// Challenge 3: Deep-Sea Research Submersible "NAUTILUS-IV" with Interior Cockpit
+// Showcases: const, fn, tex (grad/arc/ring/text/for/poly), multi-channel PBR mat (trans/ior/emit/coat/curv/ao/bump/sss),
+// subd with crease (levels=3), sdf (smin/sdiff/displace), lathe, shell, mirror, radial, grid, group, paint,
+// decal, catenary, tube, scatter, joint (4D kinematics).
+
+// ============================================================================
+// 1. GLOBAL CONSTANTS & HELPER FUNCTIONS
+// ============================================================================
+
+const HULL_YELLOW    = #e8ab22
+const RESCUE_ORANGE  = #e3561e
+const HAZARD_RED     = #c42b24
+const TITANIUM_DARK  = #2b323b
+const TITANIUM_LIGHT = #8b96a3
+const TEAL_TRIM      = #1c8e90
+const SONAR_CYAN     = #2ef5d8
+const DEPTH_AMBER    = #ffb236
+
+const COCKPIT_Y      = 1.30
+const COCKPIT_Z      = 0.72
+const SKID_X         = 0.94
+
+fn pulse(time, hz) = 0.5 + 0.5 * sin(time * hz * 360)
+fn smooth_wave(time, amp, hz, phase) = amp * sin(time * hz * 360 + phase)
+fn prop_spin(time, rpm) = time * rpm * 6.0
+
+// ============================================================================
+// 2. 2D PROCEDURAL CANVAS TEXTURES (tex: grad, arc, ring, line, text, for)
+// ============================================================================
+
+// Hull nameplate proportioned for a 2.1:1 decal (text sized cleanly inside margins)
+tex hull_marking 512 {
+  grad #17202a #0c1218 dir=v
+  // Top and bottom hazard yellow borders
+  rect #e8ab22 0.02 0.04 0.96 0.09
+  rect #e8ab22 0.02 0.87 0.96 0.09
+  // Diagonal black caution chevrons along left edge of borders
+  for i 5 {
+    let sx = 0.05 + i * 0.045
+    poly #0c1218 sx,0.04 sx+0.024,0.04 sx+0.011,0.13 sx-0.013,0.13
+    poly #0c1218 sx,0.87 sx+0.024,0.87 sx+0.011,0.96 sx-0.013,0.96
+  }
+  // Primary vessel identifier (fits generously with zero clipping)
+  text #f4f8fc 0.50 0.34 0.115 "NAUTILUS-IV" align=center weight=0.14 track=0.07
+  // Divider bar
+  line #e8ab22 0.06 0.52 0.94 0.52 0.014
+  // Registry & max operating depth
+  text #e8ab22 0.08 0.65 0.078 "DSV-04" align=left weight=0.14 track=0.08
+  text #a8c4dc 0.92 0.65 0.078 "6000M" align=right weight=0.14 track=0.08
+  text #e3561e 0.50 0.79 0.060 "ABYSSAL RESEARCH" align=center weight=0.13 track=0.07
+}
+
+// Compact conning tower registry stencil
+tex tower_badge 256 {
+  grad #18222c #0d141c dir=v
+  rect #e8ab22 0.03 0.05 0.94 0.08
+  rect #e8ab22 0.03 0.87 0.94 0.08
+  text #f4f8fc 0.50 0.44 0.22 "DSV-04" align=center weight=0.16 track=0.08
+  text #e8ab22 0.50 0.72 0.11 "DEEP SEA" align=center weight=0.13 track=0.08
+}
+
+// Primary cockpit bathymetric sonar display
+tex sonar_display 512 {
+  grad #041c20 #020b0f dir=v
+  rect #18525a 0.02 0.02 0.96 0.96
+  rect #031418 0.045 0.045 0.91 0.91
+  // Concentric range rings
+  ring #1b787e 0.50 0.54 0.36 0.012
+  ring #1b787e 0.50 0.54 0.25 0.010
+  ring #1b787e 0.50 0.54 0.14 0.010
+  ring #2ef5d8 0.50 0.54 0.04 0.010
+  // Crosshair axes
+  line #165a60 0.12 0.54 0.88 0.54 0.008
+  line #165a60 0.50 0.16 0.50 0.90 0.008
+  // Radial bearing ticks every 30 deg
+  for a 0..330..30 {
+    let x0 = 0.50 + 0.33 * cos(a)
+    let y0 = 0.54 + 0.33 * sin(a)
+    let x1 = 0.50 + 0.38 * cos(a)
+    let y1 = 0.54 + 0.38 * sin(a)
+    line #38ffe4 x0 y0 x1 y1 0.010
+  }
+  // Sweeping sonar phosphor arcs
+  arc #34ffe0 0.50 0.54 0.29 -145 -40 0.040 alpha=0.90
+  arc #1ec4b2 0.50 0.54 0.20 -155 -40 0.028 alpha=0.65
+  arc #ff8c28 0.50 0.54 0.24 -136 -96 0.032 alpha=0.96
+  // Hydrothermal vent thermal echo target
+  circle #ff6218 0.35 0.35 0.036
+  ring #ffb838 0.35 0.35 0.062 0.012
+  circle #38ffe4 0.63 0.42 0.020
+  circle #38ffe4 0.50 0.54 0.020
+  // Header & footer telemetry
+  text #38ffe4 0.08 0.11 0.066 "SONAR" align=left weight=0.15 track=0.08
+  text #ffb838 0.92 0.11 0.066 "VENT 3M" align=right weight=0.15 track=0.08
+  text #88f4e8 0.08 0.91 0.062 "HDG 042" align=left weight=0.14 track=0.08
+  text #38ffe4 0.92 0.91 0.062 "3842M" align=right weight=0.14 track=0.08
+}
+
+// Left cockpit depth & hull pressure gauge
+tex depth_gauge 512 {
+  grad #081722 #03090f dir=v
+  rect #223e52 0.02 0.02 0.96 0.96
+  rect #051018 0.05 0.05 0.90 0.90
+  // Primary pressure arc dial
+  ring #2c526b 0.50 0.47 0.35 0.015
+  arc #2ce0ff 0.50 0.47 0.30 -210 10 0.042
+  arc #ffb236 0.50 0.47 0.30 12 45 0.042
+  arc #ff3c30 0.50 0.47 0.30 47 75 0.042
+  // Radial graduation ticks
+  for a -210..70..20 {
+    let x0 = 0.50 + 0.32 * cos(a)
+    let y0 = 0.47 + 0.32 * sin(a)
+    let x1 = 0.50 + 0.37 * cos(a)
+    let y1 = 0.47 + 0.37 * sin(a)
+    line #d8eefc x0 y0 x1 y1 0.009
+  }
+  // Indicator needle
+  line #ff6824 0.50 0.47 0.68 0.30 0.022
+  circle #eaf4fa 0.50 0.47 0.038
+  // Telemetry readouts
+  text #96d4f4 0.50 0.13 0.068 "DEPTH" align=center weight=0.15 track=0.09
+  text #ffffff 0.50 0.64 0.105 "3842M" align=center weight=0.16 track=0.08
+  text #ffb236 0.50 0.76 0.068 "386 BAR" align=center weight=0.15 track=0.08
+  text #38ffe4 0.09 0.89 0.058 "O2 98" align=left weight=0.14 track=0.08
+  text #6eff80 0.91 0.89 0.058 "BAT 84" align=right weight=0.14 track=0.08
+}
+
+// Right cockpit propulsion, hydraulics & thermal probe status
+tex system_status 512 {
+  grad #081722 #040a10 dir=v
+  rect #244254 0.02 0.02 0.96 0.96
+  rect #051018 0.05 0.05 0.90 0.90
+  text #ffb236 0.50 0.13 0.072 "DSV-04 SYS" align=center weight=0.15 track=0.08
+  line #245872 0.09 0.21 0.91 0.21 0.012
+  // Telemetry bar graphs
+  text #a4dcf6 0.09 0.32 0.060 "PORT" align=left weight=0.14 track=0.08
+  rect #163242 0.40 0.28 0.50 0.068
+  rect #34ffe0 0.40 0.28 0.39 0.068
+  text #a4dcf6 0.09 0.46 0.060 "STBD" align=left weight=0.14 track=0.08
+  rect #163242 0.40 0.42 0.50 0.068
+  rect #34ffe0 0.40 0.42 0.35 0.068
+  text #a4dcf6 0.09 0.60 0.060 "HYD" align=left weight=0.14 track=0.08
+  rect #163242 0.40 0.56 0.50 0.068
+  rect #ffb236 0.40 0.56 0.44 0.068
+  text #a4dcf6 0.09 0.74 0.060 "VENT" align=left weight=0.14 track=0.08
+  rect #163242 0.40 0.70 0.50 0.068
+  rect #ff4d24 0.40 0.70 0.47 0.068
+  text #ff702c 0.50 0.89 0.072 "EXT 348 C" align=center weight=0.15 track=0.08
+}
+
+// ============================================================================
+// 3. MULTI-CHANNEL PBR MATERIALS (trans, ior, emit, coat, curv, ao, bump)
+// ============================================================================
+
+// Worn marine yellow syntactic-foam painted hull with chipped titanium edges & salt grime
+mat hull_paint {
+  let wear = smooth(0.16, 0.58, curv)
+  let grime = clamp(1 - ao, 0, 1)
+  let salt = smooth(0.42, 0.82, fbm(wx * 4.2, wy * 4.2, wz * 4.2) * 0.5 + 0.5)
+  let panel = smooth(0.87, 0.96, abs(sin(wz * 5.2)) * abs(sin(wx * 4.2)))
+  let base_col = mix(HULL_YELLOW, #b67612, grime * 0.58 + salt * 0.24)
+  let chipped = mix(base_col, #808d99, wear * 0.52)
+  color = chipped * (0.85 + ao * 0.15) * (1 - panel * 0.12)
+  rough = clamp(0.24 + salt * 0.24 + grime * 0.28 - wear * 0.10, 0.14, 0.88)
+  metal = clamp(0.14 + wear * 0.68, 0.08, 0.86)
+  coat = clamp(0.68 - grime * 0.45 - wear * 0.35, 0.05, 0.78)
+  coat_rough = 0.12
+  bump = fbm(wx * 18, wy * 18, wz * 18) * 0.14 - panel * 0.24
+}
+
+// Brushed and pressure-aged marine titanium alloy
+mat titanium_hull {
+  let edge = smooth(0.14, 0.55, curv)
+  let cav = clamp(1 - ao, 0, 1)
+  let micro = fbm(wx * 16, wy * 16, wz * 16) * 0.5 + 0.5
+  let base = mix(#4a5562, #222932, cav * 0.68 + micro * 0.22)
+  color = mix(base, #b0becd, edge * 0.68)
+  rough = clamp(0.24 + micro * 0.18 + cav * 0.24 - edge * 0.10, 0.13, 0.78)
+  metal = clamp(0.92 - cav * 0.24, 0.55, 0.96)
+  bump = fbm(wx * 28, wy * 28, wz * 28) * 0.16
+}
+
+// Heavy gunmetal structural chassis / skids / manipulator brackets
+mat dark_frame {
+  let edge = smooth(0.15, 0.58, curv)
+  let cav = clamp(1 - ao, 0, 1)
+  let base = mix(#202730, #10141a, cav * 0.72)
+  color = mix(base, #7e8b9a, edge * 0.62)
+  rough = clamp(0.32 + cav * 0.28 - edge * 0.12, 0.16, 0.84)
+  metal = clamp(0.86 - cav * 0.28, 0.45, 0.94)
+  bump = fbm(wx * 24, wy * 24, wz * 24) * 0.20
+}
+
+// Polished chrome hydraulic piston rods & flange bolts
+mat chrome_rod #dde8f2 rough=0.08 metal=0.98 coat=0.45
+
+// Marine bronze propellers with salt patina in crevices
+mat marine_bronze {
+  let edge = smooth(0.15, 0.55, curv)
+  let cav = clamp(1 - ao, 0, 1)
+  color = mix(mix(#967034, #3b554e, cav * 0.55), #e6c472, edge * 0.70)
+  rough = clamp(0.20 + cav * 0.30 - edge * 0.08, 0.12, 0.72)
+  metal = 0.94
+}
+
+// Ultra-clear optical PMMA acrylic dome (high alpha clarity + glossy specular Fresnel rim)
+mat acrylic_dome {
+  color = #7ad8f5
+  rough = 0.03
+  metal = 0.04
+  trans = 0.94
+  alpha = 0.22
+  coat = 0.85
+  coat_rough = 0.03
+}
+
+// Secondary glass lens accent (uses one-line ior shorthand for mineral sample tubes)
+mat quartz_glass #b8f0ff rough=0.04 trans=0.88 ior=1.52 coat=0.55
+
+// Braided steel-armored hydraulic hoses
+mat braided_hose {
+  let w = weave(u * 18.0, v * 52.0)
+  let cav = clamp(1 - ao, 0, 1)
+  color = mix(#1c222a, #5a6674, w * 0.58) * (0.78 + ao * 0.22)
+  rough = clamp(0.36 + (1 - w) * 0.24 + cav * 0.18, 0.24, 0.85)
+  metal = 0.70
+  bump = w * 0.55
+}
+
+// Cockpit padded technical seat upholstery (rich dark navy-charcoal)
+mat seat_fabric {
+  let w = weave(u * 28.0, v * 28.0)
+  color = mix(#1d2734, #344458, w * 0.45) * (0.76 + ao * 0.24)
+  rough = 0.80
+  bump = w * 0.25
+}
+
+// Dark anodized titanium interior pressure-hull liner so glowing displays & orange harnesses pop
+mat cockpit_liner {
+  let n = fbm(wx * 12, wy * 12, wz * 12) * 0.5 + 0.5
+  let edge = smooth(0.16, 0.58, curv)
+  let base = mix(#222e3b, #36475a, n * 0.42)
+  color = mix(base, #6b8096, edge * 0.40) * (0.76 + ao * 0.24)
+  rough = 0.36
+  metal = 0.62
+}
+
+// Safety color palette materials for `paint` modular reuse
+mat safety_orange {
+  let edge = smooth(0.16, 0.55, curv)
+  color = mix(RESCUE_ORANGE, #ff9e66, edge * 0.45) * (0.84 + ao * 0.16)
+  rough = 0.26
+  coat = 0.62
+  coat_rough = 0.12
+}
+mat warning_yellow #f2ba28 rough=0.28 coat=0.58
+mat hazard_red #cc2c26 rough=0.30 coat=0.52
+mat teal_trim #1c8e90 rough=0.32 metal=0.32 coat=0.48
+mat rubber_trim #15191f rough=0.76 metal=0.05
+
+// Emissive optics, floodlights & cabin indicators (tuned for crisp glow without blocky bloom)
+mat spotlight_lens #f5fdff rough=0.05 emit=11.0
+mat beacon_amber #ffaa24 rough=0.10 emit=6.5
+mat nav_port_red #ff2a2a rough=0.10 emit=4.8
+mat nav_stbd_green #24ff6a rough=0.10 emit=4.8
+mat cockpit_strip #70eaff rough=0.10 emit=6.2
+mat cockpit_accent_amber #ffad32 rough=0.12 emit=5.8
+
+// Decal & glowing instrument screen materials
+mat hull_decal_mat {
+  color = sample(hull_marking, u, v)
+  rough = 0.28
+  coat = 0.55
+  coat_rough = 0.14
+}
+
+mat tower_decal_mat {
+  color = sample(tower_badge, u, v)
+  rough = 0.28
+  coat = 0.55
+  coat_rough = 0.14
+}
+
+mat sonar_screen_mat {
+  color = sample(sonar_display, u, v)
+  rough = 0.10
+  coat = 0.60
+  emit = 4.6
+}
+
+mat depth_screen_mat {
+  color = sample(depth_gauge, u, v)
+  rough = 0.10
+  coat = 0.60
+  emit = 4.6
+}
+
+mat status_screen_mat {
+  color = sample(system_status, u, v)
+  rough = 0.10
+  coat = 0.60
+  emit = 4.4
+}
+
+// Seabed volcanic basalt & hydrothermal sulfide chimney materials
+mat abyssal_basalt {
+  let r = ridged(wx * 1.5, wy * 1.5, wz * 1.5)
+  let v_e = voronoi_edge(wx * 2.4, wy * 2.4, wz * 2.4)
+  let silt = smooth(0.58, 0.94, ny)
+  let rock = mix(#161e26, #323e4a, r * 0.65 + v_e * 0.28)
+  color = mix(rock, #465056, silt * 0.36) * (0.68 + ao * 0.32)
+  rough = clamp(0.76 + silt * 0.14, 0.60, 0.96)
+  bump = r * 0.60 + fbm(wx * 10, wy * 10, wz * 10) * 0.36
+}
+
+mat vent_chimney_mat {
+  let cr = ridged(wx * 3.0, wy * 2.2, wz * 3.0)
+  let sulfur = smooth(0.42, 0.85, fbm(wx * 4.5, wy * 3.0, wz * 4.5) * 0.5 + 0.5)
+  let base = mix(#1f1a18, #5c4026, sulfur * 0.68)
+  let mineral = mix(base, #a87436, smooth(0.24, 0.70, curv) * 0.55)
+  color = mineral * (0.66 + ao * 0.34)
+  rough = clamp(0.70 + cr * 0.22, 0.50, 0.96)
+  metal = clamp(sulfur * 0.28, 0.0, 0.38)
+  bump = cr * 0.78 + fbm(wx * 12, wy * 12, wz * 12) * 0.30
+}
+
+mat vent_magma {
+  let glow = 0.65 + 0.35 * sin(t * 140 + wx * 6 + wy * 5)
+  color = mix(#ff3808, #ffa826, glow)
+  rough = 0.25
+  emit = 11.0
+}
+
+mat mineral_crystal #28f4d4 rough=0.14 trans=0.42 ior=1.55 emit=4.8
+
+// Moody dark mineral smoke plume & shimmering rising bubbles
+mat vent_smoke {
+  let w = fbm(wx * 3.5, wy * 2.2 - t * 0.8, wz * 3.5) * 0.5 + 0.5
+  color = mix(#0a1118, #1c2833, w)
+  rough = 0.95
+  alpha = 0.28
+}
+mat bubble_mat #9ce8ff rough=0.05 trans=0.88 ior=1.33 coat=0.70
+mat tube_worm_stalk #cfc8b8 rough=0.68 sss=0.35
+mat tube_worm_plume #e22e24 rough=0.52 sss=0.55
+
+// ============================================================================
+// 4. REUSABLE MODULAR SUB-ASSEMBLIES (paint-compatible, radial, grid, joint)
+// ============================================================================
+
+// Modular pressure valve assembly (recolored via `paint`)
+def pressure_valve {
+  cyl titanium_hull 0 0 0 0.036 0.075 0.036 bevel=0.004 n=16
+  cyl titanium_hull 0 0.055 0 0.014 0.045 0.014 n=12
+  ring titanium_hull 0 0.082 0 0.055 0.010 n=20
+  radial 4 r=0.028 axis=y {
+    box titanium_hull 0 0.082 0 0.052 0.010 0.012 bevel=0.002
+  }
+}
+
+// Modular floodlight: housing is wrapped in `paint` externally while optics stay emissive
+def floodlight_housing {
+  box hull_paint 0 0 0 0.18 0.12 0.14 bevel=0.016
+  box hull_paint 0 -0.075 -0.01 0.06 0.05 0.06 bevel=0.006
+}
+
+def floodlight_optics {
+  box dark_frame 0 0 0.065 0.158 0.098 0.024 bevel=0.004
+  box spotlight_lens 0 0 0.077 0.140 0.080 0.012
+  for gy -0.024,0.0,0.024 {
+    rod dark_frame -0.078 gy 0.090 0.078 gy 0.090 0.004
+  }
+}
+
+// Modular high-pressure buoyancy/oxygen cylinder shell (`paint`-recolorable) + fixed titanium straps
+def bottle_shell len=0.76 r=0.11 {
+  at 0 0 0 rx=90 {
+    cyl safety_orange 0 0 0 r len r bevel=0.035 n=20
+    ball safety_orange 0 len*0.5 0 r r*0.75 r n=18
+    ball safety_orange 0 -len*0.5 0 r r*0.75 r n=18
+  }
+}
+
+def bottle_straps len=0.76 r=0.11 {
+  for sz -len*0.28,len*0.28 {
+    at 0 0 sz rx=90 {
+      ring dark_frame 0 0 0 r+0.008 0.012 n=24
+    }
+  }
+}
+
+// Reusable shrouded lateral maneuvering thruster (`lathe` + `radial` + `joint`)
+def lateral_thruster spin_dir=1 {
+  at 0 0 0 rx=90 {
+    lathe titanium_hull 0.21,-0.16 0.25,-0.14 0.26,0.0 0.24,0.14 0.21,0.16 0.19,0.14 0.185,0.0 0.19,-0.14 0.21,-0.16 n=32
+    paint safety_orange {
+      ring hull_paint 0 0 0 0.262 0.012 n=32
+    }
+  }
+  at 0 0 -0.04 rx=90 {
+    radial 4 r=0.11 axis=y {
+      box dark_frame 0 0 0 0.15 0.022 0.035 bevel=0.004
+    }
+  }
+  joint lat_prop 0 0 0.02 0 0 1 prop_spin(t, 42)*spin_dir {
+    at 0 0 0.02 rx=90 {
+      lathe marine_bronze 0,-0.07 0.048,-0.06 0.052,0.02 0.035,0.07 0,0.09 n=20
+      radial 4 r=0.095 axis=y {
+        at 0 0 0 rx=28 {
+          box marine_bronze 0 0 0 0.12 0.012 0.052 bevel=0.004
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 5. SUBMERSIBLE ASSEMBLIES
+// ============================================================================
+
+// Landing skids + shock struts + forward sample basket (`mirror` + `grid`)
+def landing_skids {
+  group skids {
+    mirror x {
+      // Main sled runner resting cleanly at EXACTLY y = 0.000 (height 0.10 -> center y = 0.05)
+      box dark_frame SKID_X 0.05 0.02 0.14 0.10 3.32 bevel=0.014
+      // Upturned front ski tip raised so lowest corner stays >= 0.005 m
+      at SKID_X 0.16 1.84 rx=-24 {
+        box dark_frame 0 0 0 0.14 0.09 0.54 bevel=0.014
+      }
+      // Upturned rear ski heel raised cleanly above y = 0.005 m
+      at SKID_X 0.13 -1.78 rx=20 {
+        box dark_frame 0 0 0 0.14 0.09 0.36 bevel=0.014
+      }
+      // Heavy shock struts from skid up to keel chassis
+      rod titanium_hull SKID_X 0.10  1.12 0.62 0.62  0.92 0.048
+      rod titanium_hull SKID_X 0.10  0.18 0.66 0.60  0.14 0.052
+      rod titanium_hull SKID_X 0.10 -0.95 0.58 0.62 -0.82 0.048
+      // Diagonal shear braces
+      rod dark_frame SKID_X 0.10  0.65 0.64 0.58  0.15 0.028
+      rod dark_frame SKID_X 0.10 -0.45 0.60 0.58 -0.82 0.028
+      // Skid warning bumper pads (`paint`)
+      paint warning_yellow {
+        box hull_paint SKID_X 0.11 1.48 0.15 0.04 0.22 bevel=0.006
+        box hull_paint SKID_X 0.11 -1.35 0.15 0.04 0.22 bevel=0.006
+      }
+    }
+    // Cross-beams linking port & starboard skids
+    for cz -1.05,0.15,1.25 {
+      rod dark_frame -SKID_X 0.12 cz SKID_X 0.12 cz 0.036
+    }
+
+    // Forward scientific sample collection basket (`grid` of core sample tubes)
+    group sample_basket 0 0.26 1.72 {
+      box dark_frame 0 -0.08 0 1.06 0.035 0.52 bevel=0.006
+      mirror x {
+        box dark_frame 0.51 0.03 0 0.035 0.22 0.52 bevel=0.005
+      }
+      box dark_frame 0 0.03 0.245 1.04 0.22 0.035 bevel=0.005
+      box dark_frame 0 0.03 -0.245 1.04 0.22 0.035 bevel=0.005
+      // Grid of scientific core-sample canisters with glass vials & glowing specimens
+      grid 4 2 dx=0.22 dz=0.20 centered=1 {
+        cyl titanium_hull 0 0.03 0 0.050 0.16 0.050 bevel=0.004 n=16
+        cyl quartz_glass 0 0.13 0 0.042 0.08 0.042 n=14
+        if ix == 1 {
+          cyl mineral_crystal 0 0.13 0 0.030 0.09 0.026 n=10
+        } else {
+          paint safety_orange {
+            cyl hull_paint 0 0.175 0 0.046 0.028 0.042 bevel=0.004 n=14
+          }
+        }
+      }
+    }
+  }
+}
+
+// Panoramic acrylic viewport dome + bolted titanium flange (`lathe` + `radial`)
+def viewport_assembly {
+  group viewport 0 COCKPIT_Y COCKPIT_Z {
+    // Heavy machined titanium viewport bezel flange at z = +0.44 (world z = 1.16)
+    at 0 0 0.44 rx=90 {
+      lathe titanium_hull 0.72,-0.08 0.86,-0.08 0.89,-0.03 0.89,0.05 0.84,0.08 0.75,0.08 0.72,0.04 0.72,-0.08 n=48
+      // 24 radial titanium flange bolts around the viewport ring
+      radial 24 r=0.818 axis=y {
+        cyl chrome_rod 0 0.086 0 0.016 0.030 0.016 bevel=0.003 n=6
+      }
+      // Protective rubber O-ring gasket
+      ring rubber_trim 0 0.078 0 0.755 0.016 n=48
+    }
+
+    // Ultra-clear single-surface PMMA acrylic dome protruding from z = +0.44 to z = +1.19 (world z = 1.91)
+    at 0 0 0.44 rx=90 {
+      lathe acrylic_dome 0.74,0.02 0.735,0.14 0.70,0.28 0.63,0.42 0.52,0.55 0.37,0.65 0.19,0.72 0.0,0.75 n=48
+    }
+
+    // External viewport protective titanium bumper bars bolted cleanly to flange brackets
+    mirror x {
+      box dark_frame 0.84 0.30 0.42 0.08 0.08 0.08 bevel=0.008
+      box dark_frame 0.74 -0.44 0.44 0.08 0.08 0.08 bevel=0.008
+      tube dark_frame 0.020 0.85,0.30,0.44 0.92,0.14,0.78 0.85,-0.22,0.92 0.75,-0.44,0.46 n=12
+    }
+  }
+}
+
+// Detailed illuminated interior pilot cockpit (dual seats, glowing sonar/depth consoles, yokes)
+def interior_cockpit {
+  group cockpit 0 COCKPIT_Y COCKPIT_Z {
+    // Hollow dark anodized titanium rear pressure hemisphere behind the viewport flange
+    at 0 0 0.44 rx=90 {
+      lathe cockpit_liner 0.74,0.0 0.80,-0.16 0.84,-0.38 0.83,-0.62 0.74,-0.86 0.56,-1.06 0.30,-1.18 0.0,-1.22 0.0,-1.14 0.27,-1.10 0.50,-0.98 0.66,-0.80 0.74,-0.58 0.75,-0.36 0.71,-0.16 0.68,0.0 0.74,0.0 n=40
+    }
+
+    // Internal circular structural ribs + glowing cyan perimeter accent ring
+    for rz_rib -0.60,-0.25,0.10 {
+      at 0 0 rz_rib rx=90 {
+        ring dark_frame 0 0 0 0.71 0.024 n=36
+      }
+    }
+    at 0 0 0.34 rx=90 {
+      ring cockpit_strip 0 0 0 0.685 0.010 n=36
+    }
+
+    // Cockpit deck floor with anti-slip tread grid
+    box dark_frame 0 -0.58 -0.05 1.12 0.04 1.18 bevel=0.008
+    at 0 -0.555 0.05 {
+      grid 6 6 dx=0.14 dz=0.14 centered=1 {
+        box titanium_hull 0 0 0 0.09 0.012 0.03 bevel=0.002
+      }
+    }
+
+    // Overhead illuminated switch panel arch & cyan cabin light bar
+    at 0 0.54 0.22 rx=18 {
+      box dark_frame 0 0 0 0.78 0.08 0.24 bevel=0.012
+      box cockpit_strip 0 -0.045 0.04 0.66 0.018 0.038
+      // Overhead amber telemetry strip visible from outside too
+      box cockpit_accent_amber 0 0.00 0.125 0.58 0.020 0.012
+    }
+    for bx -0.24,-0.14,-0.04,0.06,0.16,0.26 {
+      paint warning_yellow {
+        box hull_paint bx 0.48 0.28 0.032 0.022 0.022 bevel=0.003
+      }
+    }
+
+    // Dual contoured pilot seats (`mirror x`) with bright orange 4-point safety harnesses
+    group seats {
+      mirror x {
+        at 0.29 -0.34 -0.06 ry=-8 {
+          // Seat pedestal
+          cyl titanium_hull 0 -0.12 0 0.065 0.20 0.08 bevel=0.006 n=16
+          // Seat pan & side bolsters
+          box seat_fabric 0 0.0 0.02 0.34 0.08 0.36 bevel=0.022
+          box seat_fabric 0.16 0.05 0.02 0.06 0.09 0.34 bevel=0.016
+          box seat_fabric -0.16 0.05 0.02 0.06 0.09 0.34 bevel=0.016
+          // Contoured reclining backrest
+          at 0 0.28 -0.15 rx=-12 {
+            box seat_fabric 0 0 0 0.32 0.48 0.08 bevel=0.022
+            box dark_frame 0 0 -0.045 0.30 0.46 0.028 bevel=0.008
+            // High-visibility safety orange harness straps (read clearly through front dome!)
+            paint safety_orange {
+              box hull_paint -0.085 0.04 0.048 0.046 0.38 0.018 bevel=0.004
+              box hull_paint  0.085 0.04 0.048 0.046 0.38 0.018 bevel=0.004
+            }
+            box chrome_rod 0 -0.08 0.052 0.075 0.042 0.018 bevel=0.004
+          }
+          // Headrest with yellow safety trim
+          at 0 0.58 -0.22 rx=-8 {
+            box seat_fabric 0 0 0 0.22 0.14 0.075 bevel=0.024
+            paint warning_yellow {
+              box hull_paint 0 0.05 0.036 0.16 0.024 0.016 bevel=0.003
+            }
+          }
+          // Armrest with pilot control joystick
+          box dark_frame -0.19 0.14 0.06 0.055 0.04 0.26 bevel=0.008
+          rod titanium_hull -0.19 0.16 0.15 -0.19 0.27 0.19 0.012
+          ball safety_orange -0.19 0.28 0.195 0.022
+        }
+      }
+    }
+
+    // Center throttle quadrant between pilots (ergonomic armrest height, clear of Sonar sightline)
+    box dark_frame 0 -0.36 0.14 0.16 0.24 0.44 bevel=0.014
+    rod chrome_rod -0.035 -0.24 0.18 -0.035 -0.14 0.23 0.009
+    rod chrome_rod  0.035 -0.24 0.18  0.035 -0.14 0.23 0.009
+    box safety_orange 0 -0.135 0.235 0.105 0.026 0.026 bevel=0.005
+
+    // Main wraparound cockpit instrument console (`console` group)
+    group console 0 -0.16 0.54 {
+      // Low-profile sculpted console plinth so seats remain clearly visible through dome
+      box dark_frame 0 -0.20 0.08 1.02 0.24 0.32 bevel=0.024
+      box cockpit_strip 0 -0.065 0.23 0.90 0.016 0.016
+
+      // Central primary Sonar Display pod (tilted UP +24 deg toward pilots' eyes!)
+      at 0 0.05 0.00 rx=24 {
+        box dark_frame 0 0 0 0.46 0.34 0.075 bevel=0.014
+        decal sonar_screen_mat 0 0 -0.042 0.41 0.29 ry=180
+        box warning_yellow -0.19 0.14 -0.040 0.026 0.016 0.010
+        box teal_trim 0.19 0.14 -0.040 0.026 0.016 0.010
+      }
+      // Left angled Depth / Pressure Gauge pod (wrapped INWARD ry=-22 and tilted UP rx=22)
+      at -0.40 0.04 -0.06 ry=-22 rx=22 {
+        box dark_frame 0 0 0 0.34 0.30 0.075 bevel=0.014
+        decal depth_screen_mat 0 0 -0.042 0.30 0.26 ry=180
+      }
+      // Right angled System Status & Vent Temp pod (wrapped INWARD ry=+22 and tilted UP rx=22)
+      at 0.40 0.04 -0.06 ry=22 rx=22 {
+        box dark_frame 0 0 0 0.34 0.30 0.075 bevel=0.014
+        decal status_screen_mat 0 0 -0.042 0.30 0.26 ry=180
+      }
+      // Forward-facing backlit HUD telemetry bar on console brow
+      at 0 0.20 0.09 rx=16 {
+        box dark_frame 0 0 0 0.38 0.11 0.036 bevel=0.008
+        decal sonar_screen_mat 0 0 0.021 0.33 0.088
+      }
+      // Lower toggle switch bank
+      for sx -0.32..0.32..0.08 {
+        rod chrome_rod sx -0.14 -0.10 sx -0.12 -0.14 0.005
+      }
+    }
+
+    // Dramatic dual-tone interior cockpit lighting illuminating seats, harnesses & console
+    light #68eeff 0.0 0.44 0.35 0.18 5.2
+    light #ffae48 0.0 0.14 0.25 0.18 4.4
+  }
+}
+
+// Streamlined outer hull fairing + conning tower (`subd` levels=3 with `crease`, `shell`, `mirror`, `paint`, `decal`)
+def outer_hull {
+  group hull {
+    // Main streamlined hydro-fairing body sculpted with Catmull-Clark SubD (levels=3) + sharp shoulder creases
+    // Open forward collar at Ring 0 hugs the outside of the titanium pressure sphere without occluding the cockpit!
+    subd hull_paint levels=3 sharp=62 0 1.28 -0.60 {
+      // Ring 0 (open forward collar wrapping tightly around the titanium pressure sphere, world z = +1.04)
+      v -0.84  0.56  1.62
+      v  0.00  0.79  1.66
+      v  0.84  0.56  1.62
+      v  0.96  0.02  1.58
+      v  0.78 -0.58  1.58
+      v  0.00 -0.71  1.60
+      v -0.78 -0.58  1.58
+      v -0.96  0.02  1.58
+
+      // Ring 1 (mid-forward broad fuselage, world z = -0.05)
+      v -0.94  0.68  0.55
+      v  0.00  0.92  0.55
+      v  0.94  0.68  0.55
+      v  1.12  0.04  0.55
+      v  0.86 -0.62  0.55
+      v  0.00 -0.74  0.55
+      v -0.86 -0.62  0.55
+      v -1.12  0.04  0.55
+
+      // Ring 2 (mid-aft tapering fuselage, world z = -1.15)
+      v -0.76  0.56 -0.55
+      v  0.00  0.80 -0.55
+      v  0.76  0.56 -0.55
+      v  0.92  0.02 -0.55
+      v  0.70 -0.52 -0.55
+      v  0.00 -0.62 -0.55
+      v -0.70 -0.52 -0.55
+      v -0.92  0.02 -0.55
+
+      // Ring 3 (aft stern taper into Kort nozzle, world z = -2.18)
+      v -0.34  0.30 -1.58
+      v  0.00  0.42 -1.58
+      v  0.34  0.30 -1.58
+      v  0.42  0.00 -1.58
+      v  0.32 -0.28 -1.58
+      v  0.00 -0.36 -1.58
+      v -0.32 -0.28 -1.58
+      v -0.42  0.00 -1.58
+
+      // Ring 0 -> Ring 1 quads
+      f 0 1 9 8
+      f 1 2 10 9
+      f 2 3 11 10
+      f 3 4 12 11
+      f 4 5 13 12
+      f 5 6 14 13
+      f 6 7 15 14
+      f 7 0 8 15
+
+      // Ring 1 -> Ring 2 quads
+      f 8 9 17 16
+      f 9 10 18 17
+      f 10 11 19 18
+      f 11 12 20 19
+      f 12 13 21 20
+      f 13 14 22 21
+      f 14 15 23 22
+      f 15 8 16 23
+
+      // Ring 2 -> Ring 3 quads
+      f 16 17 25 24
+      f 17 18 26 25
+      f 18 19 27 26
+      f 19 20 28 27
+      f 20 21 29 28
+      f 21 22 30 29
+      f 22 23 31 30
+      f 23 16 24 31
+
+      // Aft cap closing stern
+      f 24 25 26 27
+      f 24 27 28 31
+      f 31 28 29 30
+
+      // Sharp hydro-chine creases along upper shoulders, dorsal spine, and open forward rim
+      crease 0 1 2.2
+      crease 1 2 2.2
+      crease 2 3 2.2
+      crease 3 4 2.2
+      crease 4 5 2.2
+      crease 5 6 2.2
+      crease 6 7 2.2
+      crease 7 0 2.2
+      crease 0 8 2.4
+      crease 8 16 2.4
+      crease 16 24 2.2
+      crease 2 10 2.4
+      crease 10 18 2.4
+      crease 18 26 2.2
+      crease 1 9 2.8
+      crease 9 17 2.8
+      crease 17 25 2.5
+      crease 3 11 2.0
+      crease 11 19 2.0
+      crease 7 15 2.0
+      crease 15 23 2.0
+    }
+
+    // Streamlined dorsal conning tower / sail fin (`subd` levels=3 with `crease`)
+    subd hull_paint levels=3 sharp=65 0 2.34 -0.10 {
+      v -0.44 -0.34  0.66
+      v  0.00 -0.34  0.86
+      v  0.44 -0.34  0.66
+      v  0.40 -0.34 -0.78
+      v  0.00 -0.34 -0.96
+      v -0.40 -0.34 -0.78
+      v -0.30  0.34  0.42
+      v  0.00  0.34  0.58
+      v  0.30  0.34  0.42
+      v  0.26  0.34 -0.54
+      v  0.00  0.34 -0.68
+      v -0.26  0.34 -0.54
+
+      f 0 1 7 6
+      f 1 2 8 7
+      f 2 3 9 8
+      f 3 4 10 9
+      f 4 5 11 10
+      f 5 0 6 11
+      f 6 7 8 9
+      f 6 9 10 11
+      f 0 5 4 3
+      f 0 3 2 1
+
+      crease 1 7 2.8
+      crease 4 10 2.6
+      crease 6 7 2.4
+      crease 7 8 2.4
+      crease 8 9 2.4
+      crease 9 10 2.4
+      crease 10 11 2.4
+      crease 11 6 2.4
+    }
+
+    // Sleek aft dorsal spine fairing (`subd` + `shell` protective hood over acoustic ballast manifold)
+    at 0 2.02 -1.26 {
+      shell 0.022 {
+        subd dark_frame levels=2 sharp=64 0 0 0 {
+          v -0.34 -0.12  0.52
+          v  0.00  0.14  0.48
+          v  0.34 -0.12  0.52
+          v  0.24 -0.16 -0.58
+          v  0.00  0.04 -0.62
+          v -0.24 -0.16 -0.58
+          f 0 1 4 5
+          f 1 2 3 4
+          f 2 0 5 3
+          f 0 2 1 1
+          crease 1 4 2.2
+        }
+      }
+      // Louvered titanium ballast vents (`grid`)
+      grid 2 4 dx=0.18 dz=0.14 centered=1 {
+        box titanium_hull 0 0.08 0 0.12 0.024 0.05 bevel=0.003
+      }
+    }
+
+    // Upper docking hatch + `radial` locking dogs + comms/sonar mast on conning tower
+    group conning_deck 0 2.68 -0.05 {
+      lathe titanium_hull 0.30,0 0.30,0.09 0.28,0.13 0.22,0.15 0.0,0.15 n=32
+      radial 8 r=0.285 axis=y {
+        paint safety_orange {
+          box hull_paint 0 0.11 0 0.055 0.028 0.032 bevel=0.004
+        }
+      }
+      paint safety_orange {
+        ring hull_paint 0 0.18 0 0.11 0.014 n=24
+        radial 4 r=0.055 axis=y {
+          box hull_paint 0 0.18 0 0.11 0.014 0.016 bevel=0.002
+        }
+      }
+      // Compact optical/sonar periscope mast (kept within clean hero framing)
+      cyl titanium_hull 0 0.26 -0.32 0.042 0.52 0.034 bevel=0.005 n=16
+      box dark_frame 0 0.52 -0.28 0.12 0.09 0.16 bevel=0.012
+      ball beacon_amber 0 0.61 -0.32 0.042
+      light #ffaa22 0 0.68 -0.32 0.12 1.6
+      rod chrome_rod 0.13 0.04 -0.42 0.16 0.66 -0.52 0.008
+      // Port/starboard navigation lights + registry stencil badges on conning tower flanks
+      box nav_port_red  -0.31 -0.14 0.28 0.042 0.058 0.075 bevel=0.006
+      box nav_stbd_green 0.31 -0.14 0.28 0.042 0.058 0.075 bevel=0.006
+      at 0.34 -0.32 -0.06 ry=90 {
+        decal tower_decal_mat 0 0 0.004 0.44 0.22
+      }
+      at -0.34 -0.32 -0.06 ry=-90 {
+        decal tower_decal_mat 0 0 0.004 0.44 0.22
+      }
+    }
+
+    // Crisp hull identification decals ("NAUTILUS-IV") on both starboard (+X) and port (-X) flanks
+    group hull_plates {
+      at 1.07 1.32 -0.12 ry=90 {
+        box dark_frame 0 0 -0.025 1.12 0.52 0.05 bevel=0.010
+        decal hull_decal_mat 0 0 0.006 1.06 0.47
+      }
+      at -1.07 1.32 -0.12 ry=-90 {
+        box dark_frame 0 0 -0.025 1.12 0.52 0.05 bevel=0.010
+        decal hull_decal_mat 0 0 0.006 1.06 0.47
+      }
+    }
+
+    // Side ballast & oxygen bottles (`mirror x` + `paint` on shells only, keeping straps dark titanium)
+    mirror x {
+      at 0.92 0.80 -0.42 {
+        paint teal_trim { bottle_shell len=0.88 r=0.115 }
+        bottle_straps len=0.88 r=0.115
+      }
+      at 0.86 0.66 -1.25 {
+        paint safety_orange { bottle_shell len=0.68 r=0.095 }
+        bottle_straps len=0.68 r=0.095
+      }
+      // Modular exterior valves in 3 distinct safety colors (`paint`)
+      at 0.96 0.98 -0.82 rz=-90 {
+        paint hazard_red { pressure_valve }
+      }
+      at 0.94 0.98 -1.04 rz=-90 {
+        paint warning_yellow { pressure_valve }
+      }
+      at 0.88 1.56 -1.22 rz=-65 {
+        paint teal_trim { pressure_valve }
+      }
+    }
+  }
+}
+
+// Stern shrouded main propeller + twin lateral maneuvering thrusters (`joint` + `radial` + `mirror`)
+def propulsion_system {
+  group propulsion {
+    // Stern Kort nozzle shroud (`lathe` rotated along Z)
+    at 0 1.24 -2.52 rx=90 {
+      lathe titanium_hull 0.46,-0.28 0.54,-0.24 0.56,0.0 0.52,0.24 0.46,0.28 0.42,0.24 0.40,0.0 0.42,-0.24 0.46,-0.28 n=40
+      paint safety_orange {
+        ring hull_paint 0 0.0 0 0.556 0.022 n=40
+      }
+    }
+    // 4 cruciform stern stabilizer fins supporting the Kort nozzle (`radial 4`)
+    at 0 1.24 -2.38 rx=90 {
+      radial 4 r=0.28 axis=y {
+        box dark_frame 0 0 0 0.36 0.036 0.16 bevel=0.008
+      }
+    }
+    // External hydrofoil stern dive planes (`mirror x`)
+    mirror x {
+      at 0.76 1.24 -2.32 rz=-4 {
+        box hull_paint 0 0 0 0.52 0.048 0.34 bevel=0.014
+      }
+    }
+    // Dorsal and ventral stern rudder fins
+    box hull_paint 0 1.92 -2.42 0.055 0.46 0.38 bevel=0.014
+    box dark_frame 0 0.68 -2.38 0.055 0.32 0.32 bevel=0.012
+
+    // Main 5-blade stern propeller driven by 4D kinematic `joint`
+    joint main_prop 0 1.24 -2.52 0 0 1 prop_spin(t, 60) {
+      at 0 1.24 -2.52 rx=90 {
+        lathe marine_bronze 0,-0.22 0.11,-0.16 0.12,0.04 0.08,0.16 0,0.22 n=24
+        radial 5 r=0.21 axis=y {
+          at 0 0 0 rx=32 {
+            box marine_bronze 0 0 0 0.25 0.022 0.115 bevel=0.008
+          }
+        }
+      }
+    }
+
+    // Twin lateral maneuvering thruster pods (`mirror x`)
+    mirror x {
+      at 1.18 1.32 -0.92 rz=8 {
+        box titanium_hull 0 0 0 0.52 0.10 0.28 bevel=0.016
+      }
+      at 1.48 1.34 -0.92 {
+        lateral_thruster spin_dir=1
+      }
+    }
+  }
+}
+
+// Twin articulated 7-DOF robotic manipulator arms (`joint` + `radial` 3-claw gripper)
+def manipulator_arm side=1 {
+  let sx = 0.72 * side
+  box dark_frame sx 0.64 1.32 0.22 0.22 0.26 bevel=0.016
+  cyl titanium_hull sx 0.64 1.44 0.095 0.14 0.095 rx=90 bevel=0.008 n=18
+
+  joint shoulder sx 0.64 1.44 1 0 0 smooth_wave(t, 6, 0.25, side*90) {
+    rod titanium_hull sx 0.64 1.44 sx*0.86 0.46 2.02 0.048 0.042
+    rod dark_frame sx 0.76 1.42 sx*0.92 0.62 1.72 0.026
+    rod chrome_rod sx*0.92 0.62 1.72 sx*0.88 0.54 1.88 0.015
+    paint warning_yellow {
+      ball hull_paint sx*0.86 0.46 2.02 0.068 n=18
+    }
+
+    joint elbow sx*0.86 0.46 2.02 1 0 0 smooth_wave(t, 10, 0.25, side*90+45) {
+      rod titanium_hull sx*0.86 0.46 2.02 sx*0.56 0.50 2.52 0.038 0.032
+      rod dark_frame sx*0.82 0.54 2.06 sx*0.70 0.55 2.28 0.018
+      rod chrome_rod sx*0.70 0.55 2.28 sx*0.62 0.53 2.42 0.011
+
+      at sx*0.56 0.50 2.52 ry=-22*side {
+        cyl dark_frame 0 0 0 0.048 0.11 0.044 rx=90 bevel=0.005 n=16
+        paint safety_orange {
+          ring hull_paint 0 0 0.03 0.048 0.010 rx=90 n=16
+        }
+        at 0 0 0.06 rx=90 {
+          radial 3 r=0.038 axis=y {
+            at 0 0.05 0 rz=-16 {
+              box chrome_rod 0 0 0 0.016 0.11 0.024 bevel=0.003
+            }
+            at -0.018 0.115 0 rz=24 {
+              box chrome_rod 0 0 0 0.014 0.075 0.020 bevel=0.003
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+def manipulator_rig {
+  group manipulators {
+    manipulator_arm side=1
+    manipulator_arm side=-1
+  }
+}
+
+// Braided flexible hydraulic hoses (`catenary`) & rigid pressure lines (`tube`)
+def hydraulic_plumbing {
+  group hydraulics {
+    mirror x {
+      catenary braided_hose 0.018 0.78 0.92 0.92 0.72 0.72 1.44 0.14 segs=22
+      catenary braided_hose 0.014 0.74 0.68 1.46 0.62 0.50 2.00 0.12 segs=20
+      catenary braided_hose 0.016 0.92 1.18 -0.62 1.38 1.24 -0.88 0.11 segs=18
+      tube chrome_rod 0.015 0.74,0.68,-1.55 0.84,0.72,-0.95 0.88,0.74,-0.25 0.80,0.76,0.52 0.74,0.72,1.22 n=12
+      tube braided_hose 0.013 0.64,0.64,-1.40 0.72,0.62,-0.65 0.76,0.66,0.20 0.72,0.66,1.15 n=10
+    }
+  }
+}
+
+// Underwater spotlight rig (`paint` recolors housings only, keeping emissive optics blazing!)
+def spotlight_rig {
+  group lighting_rig {
+    tube titanium_hull 0.028 -0.78,1.90,1.02 -0.58,2.14,1.28 0.0,2.20,1.36 0.58,2.14,1.28 0.78,1.90,1.02 n=14
+
+    mirror x {
+      at 0.24 2.18 1.40 rx=16 ry=-6 {
+        paint warning_yellow { floodlight_housing }
+        floodlight_optics
+      }
+      at 0.56 2.10 1.32 rx=18 ry=-16 {
+        paint safety_orange { floodlight_housing }
+        floodlight_optics
+      }
+      at 0.86 0.34 1.56 rx=10 ry=-12 {
+        paint dark_frame { floodlight_housing }
+        floodlight_optics
+      }
+    }
+
+    // Underwater floodlight beams casting crisp forward illumination
+    light #e6f9ff  0.38 2.12 1.74 0.22 12.0
+    light #daf5ff -0.38 2.12 1.74 0.22 12.0
+    light #ccf0ff  0.00 0.65 2.18 0.25  7.5
+  }
+}
+
+def nautilus_submersible {
+  group submersible {
+    landing_skids
+    outer_hull
+    interior_cockpit
+    viewport_assembly
+    propulsion_system
+    manipulator_rig
+    hydraulic_plumbing
+    spotlight_rig
+  }
+}
+
+// ============================================================================
+// 6. ABYSSAL SEABED DIORAMA & HYDROTHERMAL VENT (`sdf`, `scatter`)
+// ============================================================================
+
+def hydrothermal_vent_cluster {
+  group hydrothermal_vent {
+    // Primary sculpted "Black Smoker" sulfide chimney spire (clear of port skid!)
+    sdf vent_chimney_mat res=42 -2.35 1.05 2.05 {
+      sdiff 0.06 {
+        displace fbm 2.8 0.11 {
+          smin 0.22 {
+            // Volcanic sulfide mound base
+            ball 0.0 -1.02 0.0 1.05 0.52 1.02
+            // Primary chimney tower
+            capsule 0.0 -0.92 0.0 -0.08 1.05 0.06 0.38
+            capsule -0.08 0.55 0.06 -0.14 1.38 0.09 0.24
+            // Secondary parasitic side spires
+            capsule 0.46 -0.82 -0.22 0.58 0.32 -0.26 0.23
+            capsule -0.44 -0.80 0.34 -0.56 0.18 0.40 0.21
+            // Mineral flange ledges
+            ball -0.10 0.35 0.08 0.46 0.15 0.42
+            ball 0.52 -0.05 -0.24 0.32 0.12 0.30
+          }
+        }
+        // Hollow superheated vent throats + vertical side fissure
+        capsule -0.08 0.35 0.06 -0.16 1.56 0.11 0.13
+        capsule 0.54 0.02 -0.25 0.62 0.52 -0.28 0.08
+      }
+    }
+
+    // Recessed superheated magma/mineral glow deep inside chimney mouths & vent cracks
+    ball vent_magma -2.47 2.26 2.13 0.10 0.08 0.10
+    ball vent_magma -1.78 1.28 1.79 0.065 0.055 0.065
+    ball vent_magma -2.06 0.46 1.48 0.075 0.055 0.065
+    ball vent_magma -1.96 0.34 2.28 0.070 0.050 0.065
+
+    // Fiery warm hydrothermal glow casting orange-amber contrast onto port hull & seabed
+    light #ff5e18 -2.42 2.48 2.15 0.40 16.0
+    light #ff7a28 -1.88 0.90 1.82 0.35  9.0
+
+    // Organic dark translucent mineral smoke column sculpted via `sdf`
+    let rise = smooth_wave(t, 0.06, 0.2, 0)
+    sdf vent_smoke res=26 -2.50 3.05+rise 2.16 {
+      displace fbm 2.4 0.10 {
+        smin 0.28 {
+          ball 0.02 -0.55 0.00 0.22 0.28 0.20
+          ball -0.06 -0.12 0.04 0.34 0.36 0.30
+          ball -0.14 0.42 0.08 0.44 0.42 0.40
+        }
+      }
+    }
+
+    // Rising shimmering micro-bubbles escaping from the vent throat
+    for b 10 {
+      let bu = b / 10
+      let by = 2.38 + bu * 1.15
+      let bx = -2.44 + sin(b * 95 + t * 120) * 0.18
+      let bz = 2.12 + cos(b * 80 + t * 120) * 0.16
+      ball bubble_mat bx by bz 0.026+bu*0.014 n=10
+    }
+
+    // Hydrothermal giant tube worm colony clustered around the warm vent base
+    for w 10 {
+      let wa = -55 + w * 20
+      let wr = 0.78 + (w - 5) * 0.03
+      let wx0 = -2.28 + cos(wa) * wr
+      let wz0 =  2.05 + sin(wa) * wr
+      let wh = 0.32 + (w * 7 - floor(w * 7 / 3) * 3) * 0.09
+      tube tube_worm_stalk 0.020 wx0,0.02,wz0 wx0+0.05,wh*0.55,wz0-0.04 wx0+0.11,wh,wz0-0.07 n=8
+      ball tube_worm_plume wx0+0.12 wh+0.045 wz0-0.08 0.026 0.058 0.026
+    }
+  }
+}
+
+def abyssal_seabed {
+  group seabed {
+    // Tight sculpted volcanic seabed diorama shelf (keeps turnaround sheet tightly framed!)
+    box abyssal_basalt 0 -0.22 0.15 8.2 0.44 7.6 bevel=0.14
+
+    // Sculpted background basalt ridge framing the stern & starboard flank
+    sdf abyssal_basalt res=34 2.15 0.42 -2.25 {
+      displace fbm 2.0 0.16 {
+        smin 0.42 {
+          ball 0.0 -0.22 0.0 1.65 0.78 1.25
+          ball -1.6 -0.28 -0.35 1.35 0.68 1.15
+          ball 1.45 -0.32 0.95 1.15 0.58 1.05
+        }
+      }
+    }
+
+    // Foreground basalt rock shelf with glowing collectible hydrothermal crystal specimen
+    sdf abyssal_basalt res=30 -0.20 0.12 2.90 {
+      displace fbm 4.2 0.045 {
+        smin 0.11 {
+          ball 0.0 0.0 0.0 0.56 0.25 0.46
+          ball 0.30 -0.05 0.10 0.32 0.20 0.28
+          ball -0.26 -0.04 -0.12 0.28 0.16 0.26
+        }
+      }
+    }
+    at -0.18 0.34 2.84 rz=14 rx=-10 {
+      cyl mineral_crystal 0 0 0 0.044 0.24 0.010 n=6
+    }
+    at -0.08 0.30 2.91 rz=-22 rx=8 {
+      cyl mineral_crystal 0 0 0 0.032 0.17 0.008 n=6
+    }
+    at -0.26 0.29 2.92 rz=32 rx=6 {
+      cyl mineral_crystal 0 0 0 0.026 0.14 0.006 n=6
+    }
+    light #28f4d4 -0.16 0.44 2.86 0.20 2.2
+
+    // Hydrothermal vent chimney assembly
+    hydrothermal_vent_cluster
+
+    // Scattered angular volcanic basalt rocks across the seabed shelf
+    scatter seabed count=36 min_dist=0.55 slope_max=25 smin=0.6 smax=1.5 seed=19 {
+      at 0 0.04 0 rx=14 ry=26 rz=11 {
+        box abyssal_basalt 0 0 0 0.16 0.09 0.13 bevel=0.026
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 7. HERO SCENE
+// ============================================================================
+
+scene nautilus_submersible_scene {
+  timeline duration=6.0 fps=24 loop=1
+  // Deep ocean abyssal atmosphere with moody blue-black contrast
+  sky #030e1a 0.22 0.022
+  // Subtle pelagic downwelling cool top light
+  sun #6cbce8 1.55 0.38 0.88 0.32
+  // Crisp sculpted rim & key fill lights
+  light #84d8ff  3.8 3.2  3.8 0.55 15.0
+  light #3874ac -3.6 2.8 -3.4 0.65  9.0
+
+  // Hero 3/4 front-starboard camera showing full mast, clear dome/cockpit, crisp hull nameplate, arms & vent
+  camera 4.45 2.38 4.95 -0.28 1.28 0.45 40
+
+  abyssal_seabed
+  nautilus_submersible
+}
