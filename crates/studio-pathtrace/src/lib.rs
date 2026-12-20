@@ -34,6 +34,8 @@ struct GpuPtTri {
     n0_pad: [f32; 4],
     n1_pad: [f32; 4],
     n2_pad: [f32; 4],
+    uv0_uv1: [f32; 4],
+    uv2_pad: [f32; 4],
 }
 
 #[repr(C)]
@@ -41,7 +43,8 @@ struct GpuPtTri {
 struct GpuPtMat {
     albedo_rough: [f32; 4],
     metal_emit_trans_ior: [f32; 4],
-    coat_sss_pad: [f32; 4],
+    coat_sss_tex_pad: [f32; 4],
+    emit_rgb_has: [f32; 4],
 }
 
 #[repr(C)]
@@ -62,6 +65,7 @@ struct GpuPtParams {
     sun_col_amb: [f32; 4],
     sky_studio: [f32; 4],
     dims_spp_bounces: [u32; 4],
+    batch_params: [u32; 4], // x = sample_offset, y = batch_spp, z = total_spp, w = 0
     lens_lights: [f32; 4],
     lights: [GpuPtLight; 16],
 }
@@ -69,6 +73,7 @@ struct GpuPtParams {
 pub struct PathTracer {
     pipeline: wgpu::ComputePipeline,
     bgl: wgpu::BindGroupLayout,
+    tex_sampler: wgpu::Sampler,
 }
 
 impl PathTracer {
@@ -77,6 +82,14 @@ impl PathTracer {
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pathtrace-wgsl"),
             source: wgpu::ShaderSource::Wgsl(PT_WGSL.into()),
+        });
+        let tex_sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pt-tex-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pt-bgl"),
@@ -131,6 +144,22 @@ impl PathTracer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -146,10 +175,15 @@ impl PathTracer {
             compilation_options: Default::default(),
             cache: None,
         });
-        Self { pipeline, bgl }
+        Self {
+            pipeline,
+            bgl,
+            tex_sampler,
+        }
     }
 
     /// Path-trace `world` at `(width, height)` with `spp` samples per pixel and `bounces` max depth.
+    /// Uses progressive multi-submit sample batching to stay well below GPU/llvmpipe watchdog timeouts.
     pub fn render(
         &self,
         ctx: &GpuContext,
@@ -178,6 +212,8 @@ impl PathTracer {
                 n0_pad: [t.n0.x, t.n0.y, t.n0.z, 0.0],
                 n1_pad: [t.n1.x, t.n1.y, t.n1.z, 0.0],
                 n2_pad: [t.n2.x, t.n2.y, t.n2.z, 0.0],
+                uv0_uv1: [t.uv0.x, t.uv0.y, t.uv1.x, t.uv1.y],
+                uv2_pad: [t.uv2.x, t.uv2.y, 0.0, 0.0],
             });
         }
         let gpu_nodes: Vec<GpuBvhNode> = space
@@ -192,12 +228,111 @@ impl PathTracer {
         let gpu_mats: Vec<GpuPtMat> = world
             .materials
             .iter()
-            .map(|m| GpuPtMat {
-                albedo_rough: [m.base_color[0], m.base_color[1], m.base_color[2], m.rough],
-                metal_emit_trans_ior: [m.metal, m.emit, m.trans, m.ior],
-                coat_sss_pad: [m.coat, m.sss, 0.0, 0.0],
+            .map(|m| {
+                let tex_layer = m.primary_tex.map(|id| id as i32).unwrap_or(-1);
+                let (ec, has_ec) = match m.emit_color {
+                    Some(rgb) => (rgb, 1.0),
+                    None => ([0.0, 0.0, 0.0], 0.0),
+                };
+                GpuPtMat {
+                    albedo_rough: [m.base_color[0], m.base_color[1], m.base_color[2], m.rough],
+                    metal_emit_trans_ior: [m.metal, m.emit, m.trans, m.ior],
+                    coat_sss_tex_pad: [m.coat, m.sss, f32::from_bits(tex_layer as u32), 0.0],
+                    emit_rgb_has: [ec[0], ec[1], ec[2], has_ec],
+                }
             })
             .collect();
+
+        // Pack 2D procedural canvas textures into a D2Array matching studio-render
+        let tex_w = world
+            .textures
+            .iter()
+            .map(|t| t.width)
+            .max()
+            .unwrap_or(16)
+            .clamp(16, 1024);
+        let tex_h = world
+            .textures
+            .iter()
+            .map(|t| t.height)
+            .max()
+            .unwrap_or(16)
+            .clamp(16, 1024);
+        let layers = (world.textures.len().max(1) as u32).max(2);
+        let tex_array = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pt-canvas2d-array"),
+            size: wgpu::Extent3d {
+                width: tex_w,
+                height: tex_h,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        if world.textures.is_empty() {
+            let white = vec![255u8; (tex_w * tex_h * 4) as usize];
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex_array,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &white,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(tex_w * 4),
+                    rows_per_image: Some(tex_h),
+                },
+                wgpu::Extent3d {
+                    width: tex_w,
+                    height: tex_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        } else {
+            for (layer, tex) in world.textures.iter().enumerate() {
+                let data = if tex.width == tex_w && tex.height == tex_h {
+                    tex.rgba.clone()
+                } else {
+                    let src =
+                        image::RgbaImage::from_raw(tex.width, tex.height, tex.rgba.clone()).unwrap();
+                    image::imageops::resize(&src, tex_w, tex_h, image::imageops::FilterType::Triangle)
+                        .into_raw()
+                };
+                ctx.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex_array,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer as u32,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(tex_w * 4),
+                        rows_per_image: Some(tex_h),
+                    },
+                    wgpu::Extent3d {
+                        width: tex_w,
+                        height: tex_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        let tex_view = tex_array.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
 
         let (right, up, back) = camera_axes(view.eye - view.target);
         let tan_half_fov = if view.fov > 0.0 {
@@ -212,7 +347,9 @@ impl PathTracer {
                 col_power: [l.color[0], l.color[1], l.color[2], l.power],
             };
         }
-        let params = GpuPtParams {
+        let total_spp = spp.clamp(1, 256);
+        let max_bounces = bounces.clamp(1, 8);
+        let mut params = GpuPtParams {
             eye: [view.eye.x, view.eye.y, view.eye.z, 0.0],
             cam_right: [right.x, right.y, right.z, 0.0],
             cam_up: [up.x, up.y, up.z, 0.0],
@@ -235,7 +372,8 @@ impl PathTracer {
                 world.sky.color[2],
                 if world.sky.studio_ibl { 1.0 } else { 0.0 },
             ],
-            dims_spp_bounces: [width, height, spp.clamp(1, 256), bounces.clamp(1, 8)],
+            dims_spp_bounces: [width, height, total_spp, max_bounces],
+            batch_params: [0, 1, total_spp, 0],
             lens_lights: [
                 tan_half_fov,
                 view.span,
@@ -248,7 +386,7 @@ impl PathTracer {
         let pbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pt-params"),
             contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let nbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pt-nodes"),
@@ -265,12 +403,12 @@ impl PathTracer {
             contents: bytemuck::cast_slice(&gpu_mats),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let out_bytes = (width * height * 16) as u64;
-        let accum_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+        let out_bytes = (width as u64) * (height as u64) * 16;
+        let zeros = vec![0u8; out_bytes as usize];
+        let accum_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pt-accum"),
-            size: out_bytes,
+            contents: &zeros,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
         });
         let read_buf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pt-read"),
@@ -288,23 +426,48 @@ impl PathTracer {
                 wgpu::BindGroupEntry { binding: 2, resource: tbuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: mbuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: accum_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.tex_sampler),
+                },
             ],
         });
 
-        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("pt-enc"),
-        });
-        {
-            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("pt-pass"),
-                timestamp_writes: None,
+        // Adaptive progressive batching so each compute submit completes well inside Vulkan/llvmpipe watchdogs
+        let heavy_scene = gpu_tris.len() > 120_000 || (width as u64 * height as u64) > (512 * 512);
+        let batch_spp_step: u32 = if heavy_scene { 1 } else { 2 };
+        let mut sample_offset = 0u32;
+        while sample_offset < total_spp {
+            let cur_batch = (total_spp - sample_offset).min(batch_spp_step);
+            params.batch_params = [sample_offset, cur_batch, total_spp, 0];
+            ctx.queue.write_buffer(&pbuf, 0, bytemuck::bytes_of(&params));
+
+            let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pt-enc"),
             });
-            cpass.set_pipeline(&self.pipeline);
-            cpass.set_bind_group(0, &bg, &[]);
-            cpass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
+            {
+                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pt-pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
+            }
+            ctx.queue.submit(Some(enc.finish()));
+            dev.poll(wgpu::Maintain::Wait);
+            sample_offset += cur_batch;
         }
-        enc.copy_buffer_to_buffer(&accum_buf, 0, &read_buf, 0, out_bytes);
-        ctx.queue.submit(Some(enc.finish()));
+
+        let mut copy_enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pt-copy"),
+        });
+        copy_enc.copy_buffer_to_buffer(&accum_buf, 0, &read_buf, 0, out_bytes);
+        ctx.queue.submit(Some(copy_enc.finish()));
 
         let slice = read_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -319,7 +482,13 @@ impl PathTracer {
         let hdr: Vec<Vec3> = {
             let mapped = slice.get_mapped_range();
             let raw: &[Vec4] = bytemuck::cast_slice(&mapped);
-            raw.iter().map(|v| v.truncate()).collect()
+            raw.iter()
+                .map(|v| {
+                    let denom = v.w.max(1.0);
+                    let c = v.truncate() / denom;
+                    if c.is_finite() { c } else { Vec3::ZERO }
+                })
+                .collect()
         };
         read_buf.unmap();
 

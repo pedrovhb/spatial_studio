@@ -1,0 +1,870 @@
+// Challenge 6: Bioluminescent Sunken Astrolabe Temple & Reef Creature
+// Iteration 2: Cinematic deep-sea lighting, sharpened fluted ruins, unobstructed star-chart dial,
+// sweeping diamond-winged manta ray framed above the temple arch, and refined botanical marine flora.
+
+// ============================================================================
+// 1. GLOBAL CONSTANTS & PROCEDURAL HELPER FUNCTIONS
+// ============================================================================
+
+const BRONZE_DARK   = #362210
+const BRONZE_MID    = #8f6528
+const BRONZE_BRIGHT = #efc058
+const VERDIGRIS     = #1e665c
+const BIO_CYAN      = #22eeff
+const BIO_TEAL      = #1ad8b4
+const BIO_MAGENTA   = #f542a0
+const BIO_CORAL     = #ff6442
+const STONE_LIGHT   = #667c7c
+const STONE_DARK    = #1f2f35
+const SAND_LIGHT    = #4c6b6d
+const SAND_DARK     = #142730
+
+// Animated underwater caustic web intensity (0..1) evaluated in world XZ + time (NaN-safe ridged webs)
+fn caustic_web(px, pz, time) = smooth(0.56, 0.93, ridged(px * 0.90 + sin(time * 24) * 0.28, time * 0.16, pz * 0.90 + cos(time * 20) * 0.28)) * 0.78 + smooth(0.62, 0.95, ridged(px * 1.55 - cos(time * 30) * 0.22, time * 0.22 + 4.2, pz * 1.55 + sin(time * 26) * 0.22)) * 0.58
+
+// Gentle bioluminescent pulse (0..1)
+fn bio_pulse(time, freq, phase) = 0.55 + 0.45 * sin(time * freq * 360 + phase)
+
+// Basin seafloor elevation: flat central dais pocket, rolling reef ring, smoothly sloping down at outer edges into ocean_abyss
+fn seabed_h(u, v) = (0.48 * smooth(0.18, 0.36, hypot(u - 0.5, v - 0.5)) * (1.0 - smooth(0.42, 0.56, hypot(u - 0.5, v - 0.5)))) + 0.11 * sin((u * 3.0 + v * 1.9) * 180) * smooth(0.17, 0.35, hypot(u - 0.5, v - 0.5)) * (1.0 - smooth(0.44, 0.56, hypot(u - 0.5, v - 0.5))) + 0.08 * cos((u * 2.5 - v * 3.3) * 180) * smooth(0.18, 0.36, hypot(u - 0.5, v - 0.5)) * (1.0 - smooth(0.44, 0.56, hypot(u - 0.5, v - 0.5))) - 0.24 * smooth(0.44, 0.58, hypot(u - 0.5, v - 0.5))
+
+// ============================================================================
+// 2. HIGH-RESOLUTION PROCEDURAL TEXTURES (tex 512)
+// ============================================================================
+
+// Engraved Bronze Celestial Star-Chart Dial (512x512 circular UV decal for disc)
+tex star_chart 512 {
+  rgrad #10242c #071218 0.50 0.50 0.54
+  clip_circle 0.50 0.50 0.495 {
+    // Rich dark antique bronze-verdigris dial plate with high-contrast gold & cyan celestial engravings
+    rgrad #16333c #09161d 0.50 0.50 0.48
+    ring #d4a342 0.50 0.50 0.474 0.024
+    ring #8c6424 0.50 0.50 0.432 0.009
+    ring #e4ba58 0.50 0.50 0.356 0.012
+    ring #2ef0ff 0.50 0.50 0.334 0.007 alpha=0.92
+    ring #d4a342 0.50 0.50 0.242 0.011
+    ring #2ef0ff 0.50 0.50 0.168 0.009 alpha=0.95
+
+    // Calibrated ecliptic arcs & solstice sectors
+    arc #36f4ff 0.50 0.50 0.396 -140 25 0.013 alpha=0.88
+    arc #ecc25e 0.50 0.50 0.396 40 165 0.013 alpha=0.95
+    arc #ecc25e 0.50 0.50 0.290 -65 110 0.009 alpha=0.86
+    arc #36f4ff 0.50 0.50 0.290 135 265 0.009 alpha=0.85
+
+    // 72 fine 5-degree graduation ticks + 12 major zodiacal spokes
+    for a 0..355..5 {
+      let x0 = 0.50 + 0.436 * cos(a)
+      let y0 = 0.50 + 0.436 * sin(a)
+      let x1 = 0.50 + 0.462 * cos(a)
+      let y1 = 0.50 + 0.462 * sin(a)
+      line #e0b858 x0 y0 x1 y1 0.0045 alpha=0.90
+    }
+    for a 0..330..30 {
+      let x0 = 0.50 + 0.356 * cos(a)
+      let y0 = 0.50 + 0.356 * sin(a)
+      let x1 = 0.50 + 0.464 * cos(a)
+      let y1 = 0.50 + 0.464 * sin(a)
+      line #f8dc86 x0 y0 x1 y1 0.009
+      // Radial astrolabe meridian rays into inner star ring
+      let rx0 = 0.50 + 0.172 * cos(a)
+      let ry0 = 0.50 + 0.172 * sin(a)
+      let rx1 = 0.50 + 0.240 * cos(a)
+      let ry1 = 0.50 + 0.240 * sin(a)
+      line #b68d3c rx0 ry0 rx1 ry1 0.0055 alpha=0.78
+    }
+
+    // Engraved 8-point compass & constellation star-map lines
+    for a 0..315..45 {
+      let sx = 0.50 + 0.296 * cos(a + 15)
+      let sy = 0.50 + 0.296 * sin(a + 15)
+      let nx = 0.50 + 0.266 * cos(a + 44)
+      let ny = 0.50 + 0.266 * sin(a + 44)
+      line #4af2ff sx sy nx ny 0.0045 alpha=0.82
+      circle #fae6a2 sx sy 0.012
+      circle #4cf4ff sx sy 0.0065
+    }
+
+    // Offset eccentric planetary orbit ring (classic astrolabe rete geometry)
+    ring #ecc464 0.545 0.465 0.165 0.008 alpha=0.92
+    circle #4af6ff 0.67 0.37 0.015
+    circle #f8d87a 0.39 0.57 0.013
+
+    // Circular engraved inscriptions along outer and mid bands
+    arc_text #fae08c 0.50 0.50 0.396 -145 -35 0.038 "ASTRALIS PELAGOS" weight=0.15
+    arc_text #ebd082 0.50 0.50 0.396 35 145 0.036 "SOLSTITIUM IX" weight=0.14
+    arc_text #4cf6ff 0.50 0.50 0.205 -135 -45 0.030 "ORBIS" weight=0.15
+    arc_text #4cf6ff 0.50 0.50 0.205 45 135 0.030 "ABYSSUS" weight=0.15
+  }
+}
+
+// Engraved Sanctuary Floor Compass Mosaic (512x512)
+tex floor_mosaic 512 {
+  rgrad #23383d #122026 0.50 0.50 0.52
+  clip_circle 0.50 0.50 0.49 {
+    ring #b88e40 0.50 0.50 0.47 0.020
+    ring #334d50 0.50 0.50 0.42 0.032
+    ring #cc9f48 0.50 0.50 0.36 0.013
+    ring #1c5b59 0.50 0.50 0.26 0.018
+    ring #34d4e0 0.50 0.50 0.24 0.005 alpha=0.65
+    for a 0..330..30 {
+      let x0 = 0.50 + 0.16 * cos(a)
+      let y0 = 0.50 + 0.16 * sin(a)
+      let x1 = 0.50 + 0.46 * cos(a)
+      let y1 = 0.50 + 0.46 * sin(a)
+      line #a6823e x0 y0 x1 y1 0.007 alpha=0.82
+    }
+    for a 0..270..90 {
+      let p0x = 0.50 + 0.44 * cos(a)
+      let p0y = 0.50 + 0.44 * sin(a)
+      let p1x = 0.50 + 0.19 * cos(a + 22)
+      let p1y = 0.50 + 0.19 * sin(a + 22)
+      let p2x = 0.50 + 0.19 * cos(a - 22)
+      let p2y = 0.50 + 0.19 * sin(a - 22)
+      poly #8c6e34 p0x,p0y p1x,p1y p2x,p2y alpha=0.62
+    }
+    arc_text #d4b060 0.50 0.50 0.405 -150 -30 0.032 "SANCTUARIUM MARIS" weight=0.14 alpha=0.85
+    arc_text #d4b060 0.50 0.50 0.405 30 150 0.032 "TEMPLUM STELLARUM" weight=0.14 alpha=0.85
+  }
+}
+
+// ============================================================================
+// 3. PROCEDURAL UNDERWATER PBR MATERIALS (mat)
+// ============================================================================
+
+// Abyssal outer ocean floor (bounds=0 backdrop)
+mat abyss_floor {
+  let r = fbm(wx * 0.42, 0.0, wz * 0.42) * 0.5 + 0.5
+  let c = caustic_web(wx * 0.55, wz * 0.55, t) * 0.28
+  color = mix(#05131c, #0e2833, r) + #2adcf0 * c
+  rough = 0.90
+  bump = r * 0.25
+}
+
+// Undulating sandy reef seabed with crisp ripples & vivid animated water caustics
+mat seabed_sand {
+  let rip = sin(wx * 220 + wz * 135 + fbm(wx * 1.4, 0.0, wz * 1.4) * 95) * 0.5 + 0.5
+  let grain = fbm(wx * 5.5, wy * 5.5, wz * 5.5) * 0.5 + 0.5
+  let up = saturate(ny)
+  let c = caustic_web(wx, wz, t) * up
+  let base = mix(SAND_DARK, SAND_LIGHT, rip * 0.55 + grain * 0.45) * (0.48 + ao * 0.52)
+  color = base + #4ef4ff * c * 0.62
+  rough = clamp(0.84 - rip * 0.12, 0.62, 0.95)
+  bump = rip * 0.38 + grain * 0.18
+}
+
+// Basalt bedrock underside of seabed shell
+mat seabed_bedrock {
+  let n = ridged(wx * 1.8, wy * 2.4, wz * 1.8)
+  color = mix(#0d1820, #1f3038, n) * (0.60 + ao * 0.40)
+  rough = 0.90
+  bump = n * 0.45
+}
+
+// Weathered sunken temple limestone/marble with rich emerald algae patina, deep AO grooves & caustics
+mat temple_stone {
+  let strat = fbm(wx * 1.6, wy * 3.2, wz * 1.6) * 0.5 + 0.5
+  let pores = ridged(wx * 6.5, wy * 6.5, wz * 6.5)
+  let moss = smooth(0.32, 0.78, ny) * smooth(0.35, 0.70, fbm(wx * 2.6, wy * 2.6, wz * 2.6) * 0.5 + 0.5)
+  let cavity = saturate(1.0 - ao)
+  let edge = smooth(0.18, 0.62, curv)
+  let c = caustic_web(wx, wz, t) * saturate(ny * 0.80 + 0.20)
+  let st = mix(STONE_DARK, STONE_LIGHT, strat * 0.62 + edge * 0.38)
+  let st2 = mix(st, #19473d, moss * 0.72 + cavity * 0.40)
+  color = st2 * (0.50 + ao * 0.50) + #48efff * c * 0.42
+  rough = clamp(0.74 + (1.0 - pores) * 0.16 - edge * 0.16, 0.42, 0.94)
+  bump = strat * 0.38 + (1.0 - pores) * 0.24
+}
+
+// Sanctuary floor stone mosaic using circular floor_mosaic texture
+mat floor_mosaic_mat {
+  let tx = sample(floor_mosaic, u, v)
+  let wear = fbm(wx * 4.8, wy * 4.8, wz * 4.8) * 0.5 + 0.5
+  let is_cyan = smooth(0.15, 0.35, tx.b - tx.r)
+  let c = caustic_web(wx, wz, t) * saturate(ny)
+  color = mix(tx, #183d3b, wear * 0.22) * (0.58 + ao * 0.42) + #48f0ff * c * 0.42
+  rough = clamp(0.46 + wear * 0.30, 0.26, 0.86)
+  metal = smooth(0.35, 0.60, tx.r) * 0.65
+  emit = is_cyan * 0.65
+  bump = wear * 0.20
+}
+
+// Porous volcanic / limestone reef boulders with barnacle/coralline algae crust
+mat reef_rock {
+  let n = fbm(wx * 2.6, wy * 2.6, wz * 2.6) * 0.5 + 0.5
+  let p = ridged(wx * 5.5, wy * 5.5, wz * 5.5)
+  let algae = smooth(0.22, 0.74, ny) * smooth(0.34, 0.74, n)
+  let c = caustic_web(wx, wz, t) * saturate(ny)
+  let base = mix(#14212a, #374a4d, n)
+  let coated = mix(base, #1e5446, algae * 0.68)
+  let encrusted = mix(coated, #6e4462, smooth(0.64, 0.88, curv) * 0.48)
+  color = encrusted * (0.48 + ao * 0.52) + #40e8ff * c * 0.38
+  rough = clamp(0.84 - algae * 0.14, 0.55, 0.96)
+  bump = p * 0.52 + n * 0.32
+}
+
+// Rich antique sunken bronze with deep turquoise verdigris patina & bright burnished gold edges
+mat aged_bronze {
+  let pat = smooth(0.34, 0.72, fbm(wx * 6.5, wy * 6.5, wz * 6.5) * 0.5 + 0.5)
+  let cavity = saturate(1.0 - ao)
+  let edge = smooth(0.12, 0.54, curv)
+  let c = caustic_web(wx, wz, t) * saturate(ny * 0.7 + 0.3)
+  let base = mix(BRONZE_DARK, VERDIGRIS, saturate(pat * 0.62 + cavity * 0.62))
+  let warm = mix(base, BRONZE_MID, 0.42 * (1.0 - cavity))
+  color = mix(warm, BRONZE_BRIGHT, edge * 0.82) + #4cf0ff * c * 0.22
+  rough = clamp(0.20 + pat * 0.36 + cavity * 0.24 - edge * 0.12, 0.12, 0.84)
+  metal = clamp(0.95 - pat * cavity * 0.58, 0.24, 0.98)
+  coat = 0.30
+  coat_rough = 0.14
+  bump = fbm(wx * 18, wy * 18, wz * 18) * 0.28
+}
+
+// Burnished gilded celestial gold-bronze for calibrated arcs & pointers
+mat gilded_bronze {
+  let pat = smooth(0.50, 0.86, fbm(wx * 8.0, wy * 8.0, wz * 8.0) * 0.5 + 0.5)
+  let edge = smooth(0.08, 0.52, curv)
+  let base = mix(#b88228, #f7cf64, edge * 0.78 + 0.22)
+  color = mix(base, #28766c, pat * 0.28)
+  rough = clamp(0.16 + pat * 0.26 - edge * 0.08, 0.10, 0.58)
+  metal = clamp(0.97 - pat * 0.30, 0.52, 0.99)
+  coat = 0.42
+  coat_rough = 0.10
+}
+
+// Engraved Star-Chart Dial material driven by star_chart 512x512 texture
+mat star_chart_mat {
+  let tx = sample(star_chart, u, v)
+  let lum = luma(tx)
+  let is_cyan = smooth(0.14, 0.36, tx.b - tx.r)
+  let is_gold = smooth(0.30, 0.65, tx.r) * (1.0 - is_cyan)
+  let pat = fbm(wx * 10, wy * 10, wz * 10) * 0.5 + 0.5
+  let c = caustic_web(wx, wz, t) * saturate(ny)
+  color = mix(tx, VERDIGRIS, pat * 0.12 * (1.0 - is_gold - is_cyan)) + #48f0ff * c * 0.18
+  rough = clamp(0.42 - is_gold * 0.26 - is_cyan * 0.28 + pat * 0.12, 0.12, 0.74)
+  metal = clamp(0.32 + is_gold * 0.66, 0.15, 0.98)
+  emit = is_cyan * (2.6 + 1.2 * bio_pulse(t, 0.32, 0.0)) + is_gold * 0.14
+  coat = 0.48
+  coat_rough = 0.09
+  bump = lum * 0.38
+}
+
+// Outer refractive bioluminescent crystal shell (jewel-like translucent aqua-sapphire facets)
+mat bio_crystal_shell {
+  let pulse = bio_pulse(t, 0.28, 0.0)
+  let facet = smooth(0.16, 0.62, curv)
+  color = mix(#086d8c, #6ef8ff, facet * 0.82 + 0.12)
+  rough = 0.04
+  metal = 0.05
+  trans = 0.78
+  ior = 1.68
+  coat = 0.98
+  coat_rough = 0.03
+  emit = 0.45 + 0.50 * pulse + facet * 2.15
+}
+
+// Luminous electric-cyan inner heart of the astrolabe crystal
+mat bio_crystal_core {
+  let pulse = bio_pulse(t, 0.28, 30.0)
+  color = #0ce2ff
+  rough = 0.08
+  emit = 4.4 + 1.8 * pulse
+}
+
+// Swaying kelp frond material (deep translucent emerald-olive with subtle bioluminescent tip shimmer)
+mat kelp_blade {
+  let v_grad = smooth(-0.1, 2.5, wy)
+  let vein = ridged(wx * 12, wy * 3.5, wz * 12)
+  color = mix(#0d2d25, #3a7c4d, v_grad * 0.72 + vein * 0.28) * (0.60 + ao * 0.40)
+  rough = 0.36
+  sss = 0.55
+  coat = 0.38
+  coat_rough = 0.20
+  emit = smooth(1.9, 3.1, wy) * 0.22
+}
+
+// Branching gorgonian coral fan (vivid coral-crimson with warm luminous bioluminescent orange-pink tips)
+mat coral_gorgonian {
+  let tip = smooth(0.16, 0.74, curv)
+  let n = fbm(wx * 14, wy * 14, wz * 14) * 0.5 + 0.5
+  let pulse = bio_pulse(t, 0.22, wx * 90 + wz * 70)
+  color = mix(#a81c4a, #ff6c48, tip * 0.75 + n * 0.25)
+  rough = 0.44
+  sss = 0.40
+  emit = 0.55 + 1.65 * tip * pulse
+}
+
+// Electric violet-cyan sea whips
+mat sea_whip_mat {
+  let tip = smooth(0.14, 0.65, curv)
+  let pulse = bio_pulse(t, 0.35, wy * 180)
+  color = mix(#5e24b0, #2eeeff, tip * 0.78)
+  rough = 0.30
+  sss = 0.35
+  emit = 0.75 + 1.85 * tip * pulse
+}
+
+// Glowing bioluminescent anemone tentacles
+mat anemone_glow {
+  let pulse = bio_pulse(t, 0.30, wx * 120 - wz * 90)
+  let tip = smooth(0.18, 0.72, curv)
+  color = mix(#5c1e96, #ff4cc0, tip * 0.80)
+  rough = 0.28
+  sss = 0.55
+  emit = 0.90 + 2.3 * tip * pulse
+}
+
+mat anemone_stalk #281b3b rough=0.70 sss=0.25
+mat reef_shell {
+  let band = sin((wx + wz) * 180) * 0.5 + 0.5
+  color = mix(#c8b596, #7a5c50, band * 0.45) * (0.65 + ao * 0.35)
+  rough = 0.34
+  coat = 0.50
+  coat_rough = 0.14
+}
+
+// Sculpted Manta Ray skin: countershaded midnight-navy dorsal + pale cyan chevrons + anatomical ventral gill slits,
+// dark trailing wing borders, and glowing bioluminescent wing-margin spots visible from both above and below!
+mat manta_skin {
+  let dorsal = smooth(-0.14, 0.20, ny)
+  let ax = abs(x)
+  let chevron = smooth(0.14, 0.52, ax) * (1.0 - smooth(0.58, 0.96, ax)) * smooth(-0.08, 0.24, z) * (1.0 - smooth(0.36, 0.62, z))
+  let spots = smooth(0.70, 0.90, ridged(x * 6.5, y * 6.5, z * 6.5))
+  let wing_margin = smooth(0.48, 1.32, ax)
+  let pulse = bio_pulse(t, 0.40, ax * 140 - z * 90)
+  let c = caustic_web(wx, wz, t) * dorsal
+  // Dorsal pattern
+  let back_col = mix(#081629, #255d80, chevron * 0.82)
+  let back_lit = mix(back_col, #3cf4ff, spots * wing_margin * 0.90) + #4ef2ff * c * 0.42
+  // Ventral anatomical markings: 5 paired gill slits + dark indigo wing borders + belly speckles
+  let gill_box = smooth(0.10, 0.15, ax) * (1.0 - smooth(0.31, 0.37, ax)) * smooth(0.08, 0.13, z) * (1.0 - smooth(0.41, 0.46, z))
+  let gill_slits = gill_box * smooth(0.62, 0.88, sin(z * 2600) * 0.5 + 0.5)
+  let ventral_edge = smooth(0.76, 1.38, ax) + smooth(-0.18, -0.58, z) * smooth(0.18, 0.58, ax) * 0.65
+  let belly_speck = smooth(0.76, 0.92, ridged(x * 8.0, 0.5, z * 8.0)) * smooth(0.25, 0.72, ax) * smooth(-0.45, 0.05, z)
+  let belly_base = mix(#9ecfe0, #ccecf6, smooth(-0.9, -0.25, ny))
+  let belly_edged = mix(belly_base, #122a44, saturate(ventral_edge * 0.78 + gill_slits * 0.75 + belly_speck * 0.48))
+  let belly_bio = mix(belly_edged, #3af4ff, spots * smooth(0.62, 1.30, ax) * 0.55)
+  color = mix(belly_bio, back_lit, dorsal)
+  rough = mix(0.22, 0.28, dorsal)
+  coat = 0.70
+  coat_rough = 0.11
+  sss = 0.26 * (1.0 - dorsal)
+  emit = spots * wing_margin * (dorsal * (2.6 + 1.8 * pulse) + (1.0 - dorsal) * (1.2 + 0.9 * pulse)) + (1.0 - dorsal) * 0.10
+}
+
+mat manta_eye #060a10 rough=0.05 coat=0.98 coat_rough=0.03
+
+// ============================================================================
+// 4. REUSABLE PARAMETRIC ASSEMBLIES (def)
+// ============================================================================
+
+// Fluted weathered temple column (deeper carved classical flutes + unique seeded marine erosion)
+def fluted_column h=3.24 r=0.25 broken=0 seed=11 {
+  // Molded Attic base
+  box temple_stone 0 0.07 0 (r*2.8) 0.14 (r*2.8) bevel=0.018
+  lathe temple_stone 0,0.14 (r*1.28),0.14 (r*1.28),0.21 (r*1.12),0.25 (r*1.22),0.31 (r*1.04),0.36 0,0.36 n=32
+
+  // Eroded fluted column shaft built via seeded SDF (12 crisp classical flutes carved by sdiff + unique seed)
+  let shaft_h = h - 0.56
+  let shaft_cy = 0.36 + shaft_h * 0.5
+  sdf temple_stone res=34 0 shaft_cy 0 {
+    displace fbm 4.2 0.010 seed=seed {
+      sdiff 0.008 {
+        cone 0 0 0 r (r*0.92) shaft_h
+        for a 0..330..30 {
+          let fx = (r + 0.016) * cos(a)
+          let fz = (r + 0.016) * sin(a)
+          cyl fx 0 fz 0.054 (shaft_h + 0.08)
+        }
+        if broken > 0 {
+          ball (r*0.45) (shaft_h*0.48) (r*0.25) (r*0.95) (r*0.65) (r*0.95)
+          ball (-r*0.55) (shaft_h*0.56) (-r*0.35) (r*0.75) (r*0.55) (r*0.75)
+        }
+      }
+    }
+  }
+
+  // Standing columns get Doric/Ionic weathered capital + abacus
+  if broken == 0 {
+    lathe temple_stone 0,(h-0.22) (r*0.95),(h-0.22) (r*1.02),(h-0.17) (r*1.28),(h-0.08) (r*1.32),(h-0.05) 0,(h-0.05) n=32
+    box temple_stone 0 (h-0.01) 0 (r*2.85) 0.10 (r*2.85) bevel=0.016
+  }
+}
+
+// Fallen eroded fluted column drum lying on the seabed
+def fallen_drum r=0.24 len=0.72 seed=41 {
+  sdf temple_stone res=26 0 r 0 {
+    displace fbm 4.8 0.013 seed=seed {
+      sdiff 0.008 {
+        cyl 0 0 0 r len rx=90
+        for a 0..330..30 {
+          let fx = (r + 0.014) * cos(a)
+          let fy = (r + 0.014) * sin(a)
+          cyl fx fy 0 0.048 (len + 0.06) rx=90
+        }
+      }
+    }
+  }
+}
+
+// Porous sculpted reef boulder with unique seed & carved marine erosion hollows
+def reef_boulder rx=0.65 ry=0.45 rz=0.58 seed=19 {
+  sdf reef_rock res=26 0 (ry*0.60) 0 {
+    sdiff 0.04 {
+      displace fbm 3.2 0.095 seed=seed {
+        smin 0.14 {
+          ball 0 0 0 rx ry rz
+          ball (rx*0.42) (-ry*0.18) (rz*0.22) (rx*0.58) (ry*0.52) (rz*0.55)
+          ball (-rx*0.38) (-ry*0.22) (-rz*0.26) (rx*0.52) (ry*0.48) (rz*0.50)
+        }
+      }
+      // Porous reef pits
+      ball (rx*0.35) (ry*0.28) (rz*0.42) (rx*0.24) (ry*0.20) (rz*0.24)
+      ball (-rx*0.28) (ry*0.20) (rz*0.38) (rx*0.20) (ry*0.18) (rz*0.22)
+    }
+  }
+}
+
+// Recursive branching gorgonian coral fan (up to depth 4, uses tapered tube segments)
+def gorgonian_branch depth=3 len=0.22 r=0.014 bend=0.04 dir=1 {
+  let r_mid = r * 0.78
+  let r_tip = r * 0.56
+  tube coral_gorgonian r 0,0,0:r (bend*dir),(len*0.52),(bend*0.35):r_mid (bend*1.35*dir),len,(bend*0.5):r_tip n=8
+  if depth > 1 {
+    at (bend*1.35*dir) len (bend*0.5) {
+      at 0 0 0 rz=(24*dir + 12) rx=10 {
+        gorgonian_branch depth=(depth-1) len=(len*0.74) r=(r*0.68) bend=(bend*0.75) dir=1
+      }
+      at 0 0 0 rz=(-26*dir - 8) rx=-12 {
+        gorgonian_branch depth=(depth-1) len=(len*0.68) r=(r*0.64) bend=(bend*0.75) dir=-1
+      }
+      if depth >= 3 {
+        at 0 (-len*0.32) 0 rz=(38*dir) ry=18 {
+          gorgonian_branch depth=(depth-2) len=(len*0.62) r=(r*0.60) bend=(bend*0.70) dir=dir
+        }
+      }
+    }
+  }
+}
+
+// Full multi-frond gorgonian sea fan cluster
+def coral_fan_cluster s=1.0 {
+  at 0 0 0 s=s {
+    ball coral_gorgonian 0 0.02 0 0.042 0.028 0.042
+    gorgonian_branch depth=4 len=0.20 r=0.015 bend=0.032 dir=1
+    at 0 0.02 0 ry=42 rz=-14 {
+      gorgonian_branch depth=3 len=0.17 r=0.012 bend=0.028 dir=-1
+    }
+    at 0 0.02 0 ry=-38 rz=16 {
+      gorgonian_branch depth=3 len=0.15 r=0.011 bend=0.025 dir=1
+    }
+  }
+}
+
+// Tapered sinuous spiral sea whip tendril (animated sway via joint local=1)
+def sea_whip h=0.85 lean=0.22 phase=0 {
+  joint whip_sway 0 0 0 0 0 1 (sin(t*84 + phase)*9.0) local=1 {
+    tube sea_whip_mat 0.018 0,0,0:0.022 (lean*0.42),(h*0.20),(lean*0.32):0.017 (-lean*0.32),(h*0.42),(lean*0.46):0.014 (lean*0.50),(h*0.64),(-lean*0.24):0.010 (-lean*0.20),(h*0.84),(lean*0.30):0.006 (lean*0.24),h,(-lean*0.12):0.003 n=10
+  }
+}
+
+// Graceful animated swaying kelp stalk with slender tapered ribbon fronds (0 cache misses via joint local=1)
+def kelp_stalk h=2.45 lean=0.32 phase=0 {
+  ball kelp_blade 0 0.025 0 0.075 0.040 0.075
+  joint kelp_base 0 0.025 0 0 0 1 (sin(t*72 + phase)*10.5) local=1 {
+    joint kelp_twist 0 0 0 1 0 0 (cos(t*56 + phase*0.7)*5.5) local=1 {
+      // Main sinuous tapered kelp stipe
+      tube kelp_blade 0.024 0,0,0:0.028 (lean*0.26),(h*0.25),(lean*0.10):0.021 (-lean*0.18),(h*0.52),(-lean*0.12):0.016 (lean*0.36),(h*0.78),(lean*0.18):0.010 (lean*0.12),h,(lean*0.06):0.004 n=10
+      // Sleek, flowing tapered kelp ribbon blades along the stipe
+      for k 1..6 {
+        let fy = h * (0.14 + k * 0.13)
+        let dir = choose(mod(k, 2) > 0.5, 1, -1)
+        at (lean*0.09*dir) fy 0 ry=(k*62) {
+          tube kelp_blade 0.016 0,0,0:0.009 (0.14*dir),0.08,0.03:0.022 (0.34*dir),0.15,0.07:0.017 (0.54*dir),0.18,0.04:0.009 (0.68*dir),0.13,-0.01:0.003 n=8
+        }
+      }
+    }
+  }
+}
+
+// Scattered bioluminescent reef anemone
+def bio_anemone {
+  cyl anemone_stalk 0 0.032 0 0.048 0.064 0.040 n=12
+  radial 8 r=0.024 {
+    let ang = i * 45
+    at 0 0.056 0 ry=ang {
+      tube anemone_glow 0.009 0,0,0:0.011 0.032,0.062,0.008:0.008 0.068,0.112,-0.006:0.0035 n=6
+    }
+  }
+  radial 4 r=0.010 {
+    at 0 0.060 0 ry=(i*90 + 25) {
+      tube anemone_glow 0.008 0,0,0:0.009 0.018,0.075,0.004:0.006 0.030,0.132,0.008:0.003 n=6
+    }
+  }
+}
+
+// Scattered spiral reef shell / coral polyp bud
+def reef_polyps {
+  at 0 0.02 0 {
+    ball reef_shell 0 0.014 0 0.055 0.030 0.046
+    ball reef_shell 0.034 0.022 0.016 0.032 0.022 0.028
+    ball coral_gorgonian -0.026 0.026 -0.018 0.028 0.036 0.026
+  }
+}
+
+// ============================================================================
+// 5. HERO SUNKEN BRONZE ASTROLABE PEDESTAL (disc, band, tex, crystal core)
+// ============================================================================
+
+def bronze_astrolabe_altar {
+  // Heavy stone-and-bronze pedestal plinth resting cleanly on dais top (local y=0..0.64)
+  // Recessed crown + bronze gimbal neck cleanly supports the tilted star-chart plate from below with ZERO clipping!
+  lathe temple_stone 0,0.00 0.78,0.00 0.78,0.10 0.68,0.16 0.56,0.22 0.50,0.48 0.58,0.56 0.62,0.62 0,0.62 n=48
+  // Ornate bronze collar bands & 4 scrolled support buttresses gripping the stone pedestal
+  band aged_bronze 0 0.14 0 0.72 0.06 thickness=0.025 n=48
+  band aged_bronze 0 0.58 0 0.62 0.06 thickness=0.024 n=48
+  // Heavy bronze spherical gimbal collar supporting the tilted dial deck cleanly at y=0.62..0.84
+  lathe aged_bronze 0,0.62 0.44,0.62 0.34,0.72 0.28,0.84 0,0.84 n=36
+  radial 4 r=0.52 {
+    tube aged_bronze 0.036 0,0.06,0:0.050 0.14,0.22,0:0.038 0.09,0.44,0:0.032 0.12,0.62,0:0.040 n=10
+    ball gilded_bronze 0.14 0.22 0 0.048
+  }
+
+  // Tilted ancient celestial astrolabe & 100% UNOBSTRUCTED engraved star-chart dial (pivot at local y=0.88)
+  at 0 0.88 0 rz=-10 rx=7 {
+    // Solid bronze under-plate backing below the star chart
+    cyl aged_bronze 0 -0.026 0 0.76 0.044 0.72 n=64
+    // Engraved Star-Chart Annulus Dial (`disc inner_r=` + `tex star_chart 512`)
+    disc star_chart_mat 0 0.016 0 0.74 inner_r=0.17 h=0.032 n=64
+
+    // Outer calibrated bezel wall + raised partial sighting collar arcs (`band start= span=`)
+    band aged_bronze 0 0.038 0 0.76 0.078 thickness=0.034 n=64
+    band gilded_bronze 0 0.086 0 0.75 0.044 thickness=0.020 start=-30 span=145 n=48
+    band gilded_bronze 0 0.086 0 0.75 0.044 thickness=0.020 start=150 span=135 n=48
+    // Inner luminous bezel rim framing the central aperture
+    band gilded_bronze 0 0.034 0 0.175 0.046 thickness=0.018 n=36
+
+    // 4 Radial calibrated bronze index brackets with pointer needles
+    radial 4 r=0 {
+      box aged_bronze 0.77 0.052 0 0.12 0.074 0.064 bevel=0.008
+      rod gilded_bronze 0.20 0.052 0 0.71 0.052 0 0.010 0.004
+      ball gilded_bronze 0.79 0.092 0 0.032
+    }
+
+    // Monumental Astrolabe Yoke Cradle & Concentric Calibrated Armillary Rings (center at local y=0.92)
+    at 0 0.92 0 rx=90 {
+      // Partial outer meridian semi-cradle (`band start= span=`)
+      band aged_bronze 0 0 0 0.84 0.092 thickness=0.036 start=170 span=200 n=64
+      // Complete outer meridian horizon ring
+      band aged_bronze 0 0 0 0.79 0.064 thickness=0.026 start=0 span=360 n=64
+      // Decorative vernier calibration lugs around the outer ring
+      radial 12 r=0.815 {
+        box gilded_bronze 0 0 0 0.042 0.074 0.024 bevel=0.004
+      }
+    }
+    // Bronze cradle stem joining dial center collar to bottom of meridian yoke
+    cyl aged_bronze 0 0.06 0 0.082 0.12 0.068 n=24
+
+    // Slowly precessing Ecliptic Gimbal Ring (animated via joint local=1)
+    joint astrolabe_ecliptic 0 0.92 0 0 1 0 (t*16 + 22) local=1 {
+      at 0 0 0 rz=24 rx=90 {
+        band gilded_bronze 0 0 0 0.65 0.068 thickness=0.024 start=0 span=360 n=64
+        // Partial raised solstice graduation arcs
+        band aged_bronze 0 0.042 0 0.675 0.032 thickness=0.016 start=-50 span=155 n=48
+        band aged_bronze 0 -0.042 0 0.675 0.032 thickness=0.016 start=130 span=140 n=48
+        // Celestial planetary markers mounted on the ecliptic ring
+        ball gilded_bronze 0.65 0 0 0.058
+        ball bio_crystal_shell -0.65 0 0 0.046
+      }
+      // Polar axis sighting rod piercing through the ecliptic
+      at 0 0 0 rz=24 {
+        rod aged_bronze 0 -0.64 0 0 0.64 0 0.014
+        rod gilded_bronze 0 0.64 0 0 0.86 0 0.016 0.003
+      }
+    }
+
+    // Counter-rotating Inner Equatorial Ring + Partial Broken Ancient Arc
+    joint astrolabe_inner 0 0.92 0 0.35 0.92 0.15 (-t*24 - 15) local=1 {
+      at 0 0 0 rx=62 rz=-18 {
+        band aged_bronze 0 0 0 0.49 0.052 thickness=0.020 start=0 span=360 n=56
+        band gilded_bronze 0 0 0 0.41 0.042 thickness=0.016 start=15 span=235 n=48
+      }
+    }
+
+    // Suspended Bioluminescent Crystal Core at center (local y=0.92) — crisp translucent facets + cyan inner heart
+    joint crystal_float 0 0.92 0 0 1 0 (t*28) local=1 {
+      ball bio_crystal_core 0 0 0 0.088 0.145 0.088 n=20
+      lathe bio_crystal_shell 0,-0.32 0.165,-0.08 0.185,0.06 0.078,0.26 0,0.38 n=6 sharp=25
+      at 0.105 -0.04 0.068 rz=-26 rx=18 {
+        lathe bio_crystal_shell 0,-0.16 0.072,-0.02 0.064,0.08 0,0.22 n=6 sharp=25
+      }
+      at -0.098 -0.06 -0.058 rz=24 rx=-22 {
+        lathe bio_crystal_shell 0,-0.14 0.065,-0.02 0.058,0.07 0,0.19 n=6 sharp=25
+      }
+      at 0.04 0.02 -0.105 rz=-14 rx=-32 {
+        lathe bio_crystal_shell 0,-0.12 0.056,0.0 0.048,0.06 0,0.17 n=6 sharp=25
+      }
+    }
+
+    // Coral & anemone encrustation anchored DIRECTLY onto the bronze bezel rim (zero floating!)
+    at -0.71 0.08 0.24 rz=24 ry=35 {
+      coral_fan_cluster s=0.68
+    }
+    at 0.56 0.07 -0.48 rz=-18 ry=-50 {
+      coral_fan_cluster s=0.58
+    }
+    at -0.62 0.08 -0.40 rz=16 ry=120 {
+      bio_anemone
+    }
+    at 0.72 0.07 0.20 rz=-20 ry=-35 {
+      bio_anemone
+    }
+  }
+}
+
+// ============================================================================
+// 6. HERO CREATURE: SCULPTED SWIMMING MANTA RAY (subd_loft mirror=x + joints)
+// ============================================================================
+
+def manta_ray_body {
+  // Sweeping diamond-winged Giant Oceanic Manta Ray via Catmull-Clark subd_loft with seamless mirror=x symmetry
+  // Local frame: +Z = forward (snout), +Y = dorsal (up), +/-X = sweeping swept-back diamond wings (~2.9m span!)
+  subd_loft manta_skin levels=2 sharp=64 cap=1 mirror=x {
+    // 1. Wide flat snout lip between cephalic horn lobes
+    ring z=0.76   0.0,-0.016  0.14,-0.014  0.22,0.002   0.14,0.024   0.0,0.032
+    // 2. Forehead & gill-arch entry
+    ring z=0.56   0.0,-0.052  0.22,-0.040  0.38,0.008   0.25,0.068   0.0,0.092
+    // 3. Swept-back pectoral leading edge rising smoothly
+    ring z=0.32   0.0,-0.082  0.42,-0.052  0.78,0.028   0.44,0.096   0.0,0.128
+    // 4. Mid-wing leading shoulder expanding toward swept tips
+    ring z=0.06   0.0,-0.088  0.64,-0.032  1.24,0.096   0.64,0.098   0.0,0.130
+    // 5. Razor-sleek swept-back diamond wingtips with graceful upward glide camber
+    ring z=-0.18 crease=1.2  0.0,-0.076  0.72,-0.012  1.48,0.220   0.70,0.086   0.0,0.110
+    // 6. Concave swept trailing edge narrowing sharply behind the wingtips
+    ring z=-0.42  0.0,-0.056  0.34,-0.024  0.64,0.048   0.34,0.054   0.0,0.078
+    // 7. Sleek body waist & small pelvic fins
+    ring z=-0.66  0.0,-0.036  0.14,-0.020  0.24,0.002   0.14,0.032   0.0,0.048
+    // 8. Tapered caudal peduncle (tail root)
+    ring z=-0.90  0.0,-0.016  0.036,-0.012 0.046,0.000  0.036,0.016  0.0,0.022
+  }
+
+  // Twin forward-curling cephalic horn lobes + subtle glossy dark eyes on head flanks
+  mirror x {
+    tube manta_skin 0.034 0.21,0.004,0.62:0.040 0.25,0.002,0.80:0.030 0.21,-0.012,0.98:0.020 0.14,-0.024,1.12:0.009 n=10
+    ball manta_eye 0.29 0.028 0.58 0.022 0.018 0.026
+  }
+
+  // Small dorsal fin near tail base
+  subd_loft manta_skin levels=2 sharp=55 cap=1 mirror=x {
+    ring z=-0.56  0.0,0.046  0.022,0.068  0.0,0.094
+    ring z=-0.70  0.0,0.034  0.020,0.082  0.0,0.136
+    ring z=-0.82  0.0,0.020  0.010,0.050  0.0,0.074
+  }
+
+  // Articulated undulating whip tail driven by time `t` (`joint ... local=1`)
+  joint manta_tail 0 0.004 -0.88 0 1 0 (sin(t*144)*16) local=1 {
+    joint manta_tail_pitch 0 0 0 1 0 0 (cos(t*144)*9 - 5) local=1 {
+      tube manta_skin 0.020 0,0,0:0.022 0,-0.02,-0.34:0.015 0.02,-0.03,-0.72:0.010 -0.02,-0.01,-1.08:0.006 0.01,0.01,-1.36:0.003 n=10
+    }
+  }
+}
+
+// ============================================================================
+// 7. FULL SCENE COMPOSITION: SUNKEN ASTROLABE SANCTUARY
+// ============================================================================
+
+scene sunken_temple {
+  timeline duration=6.0 fps=24 loop=1
+
+  // Deep atmospheric twilight ocean blue + rich volumetric-feel distance fog
+  sky #031220 0.20 0.062
+  // Overhead turquoise-aqua ocean sun shafts casting dramatic architectural shadows
+  sun #7aeaff 2.2 -0.34 0.91 0.26
+
+  // Hero underwater lighting: bioluminescent cyan astrolabe core + coral accent glows + manta overhead shaft
+  light #20eeff 0.0 2.08 0.0 0.24 14.5 shadow=1
+  light #ff4898 -1.85 1.05 1.35 0.24 5.2
+  light #24f0c4 2.05 0.95 -1.10 0.24 4.8
+  light #68e6ff 0.20 5.30 -0.45 0.85 7.5
+
+  // Cinematic 3/4 establishing underwater hero camera framing BOTH the sanctuary & swimming manta ray cleanly!
+  camera 4.95 2.82 6.55 -0.15 2.22 -0.35 46
+
+  // 1. Vast abyssal seabed backdrop (`bounds=0` so auto-framing focuses cleanly on the sanctuary)
+  group ocean_abyss bounds=0 {
+    box abyss_floor 0 -0.30 0 38.0 0.24 38.0 bounds=0
+  }
+
+  // 2. Sculpted undulating sanctuary reef basin (`surface ... thickness= back_mat=`, seamlessly tapering into ocean_abyss)
+  group seabed {
+    surface seabed_sand 28 28 (u*9.6 - 4.8) (seabed_h(u, v)) (v*9.6 - 4.8) thickness=0.28 back_mat=seabed_bedrock
+  }
+
+  // 3. Central weathered sanctuary dais (kept clear in scatter `exclude=dais`)
+  group dais {
+    cyl temple_stone 0 0.06 0 2.02 0.20 1.98 bevel=0.022 n=36
+    cyl temple_stone 0 0.23 0 1.66 0.16 1.62 bevel=0.020 n=36
+    // Engraved circular sanctuary compass mosaic resting cleanly on top of dais (y=0.31..0.326)
+    disc floor_mosaic_mat 0 0.318 0 1.54 h=0.016 n=48
+    ring aged_bronze 0 0.326 0 1.55 0.020 n=48
+    ring gilded_bronze 0 0.326 0 0.88 0.014 n=48
+    // Front ceremonial entry steps leading up from the sandy basin
+    at 0.95 0 1.52 ry=32 {
+      box temple_stone 0 0.07 0.24 1.15 0.14 0.36 bevel=0.016
+      box temple_stone -0.04 0.19 -0.06 1.02 0.14 0.32 bevel=0.016
+    }
+  }
+
+  // 4. Weathered Temple Colonnade & Broken Entablature Arch Overhang (creates occlusion zone for scatter!)
+  group columns {
+    // 3 Standing fluted columns supporting the monumental cracked stone lintel arch (radius ~2.75m, clear of dais!)
+    at -2.55 0.08 -0.78 ry=15 {
+      fluted_column h=3.24 r=0.25 broken=0 seed=11
+    }
+    at -1.18 0.06 -2.52 ry=-22 {
+      fluted_column h=3.24 r=0.25 broken=0 seed=23
+    }
+    at 0.95 0.06 -2.58 ry=40 {
+      fluted_column h=3.24 r=0.25 broken=0 seed=37
+    }
+
+    // 2 Snapped crumbled half-columns framing the sanctuary wings
+    at -2.45 0.12 1.48 ry=-35 {
+      fluted_column h=1.72 r=0.25 broken=1 seed=53
+    }
+    at 2.58 0.08 -1.35 ry=55 {
+      fluted_column h=2.08 r=0.25 broken=1 seed=71
+    }
+
+    // Fallen fluted column drums resting naturally on the seabed
+    at -1.42 0.04 2.28 ry=42 rz=6 {
+      fallen_drum r=0.24 len=0.76 seed=83
+    }
+    at 2.65 0.06 0.22 ry=-28 rz=-4 {
+      fallen_drum r=0.23 len=0.68 seed=97
+    }
+  }
+
+  // Cracked eroded stone entablature lintel & broken architrave spanning the 3 standing columns
+  group temple_arch {
+    // Left lintel span from (-2.55, -0.78) to (-1.18, -2.52)
+    at -1.865 3.57 -1.65 ry=51.8 {
+      sdf temple_stone res=28 0 0 0 {
+        displace fbm 3.6 0.022 seed=107 {
+          sdiff 0.025 {
+            smin 0.04 {
+              box 0 0 0 2.74 0.44 0.72
+              box 0 0.28 0 2.86 0.18 0.88
+            }
+            ball 0.52 0.18 0.34 0.28 0.24 0.22
+            ball -0.68 -0.14 0.36 0.22 0.18 0.20
+          }
+        }
+      }
+      box aged_bronze 0 0.18 0.37 2.48 0.045 0.04 bevel=0.008
+    }
+
+    // Right lintel span from (-1.18, -2.52) to (0.95, -2.58), broken dramatically on its right tip
+    at -0.115 3.57 -2.55 ry=1.6 {
+      sdf temple_stone res=28 0 0 0 {
+        displace fbm 3.4 0.024 seed=131 {
+          sdiff 0.03 {
+            smin 0.04 {
+              box 0 0 0 2.70 0.44 0.72
+              box 0 0.28 0 2.82 0.18 0.88
+            }
+            ball 1.32 0.20 0.05 0.44 0.38 0.52
+            ball -0.35 0.22 0.38 0.24 0.22 0.22
+          }
+        }
+      }
+      box aged_bronze -0.15 0.18 0.37 2.15 0.045 0.04 bevel=0.008
+    }
+  }
+
+  // 5. Unique Porous Reef Boulders sculpted with distinct SDF displace seeds
+  group reef_boulders {
+    at -3.28 0.14 0.65 ry=24 {
+      reef_boulder rx=0.78 ry=0.52 rz=0.68 seed=19
+    }
+    at -2.65 0.15 2.55 ry=-40 {
+      reef_boulder rx=0.68 ry=0.44 rz=0.58 seed=31
+    }
+    at 3.05 0.14 -2.35 ry=62 {
+      reef_boulder rx=0.82 ry=0.58 rz=0.72 seed=47
+    }
+    at 3.20 0.12 1.15 ry=-18 {
+      reef_boulder rx=0.66 ry=0.42 rz=0.56 seed=61
+    }
+    at -0.15 0.18 -3.55 ry=105 {
+      reef_boulder rx=0.95 ry=0.62 rz=0.74 seed=79
+    }
+    at 2.88 0.10 2.38 ry=14 {
+      reef_boulder rx=0.56 ry=0.36 rz=0.48 seed=103
+    }
+  }
+
+  // 6. Hero Tilted Bronze Celestial Astrolabe Altar resting on the dais top (y=0.326)
+  group astrolabe_altar {
+    at 0 0.326 0 ry=24 {
+      bronze_astrolabe_altar
+    }
+  }
+
+  // 7. Poisson-Disk Scattered Benthic Reef Life on seabed:
+  //    Cleanly excludes central dais, altar, columns, boulders AND refuses to spawn under the temple arch overhang!
+  group scattered_anemones {
+    scatter seabed count=24 min_dist=0.58 slope_max=38 align=normal smin=0.82 smax=1.35 seed=17 exclude=dais,astrolabe_altar,columns,reef_boulders exclude_pad=0.25 avoid_occluded=1 {
+      bio_anemone
+    }
+  }
+  group scattered_polyps {
+    scatter seabed count=44 min_dist=0.42 slope_max=42 align=normal smin=0.78 smax=1.35 seed=43 exclude=dais,astrolabe_altar,columns,reef_boulders exclude_pad=0.20 avoid_occluded=1 {
+      reef_polyps
+    }
+  }
+
+  // 8. Hero Organic Marine Flora: Swaying Kelp Forest, Branching Gorgonian Coral Fans & Sea Whips
+  group kelp_groves {
+    // Left reef kelp grove framing the broken column
+    at -3.05 0.32 1.25 ry=15  { kelp_stalk h=2.85 lean=0.38 phase=0 }
+    at -3.45 0.34 0.55 ry=82  { kelp_stalk h=3.25 lean=0.44 phase=55 }
+    at -2.75 0.28 2.25 ry=-45 { kelp_stalk h=2.25 lean=0.30 phase=115 }
+    // Rear right kelp grove behind the snapped column
+    at 2.95 0.30 -2.05 ry=130 { kelp_stalk h=3.05 lean=0.40 phase=30 }
+    at 3.35 0.32 -1.35 ry=210 { kelp_stalk h=2.50 lean=0.34 phase=90 }
+    at 2.35 0.26 -2.85 ry=40  { kelp_stalk h=3.35 lean=0.45 phase=150 }
+    // Foreground-right framing kelp accents (clear of ceremonial entry steps)
+    at 3.35 0.24 1.15 ry=-65  { kelp_stalk h=2.15 lean=0.32 phase=75 }
+    at 3.35 0.20 1.80 ry=10   { kelp_stalk h=1.80 lean=0.26 phase=135 }
+  }
+
+  group coral_fans {
+    // Rich branching coral fans near the dais edge & boulders (visible in both hero & closeup!)
+    at -1.68 0.16 0.92 ry=32 rz=8   { coral_fan_cluster s=1.18 }
+    at -1.18 0.26 1.24 ry=-18 rz=12 { coral_fan_cluster s=0.92 }
+    at 1.48 0.18 0.98 ry=-42 rz=-8  { coral_fan_cluster s=1.08 }
+    at 1.85 0.14 -0.45 ry=112 rz=-6 { coral_fan_cluster s=1.22 }
+    at -2.82 0.50 0.58 ry=60 rz=14  { coral_fan_cluster s=1.12 }
+    at 2.78 0.56 -2.18 ry=-85       { coral_fan_cluster s=1.25 }
+    at 2.62 0.36 2.30 ry=22         { coral_fan_cluster s=0.95 }
+    // Sinuous spiral sea whips curving gracefully from crevices
+    at -1.88 0.14 1.52 ry=25  { sea_whip h=1.08 lean=0.26 phase=20 }
+    at -1.65 0.15 1.72 ry=110 { sea_whip h=0.88 lean=0.22 phase=85 }
+    at 1.98 0.16 0.68 ry=-40  { sea_whip h=0.98 lean=0.24 phase=50 }
+    at 2.15 0.12 -0.95 ry=145 { sea_whip h=1.14 lean=0.28 phase=125 }
+  }
+
+  // 9. Animated Sculpted Manta Ray gliding majestically above the sunken temple arch!
+  //    At t=0: poised above left-center of the temple arch (clearly framed in hero.png!)
+  //    At t=2.5: glided sweeping ~65 deg across to upper-right with zero wingtip clipping in motion.png!
+  group manta_ray {
+    joint manta_orbit 0.15 4.38 -1.25 0 1 0 (t*26 - 26) local=1 {
+      at -0.78 (sin(t*90)*0.12) 1.38 ry=78 {
+        joint manta_bank 0 0 0 0 0 1 (-10 + sin(t*90)*5) local=1 {
+          joint manta_pitch 0 0 0 1 0 0 (-5 + cos(t*90)*4) local=1 {
+            manta_ray_body
+          }
+        }
+      }
+    }
+  }
+}

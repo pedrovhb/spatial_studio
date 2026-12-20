@@ -281,10 +281,12 @@ pub fn mirror_cage(cage: &ControlCage, axis: usize, weld_eps: f32) -> ControlCag
 }
 
 /// Build a Catmull-Clark control cage by lofting ordered cross-section rings (`rings.len() >= 2`),
-/// with optional per-ring crease sharpness, end caps, longitudinal closure, and symmetry mirroring.
+/// with optional per-ring crease sharpness, longitudinal column creases, end caps, longitudinal closure,
+/// and symmetry mirroring.
 pub fn build_subd_loft_cage(
     rings: &[Vec<Vec3>],
     ring_creases: &[f32],
+    col_creases: &[(usize, f32)],
     cap: bool,
     closed_v: bool,
     mirror_axis: Option<usize>,
@@ -307,7 +309,9 @@ pub fn build_subd_loft_cage(
 
     // If mirroring across an axis, expand each open half-ring into a full closed ring cleanly
     // (welding endpoints that lie within eps of the symmetry plane so there is zero seam).
+    // Also record input-column -> full-ring index mapping so `crease_cols` mirrors symmetrically.
     let weld_eps = 1e-4_f32;
+    let mut col_map: Vec<Vec<usize>> = vec![Vec::new(); k];
     let full_rings: Vec<Vec<Vec3>> = if let Some(ax) = mirror_axis {
         let coord = |p: Vec3| match ax {
             0 => p.x,
@@ -333,15 +337,21 @@ pub fn build_subd_loft_cage(
             p
         };
         let mut out = Vec::with_capacity(rings.len());
-        for r in rings {
+        for (ri, r) in rings.iter().enumerate() {
             let mut full = Vec::with_capacity(k * 2);
-            for &p in r {
+            for (ci, &p) in r.iter().enumerate() {
+                if ri == 0 {
+                    col_map[ci].push(full.len());
+                }
                 full.push(snap(p));
             }
             // Append reflected points in reverse order, skipping endpoints on the symmetry plane
-            for &p in r.iter().rev() {
+            for (ci, &p) in r.iter().enumerate().rev() {
                 if coord(p).abs() <= weld_eps {
                     continue;
+                }
+                if ri == 0 {
+                    col_map[ci].push(full.len());
                 }
                 full.push(reflect(p));
             }
@@ -358,6 +368,9 @@ pub fn build_subd_loft_cage(
             return Err(GeomError::Invalid(
                 "subd_loft without mirror requires at least 3 points per ring".into(),
             ));
+        }
+        for ci in 0..k {
+            col_map[ci].push(ci);
         }
         rings.to_vec()
     };
@@ -399,6 +412,31 @@ pub fn build_subd_loft_cage(
             for j in 0..ring_n {
                 let jn = (j + 1) % ring_n;
                 creases.insert(edge_key(base + j, base + jn), sh);
+            }
+        }
+    }
+
+    // Apply longitudinal column creases (symmetrically mirrored when mirror= is active)
+    for &(col_idx, sh) in col_creases {
+        if sh <= 0.0 {
+            continue;
+        }
+        let targets: Vec<usize> = if col_idx < col_map.len() {
+            col_map[col_idx].clone()
+        } else if col_idx < ring_n {
+            vec![col_idx]
+        } else {
+            return Err(GeomError::Invalid(format!(
+                "subd_loft crease_cols index {col_idx} out of bounds (ring has {k} input / {ring_n} full points)"
+            )));
+        };
+        for j in targets {
+            for ri in 0..n_strips {
+                let r0 = ri * ring_n;
+                let r1 = ((ri + 1) % m) * ring_n;
+                let ek = edge_key(r0 + j, r1 + j);
+                let prev = creases.get(&ek).copied().unwrap_or(0.0);
+                creases.insert(ek, prev.max(sh));
             }
         }
     }

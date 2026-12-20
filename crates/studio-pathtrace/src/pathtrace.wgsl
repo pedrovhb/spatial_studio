@@ -15,12 +15,15 @@ struct PtTri {
     n0_pad: vec4f,
     n1_pad: vec4f,
     n2_pad: vec4f,
+    uv0_uv1: vec4f, // xy = uv0, zw = uv1
+    uv2_pad: vec4f, // xy = uv2
 }
 
 struct PtMat {
     albedo_rough: vec4f,
     metal_emit_trans_ior: vec4f,
-    coat_sss_pad: vec4f,
+    coat_sss_tex_pad: vec4f, // x = coat, y = sss, z = bitcast<f32>(tex_layer_i32)
+    emit_rgb_has: vec4f,     // rgb = emit_color, w = 1.0 if emit_color active
 }
 
 struct PtLight {
@@ -35,9 +38,10 @@ struct PtParams {
     cam_back: vec4f,
     sun_dir_str: vec4f,
     sun_col_amb: vec4f,
-    sky_studio: vec4f,     // rgb = sky, w = studio_ibl
-    dims_spp_bounces: vec4u, // x = w, y = h, z = spp, w = max_bounces
-    lens_lights: vec4f,    // x = tan_half_fov, y = ortho_span, z = aspect, w = num_lights
+    sky_studio: vec4f,       // rgb = sky, w = studio_ibl
+    dims_spp_bounces: vec4u, // x = w, y = h, z = total_spp, w = max_bounces
+    batch_params: vec4u,     // x = sample_offset, y = batch_spp, z = total_spp, w = 0
+    lens_lights: vec4f,      // x = tan_half_fov, y = ortho_span, z = aspect, w = num_lights
     lights: array<PtLight, 16>,
 }
 
@@ -46,6 +50,8 @@ struct PtParams {
 @group(0) @binding(2) var<storage, read> tris: array<PtTri>;
 @group(0) @binding(3) var<storage, read> mats: array<PtMat>;
 @group(0) @binding(4) var<storage, read_write> accum: array<vec4f>;
+@group(0) @binding(5) var texArray: texture_2d_array<f32>;
+@group(0) @binding(6) var texSampler: sampler;
 
 fn pcg(state: ptr<function, u32>) -> f32 {
     let old = *state;
@@ -137,8 +143,8 @@ fn evalSky(dir: vec3f) -> vec3f {
     if (params.sky_studio.w > 0.5) {
         let up = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
         let base = mix(vec3f(0.14, 0.14, 0.16), vec3f(0.45, 0.48, 0.55), smoothstep(0.35, 0.85, up));
-        let key = pow(max(0.0, dot(d, normalize(vec3f(0.6, 0.72, 0.35)))), 18.0) * vec3f(2.4, 2.25, 2.05);
-        let fill = pow(max(0.0, dot(d, normalize(vec3f(-0.75, 0.45, 0.48)))), 10.0) * vec3f(0.85, 1.05, 1.45);
+        let key = pow(max(1e-6, dot(d, normalize(vec3f(0.6, 0.72, 0.35)))), 18.0) * vec3f(2.4, 2.25, 2.05);
+        let fill = pow(max(1e-6, dot(d, normalize(vec3f(-0.75, 0.45, 0.48)))), 10.0) * vec3f(0.85, 1.05, 1.45);
         return (base + key + fill) * params.sun_col_amb.w;
     }
     let g = params.sky_studio.rgb * 0.35 + vec3f(0.05, 0.045, 0.04);
@@ -146,7 +152,7 @@ fn evalSky(dir: vec3f) -> vec3f {
     let z = params.sky_studio.rgb * 1.15 + vec3f(0.06, 0.12, 0.24);
     var sky = mix(g, h, smoothstep(-0.2, 0.06, d.y));
     sky = mix(sky, z, smoothstep(0.05, 0.75, d.y));
-    let sunAmt = max(0.0, dot(d, params.sun_dir_str.xyz));
+    let sunAmt = max(1e-6, dot(d, params.sun_dir_str.xyz));
     sky += params.sun_col_amb.rgb * params.sun_dir_str.w * 0.35 * pow(sunAmt, 64.0);
     return sky * max(0.35, params.sun_col_amb.w * 1.4);
 }
@@ -180,12 +186,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let h = params.dims_spp_bounces.y;
     if (gid.x >= w || gid.y >= h) { return; }
 
-    let spp = params.dims_spp_bounces.z;
+    let sample_offset = params.batch_params.x;
+    let batch_spp = params.batch_params.y;
     let max_bounces = params.dims_spp_bounces.w;
-    var rng = (gid.y * w + gid.x) * 1973u + 9277u;
-    var radiance = vec3f(0.0);
+    var batch_radiance = vec3f(0.0);
 
-    for (var s = 0u; s < spp; s++) {
+    for (var s = 0u; s < batch_spp; s++) {
+        let sample_idx = sample_offset + s;
+        var rng = (gid.y * w + gid.x) * 1973u + sample_idx * 26699u + 9277u;
         let jx = pcg(&rng);
         let jy = pcg(&rng);
         let ndc_x = (2.0 * (f32(gid.x) + jx) / f32(w) - 1.0) * params.lens_lights.z;
@@ -203,31 +211,39 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             dir = -params.cam_back.xyz;
         }
 
+        var sample_rad = vec3f(0.0);
         var throughput = vec3f(1.0);
         for (var bounce = 0u; bounce < max_bounces; bounce++) {
             let hit = traceRay(orig, dir, 1e20);
             if (hit.tri == 0xffffffffu) {
-                radiance += throughput * evalSky(dir);
+                sample_rad += throughput * evalSky(dir);
                 break;
             }
             let tri = tris[hit.tri];
             let mat_id = bitcast<u32>(tri.v0_mat.w);
             let mat = mats[mat_id];
-            let albedo = mat.albedo_rough.rgb;
+            let bw = 1.0 - hit.u - hit.v;
+            let uv = tri.uv0_uv1.xy * bw + tri.uv0_uv1.zw * hit.u + tri.uv2_pad.xy * hit.v;
+            let tex_layer = bitcast<i32>(mat.coat_sss_tex_pad.z);
+            var albedo = mat.albedo_rough.rgb;
+            if (tex_layer >= 0) {
+                albedo = textureSampleLevel(texArray, texSampler, fract(uv), tex_layer, 0.0).rgb;
+            }
             let rough = mat.albedo_rough.w;
             let metal = mat.metal_emit_trans_ior.x;
             let emit = mat.metal_emit_trans_ior.y;
             let trans = mat.metal_emit_trans_ior.z;
             let ior = mat.metal_emit_trans_ior.w;
 
-            let bw = 1.0 - hit.u - hit.v;
             var n = normalize(tri.n0_pad.xyz * bw + tri.n1_pad.xyz * hit.u + tri.n2_pad.xyz * hit.v);
             let front = dot(dir, n) < 0.0;
             if (!front) { n = -n; }
             let pos = orig + dir * hit.t;
 
-            if (emit > 0.001) {
-                radiance += throughput * albedo * emit;
+            if (mat.emit_rgb_has.w > 0.5) {
+                sample_rad += throughput * mat.emit_rgb_has.rgb;
+            } else if (emit > 0.001) {
+                sample_rad += throughput * albedo * emit;
             }
 
             // Next-Event Estimation: Sun shadow ray + Local point lights
@@ -237,8 +253,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
                 if (snl > 0.0 && params.sun_dir_str.w > 0.0) {
                     let sh = traceRay(pos + n * 0.0015, sunJitter, 1e20);
                     if (sh.tri == 0xffffffffu) {
-                        radiance += throughput * (1.0 - metal) * albedo * (1.0 / 3.14159265) *
-                                    params.sun_col_amb.rgb * params.sun_dir_str.w * snl;
+                        sample_rad += throughput * (1.0 - metal) * albedo * (1.0 / 3.14159265) *
+                                      params.sun_col_amb.rgb * params.sun_dir_str.w * snl;
                     }
                 }
                 let nLights = u32(params.lens_lights.w);
@@ -255,8 +271,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
                     if (sh.tri == 0xffffffffu) {
                         let falloff = max(0.0, 1.0 - r * r);
                         let atten = falloff * falloff / (0.18 + 4.0 * r * r);
-                        radiance += throughput * (1.0 - metal) * albedo * (1.0 / 3.14159265) *
-                                    l.col_power.rgb * l.col_power.w * atten * nl;
+                        sample_rad += throughput * (1.0 - metal) * albedo * (1.0 / 3.14159265) *
+                                      l.col_power.rgb * l.col_power.w * atten * nl;
                     }
                 }
             }
@@ -266,7 +282,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
                 let eta = select(ior, 1.0 / ior, front);
                 let cosI = clamp(dot(-dir, n), 0.0, 1.0);
                 let r0 = (1.0 - ior) / (1.0 + ior);
-                let f = r0 * r0 + (1.0 - r0 * r0) * pow(1.0 - cosI, 5.0);
+                let f = r0 * r0 + (1.0 - r0 * r0) * pow(max(1e-6, 1.0 - cosI), 5.0);
                 let refr = refract(dir, n, eta);
                 if (length(refr) < 0.01 || pcg(&rng) < f) {
                     orig = pos + n * 0.0015;
@@ -282,13 +298,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             // Metallic / Glossy / Diffuse BRDF bounce
             let cosV = clamp(dot(-dir, n), 0.0, 1.0);
             let f0 = mix(0.04, 0.92, metal);
-            let specProb = clamp(f0 + (1.0 - f0) * pow(1.0 - cosV, 5.0) + mat.coat_sss_pad.x * 0.35, 0.05, 0.95);
+            let specProb = clamp(f0 + (1.0 - f0) * pow(max(1e-6, 1.0 - cosV), 5.0) + mat.coat_sss_tex_pad.x * 0.35, 0.05, 0.95);
             if (pcg(&rng) < specProb) {
                 let hvec = sampleGGX(n, rough, pcg(&rng), pcg(&rng));
                 let refl = reflect(dir, hvec);
                 if (dot(refl, n) <= 0.0) { break; }
                 let specTint = mix(vec3f(1.0), albedo, metal);
-                throughput *= specTint / specProb * specProb;
+                throughput *= specTint;
                 orig = pos + n * 0.0015;
                 dir = normalize(refl);
             } else {
@@ -299,8 +315,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             // Clamp fireflies
             throughput = min(throughput, vec3f(4.0));
         }
+        batch_radiance += min(select(vec3f(0.0), sample_rad, sample_rad == sample_rad), vec3f(12.0));
     }
 
-    let avg = min(radiance / f32(max(spp, 1u)), vec3f(12.0));
-    accum[gid.y * w + gid.x] = vec4f(avg, 1.0);
+    let pix = gid.y * w + gid.x;
+    let prev = accum[pix];
+    accum[pix] = vec4f(prev.rgb + batch_radiance, prev.w + f32(batch_spp));
 }

@@ -144,10 +144,10 @@ pub fn make_ball(rx: f32, ry: f32, rz: f32, segs: usize) -> Result<Mesh> {
             let c = a + stride;
             let d = c + 1;
             if iv > 0 {
-                indices.extend_from_slice(&[a, d, b]);
+                indices.extend_from_slice(&[a, b, d]);
             }
             if iv + 1 < nv as u32 {
-                indices.extend_from_slice(&[a, c, d]);
+                indices.extend_from_slice(&[a, d, c]);
             }
         }
     }
@@ -636,11 +636,16 @@ pub fn sweep_profile_along_path(
 }
 
 pub fn circle_profile(radius: f32, n: usize) -> Vec<Vec2> {
+    ellipse_profile(radius, radius, n)
+}
+
+/// Elliptical cross-section profile with semi-axes `(rx, ry)` for profiled/ribbon tubes.
+pub fn ellipse_profile(rx: f32, ry: f32, n: usize) -> Vec<Vec2> {
     let n = n.clamp(3, 96);
     (0..n)
         .map(|i| {
             let a = i as f32 * TAU / n as f32;
-            Vec2::new(a.cos() * radius, a.sin() * radius)
+            Vec2::new(a.cos() * rx, a.sin() * ry)
         })
         .collect()
 }
@@ -662,6 +667,22 @@ pub fn make_catenary(a: Vec3, b: Vec3, radius: f32, sag: f32, segs: usize, sides
     let scales = vec![1.0; path.len()];
     let twists = vec![0.0; path.len()];
     sweep_profile_along_path(&path, &prof, &scales, &twists, true, 50.0)
+}
+
+#[inline]
+fn quant_pos(p: [f32; 3]) -> [i64; 3] {
+    [
+        (p[0] as f64 * 1e5).round() as i64,
+        (p[1] as f64 * 1e5).round() as i64,
+        (p[2] as f64 * 1e5).round() as i64,
+    ]
+}
+
+#[inline]
+fn pos_edge_key(pa: [f32; 3], pb: [f32; 3]) -> ([i64; 3], [i64; 3]) {
+    let ka = quant_pos(pa);
+    let kb = quant_pos(pb);
+    if ka <= kb { (ka, kb) } else { (kb, ka) }
 }
 
 /// Solidify / offset an open or closed mesh along its vertex normals into a thick-walled shell.
@@ -686,22 +707,26 @@ pub fn make_shell(mesh: &Mesh, thickness: f32, sharp_deg: f32) -> Result<Mesh> {
         indices.extend_from_slice(&[tri[0] + offset, tri[2] + offset, tri[1] + offset]);
     }
 
-    // Bridge boundary edges so open surfaces become closed thin-walled shells
-    let mut edge_counts: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+    // Bridge true geometric boundary edges (keyed by quantized 3D position so split-normal
+    // interior edges are never mistaken for boundaries).
+    let mut edge_counts: std::collections::HashMap<([i64; 3], [i64; 3]), usize> =
+        std::collections::HashMap::new();
     for tri in mesh.indices.chunks_exact(3) {
         for k in 0..3 {
-            let a = tri[k];
-            let b = tri[(k + 1) % 3];
-            let key = if a < b { (a, b) } else { (b, a) };
-            *edge_counts.entry(key).or_default() += 1;
+            let a = tri[k] as usize;
+            let b = tri[(k + 1) % 3] as usize;
+            let key = pos_edge_key(mesh.vertices[a].pos, mesh.vertices[b].pos);
+            if key.0 != key.1 {
+                *edge_counts.entry(key).or_default() += 1;
+            }
         }
     }
     for tri in mesh.indices.chunks_exact(3) {
         for k in 0..3 {
             let a = tri[k];
             let b = tri[(k + 1) % 3];
-            let key = if a < b { (a, b) } else { (b, a) };
-            if edge_counts[&key] == 1 {
+            let key = pos_edge_key(mesh.vertices[a as usize].pos, mesh.vertices[b as usize].pos);
+            if key.0 != key.1 && edge_counts.get(&key).copied().unwrap_or(0) == 1 {
                 let ia = a + offset;
                 let ib = b + offset;
                 indices.extend_from_slice(&[a, ib, b, a, ia, ib]);
@@ -730,27 +755,30 @@ pub fn make_shell_split(mesh: &Mesh, thickness: f32, sharp_deg: f32) -> Result<(
     }
     let back_mesh = Mesh::new(back_verts.clone(), back_indices)?.with_split_normals(sharp_deg)?;
 
-    // Front surface + rim walls bridging boundary edges
+    // Front surface + rim walls bridging true geometric boundary edges only
     let mut front_verts = Vec::with_capacity(n * 2);
     front_verts.extend_from_slice(&mesh.vertices);
     front_verts.extend_from_slice(&back_verts);
     let mut front_indices = mesh.indices.clone();
     let offset = n as u32;
-    let mut edge_counts: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+    let mut edge_counts: std::collections::HashMap<([i64; 3], [i64; 3]), usize> =
+        std::collections::HashMap::new();
     for tri in mesh.indices.chunks_exact(3) {
         for k in 0..3 {
-            let a = tri[k];
-            let b = tri[(k + 1) % 3];
-            let key = if a < b { (a, b) } else { (b, a) };
-            *edge_counts.entry(key).or_default() += 1;
+            let a = tri[k] as usize;
+            let b = tri[(k + 1) % 3] as usize;
+            let key = pos_edge_key(mesh.vertices[a].pos, mesh.vertices[b].pos);
+            if key.0 != key.1 {
+                *edge_counts.entry(key).or_default() += 1;
+            }
         }
     }
     for tri in mesh.indices.chunks_exact(3) {
         for k in 0..3 {
             let a = tri[k];
             let b = tri[(k + 1) % 3];
-            let key = if a < b { (a, b) } else { (b, a) };
-            if edge_counts[&key] == 1 {
+            let key = pos_edge_key(mesh.vertices[a as usize].pos, mesh.vertices[b as usize].pos);
+            if key.0 != key.1 && edge_counts.get(&key).copied().unwrap_or(0) == 1 {
                 let ia = a + offset;
                 let ib = b + offset;
                 front_indices.extend_from_slice(&[a, ib, b, a, ia, ib]);

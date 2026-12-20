@@ -718,7 +718,7 @@ fn exec_block(
                 );
             }
             "arc_text" if args.len() == 8 => {
-                // arc_text #color cx cy r start_deg end_deg height "STRING" [weight=0.13]
+                // arc_text #color cx cy r start_deg end_deg height "STRING" [weight=0.13] [flip=0|1]
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
                 let cx = eval_num(args[1], ctx)? * w_px;
@@ -729,7 +729,8 @@ fn exec_block(
                 let h = (eval_num(args[6], ctx)? * min_px).max(4.0);
                 let raw_text = unquote_string(args[7]);
                 let weight = opt_num("weight", 0.13, ctx)?.clamp(0.04, 0.35);
-                draw_arc_text(pixmap, c, cx, cy, r, a0, a1, h, &raw_text, weight, mask);
+                let flip = opt_num("flip", 0.0, ctx)? > 0.5;
+                draw_arc_text(pixmap, c, cx, cy, r, a0, a1, h, &raw_text, weight, flip, mask);
             }
             "poly" if args.len() >= 4 => {
                 // poly #color x,y x,y x,y ...
@@ -916,6 +917,7 @@ fn draw_arc_text(
     h: f32,
     text: &str,
     weight: f32,
+    flip: bool,
     mask: Option<&Mask>,
 ) {
     let chars: Vec<char> = text.chars().collect();
@@ -932,13 +934,17 @@ fn draw_arc_text(
         ..Stroke::default()
     };
     let n = chars.len();
+    // When flip=1 (lower-hemisphere upright text), ensure counter-clockwise left-to-right sweep
+    // (higher angle -> lower angle, e.g. 150 deg bottom-left -> 90 deg bottom -> 30 deg bottom-right)
+    // regardless of whether the author passed `30 150` or `150 30`.
+    let (start_a, end_a) = if flip && a0 < a1 { (a1, a0) } else { (a0, a1) };
     for (idx, ch) in chars.iter().enumerate() {
         let frac = if n == 1 {
             0.5
         } else {
             idx as f32 / (n - 1) as f32
         };
-        let ang_deg = a0 + (a1 - a0) * frac;
+        let ang_deg = start_a + (end_a - start_a) * frac;
         let ang_rad = ang_deg.to_radians();
         let px = cx + r * ang_rad.cos();
         let py = cy + r * ang_rad.sin();
@@ -958,8 +964,10 @@ fn draw_arc_text(
             }
         }
         if let Some(path) = pb.finish() {
-            // Tangent rotation: at angle -90 deg (top), character stands upright (rot = 0)
-            let tf = Transform::from_rotate(ang_deg + 90.0).post_translate(px, py);
+            // Normal top-arc: at -90 deg (top), rot = 0 (upright).
+            // Flipped bottom-arc: at +90 deg (bottom), rot = 0 (upright, top pointing inward).
+            let rot = if flip { ang_deg - 90.0 } else { ang_deg + 90.0 };
+            let tf = Transform::from_rotate(rot).post_translate(px, py);
             pixmap.stroke_path(&path, &paint, &stroke, tf, mask);
         }
     }

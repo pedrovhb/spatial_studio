@@ -59,11 +59,18 @@ fn remap(x: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
 fn luma3(c: vec3f) -> f32 {
     return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
+fn sanitize3(c: vec3f) -> vec3f {
+    return select(vec3f(0.0), c, c == c);
+}
+fn linearToSrgb(c: vec3f) -> vec3f {
+    let cl = clamp(sanitize3(c), vec3f(0.0), vec3f(1.0));
+    return select(vec3f(0.0), pow(max(vec3f(1e-6), cl), vec3f(1.0 / 2.2)), cl > vec3f(1e-6));
+}
 fn hsvToLinearRgb(h: f32, s: f32, v: f32) -> vec3f {
     let k = vec3f(1.0, 2.0 / 3.0, 1.0 / 3.0);
     let p = abs(fract(vec3f(h) + k) * 6.0 - 3.0);
     let srgb = clamp(v, 0.0, 10.0) * mix(vec3f(1.0), clamp(p - 1.0, vec3f(0.0), vec3f(1.0)), clamp(s, 0.0, 1.0));
-    return pow(max(srgb, vec3f(0.0)), vec3f(2.2));
+    return select(vec3f(0.0), pow(max(srgb, vec3f(1e-6)), vec3f(2.2)), srgb > vec3f(1e-6));
 }
 
 fn hash3(p: vec3f) -> f32 {
@@ -159,6 +166,8 @@ struct PbrEval {
     rough: f32,
     metal: f32,
     emit: f32,
+    emit_color: vec3f,
+    emit_has_color: f32,
     alpha: f32,
     coat: f32,
     coat_rough: f32,
@@ -186,6 +195,8 @@ fn evalMaterial(
         m.baseRough.w,
         m.metalEmitAlphaCoat.x,
         m.metalEmitAlphaCoat.y,
+        vec3f(0.0),
+        0.0,
         m.metalEmitAlphaCoat.z,
         m.metalEmitAlphaCoat.w,
         m.coatTransIorSss.x,
@@ -202,6 +213,25 @@ fn evalMaterial(
         default: {}
     }
     return out;
+}
+
+// GPU-side vertex deformation evaluator (xyz = world-space displacement, w = 1.0 if active)
+fn evalDeform(
+    mat_id: u32,
+    in_local: vec3f,
+    in_world: vec3f,
+    in_normal: vec3f,
+    in_uv: vec2f,
+    in_ao: f32,
+    in_curv: f32
+) -> vec4f {
+    var d_out = vec3f(0.0);
+    var is_active = 0.0;
+    switch mat_id {
+        // DEFORM_CASES
+        default: {}
+    }
+    return vec4f(sanitize3(d_out), is_active);
 }
 
 // ---- Vertex & Shadow Passes ----
@@ -235,7 +265,10 @@ struct ShadowOut {
 }
 
 @vertex fn castSunShadow(v: VertexIn) -> ShadowOut {
-    let w = instWorld(v);
+    var w = instWorld(v);
+    let n = instNormal(v);
+    let d0 = evalDeform(v.matMeta.x, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+    w += d0.xyz;
     return ShadowOut(frame.sunShadow * vec4f(w, 1.0), w);
 }
 
@@ -256,7 +289,10 @@ struct LocalShadowOut {
 }
 
 @vertex fn castLocalShadow(v: VertexIn) -> LocalShadowOut {
-    let w = instWorld(v);
+    var w = instWorld(v);
+    let n = instNormal(v);
+    let d0 = evalDeform(v.matMeta.x, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+    w += d0.xyz;
     let d = w - localShadow.lightPos.xyz;
     let dist = length(d);
     let dir = d / max(dist, 1e-5);
@@ -284,8 +320,29 @@ struct FragIn {
 }
 
 @vertex fn vsMain(v: VertexIn) -> FragIn {
-    let w = instWorld(v);
-    let n = instNormal(v);
+    var w = instWorld(v);
+    var n = instNormal(v);
+    let d0 = evalDeform(v.matMeta.x, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+    if (d0.w > 0.5) {
+        let p0 = w + d0.xyz;
+        let ln = normalize(v.normal);
+        let lup = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(ln.y) < 0.99);
+        let lt1 = normalize(cross(lup, ln));
+        let lt2 = cross(ln, lt1);
+        let m3 = mat3x3f(v.m0.xyz, v.m1.xyz, v.m2.xyz);
+        let eps1 = 0.015 / max(0.05, length(m3 * lt1));
+        let eps2 = 0.015 / max(0.05, length(m3 * lt2));
+        let wt1 = m3 * (lt1 * eps1);
+        let wt2 = m3 * (lt2 * eps2);
+        let d1 = evalDeform(v.matMeta.x, v.pos + lt1 * eps1, w + wt1, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+        let d2 = evalDeform(v.matMeta.x, v.pos + lt2 * eps2, w + wt2, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+        let dp1 = (w + wt1 + d1.xyz) - p0;
+        let dp2 = (w + wt2 + d2.xyz) - p0;
+        var new_n = cross(dp1, dp2);
+        if (dot(new_n, n) < 0.0) { new_n = -new_n; }
+        if (length(new_n) > 1e-6) { n = normalize(new_n); }
+        w = p0;
+    }
     return FragIn(
         frame.camera * vec4f(w, 1.0),
         w,
@@ -343,9 +400,9 @@ fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
         // High-contrast 3-softbox studio dome for crisp hero-asset reflections
         let base = mix(vec3f(0.14, 0.14, 0.16), vec3f(0.42, 0.46, 0.52), smoothstep(0.35, 0.85, up));
         let sharpness = mix(28.0, 2.0, rough * rough);
-        let key = pow(max(0.0, dot(d, normalize(vec3f(0.6, 0.72, 0.35)))), sharpness) * vec3f(1.8, 1.72, 1.58);
-        let fill = pow(max(0.0, dot(d, normalize(vec3f(-0.75, 0.45, 0.48)))), sharpness * 0.6) * vec3f(0.65, 0.82, 1.15);
-        let rim = pow(max(0.0, dot(d, normalize(vec3f(-0.15, 0.5, -0.85)))), sharpness * 0.9) * vec3f(1.0, 0.95, 0.85);
+        let key = pow(max(1e-6, dot(d, normalize(vec3f(0.6, 0.72, 0.35)))), sharpness) * vec3f(1.8, 1.72, 1.58);
+        let fill = pow(max(1e-6, dot(d, normalize(vec3f(-0.75, 0.45, 0.48)))), sharpness * 0.6) * vec3f(0.65, 0.82, 1.15);
+        let rim = pow(max(1e-6, dot(d, normalize(vec3f(-0.15, 0.5, -0.85)))), sharpness * 0.9) * vec3f(1.0, 0.95, 0.85);
         return base + (key + fill + rim) * (1.0 - 0.55 * rough);
     }
     let ground = frame.skyFog.rgb * 0.38 + vec3f(0.05, 0.045, 0.04);
@@ -353,7 +410,7 @@ fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
     let zenith = frame.skyFog.rgb * 1.15 + vec3f(0.06, 0.12, 0.22);
     var sky = mix(ground, horizon, smoothstep(-0.22, 0.06, d.y));
     sky = mix(sky, zenith, smoothstep(0.04, 0.72, d.y));
-    let sunAmt = max(0.0, dot(d, frame.sunDirStrength.xyz));
+    let sunAmt = max(1e-6, dot(d, frame.sunDirStrength.xyz));
     let sunPow = mix(96.0, 3.0, rough * rough);
     sky += frame.sunColorAmbient.rgb * frame.sunDirStrength.w * 0.22 * pow(sunAmt, sunPow);
     return sky;
@@ -372,7 +429,7 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
     let k = (rough + 1.0) * (rough + 1.0) * 0.125;
     let G = 0.25 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k));
     let f0 = mix(vec3f(0.04), albedo, metal);
-    let F = f0 + (1.0 - f0) * pow(1.0 - clamp(vh, 0.0, 1.0), 5.0);
+    let F = f0 + (1.0 - f0) * pow(max(1e-6, 1.0 - clamp(vh, 0.0, 1.0)), 5.0);
 
     var spec = D * G * F;
     let diff = (1.0 - F) * (1.0 - metal) * albedo / 3.14159265;
@@ -382,7 +439,7 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
         let ca2 = max(0.0005, coat_rough * coat_rough * coat_rough * coat_rough);
         let cd = nh * nh * (ca2 - 1.0) + 1.0;
         let Dc = ca2 / (3.14159265 * cd * cd);
-        let Fc = 0.04 + 0.96 * pow(1.0 - clamp(vh, 0.0, 1.0), 5.0);
+        let Fc = 0.04 + 0.96 * pow(max(1e-6, 1.0 - clamp(vh, 0.0, 1.0)), 5.0);
         spec += vec3f(Dc * 0.25 * Fc * coat);
     }
 
@@ -390,7 +447,7 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
     // Wrap diffuse + back-scatter approximation for leaves, wax, marble, skin
     if (sss > 0.001) {
         let wrap = max(0.0, (dot(n, l) + 0.45) / 1.45);
-        let back = pow(clamp(dot(v, -l), 0.0, 1.0), 3.0) * 0.45;
+        let back = pow(max(1e-6, clamp(dot(v, -l), 0.0, 1.0)), 3.0) * 0.45;
         direct += albedo * sss * (wrap * 0.22 + back * 0.35);
     }
     return direct;
@@ -418,7 +475,7 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
     }
 
     // Diagnostic inspection modes (G-buffer & Clay/Wire)
-    if (mode == 3) { return vec4f(pbr.color, 1.0); }
+    if (mode == 3) { return vec4f(sanitize3(pbr.color), 1.0); }
     if (mode == 4) { return vec4f(vec3f(pbr.rough), 1.0); }
     if (mode == 5) { return vec4f(n * 0.5 + 0.5, 1.0); }
     if (mode == 6) { return vec4f(vec3f(pbr.ao_mul), 1.0); }
@@ -446,7 +503,17 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
             let edge = clamp(length(fwidth(n)) * 2.2, 0.0, 1.0);
             c = mix(c, vec3f(0.06, 0.09, 0.14), edge * 0.65);
         }
-        return vec4f(c, 1.0);
+        return vec4f(sanitize3(c), 1.0);
+    }
+
+    // Architectural section-cut pochè shading on interior backfaces revealed by cut planes
+    let cutActive = any(frame.cutLights.xyz < vec3f(1e5)) || any(frame.cutMin.xyz > vec3f(-1e5));
+    if (cutActive && !front && pbr.trans <= 0.01) {
+        let pocheBase = mix(pbr.color * 0.30, vec3f(0.14, 0.14, 0.15), 0.50);
+        let wrap = 0.45 + 0.55 * max(0.0, dot(n, frame.sunDirStrength.xyz));
+        let pocheRgb = pocheBase * (0.55 + 0.45 * frame.sunColorAmbient.w * wrap) * (0.5 + 0.5 * pbr.ao_mul);
+        let fog = 1.0 - exp(-frame.skyFog.w * distance(frame.eye.xyz, i.world));
+        return vec4f(sanitize3(mix(pocheRgb, frame.skyFog.rgb, fog)), 1.0);
     }
 
     // Full Multi-Channel PBR + Procedural IBL + Sun & Local Shadows
@@ -454,16 +521,16 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
     let envDiff = sampleEnvIBL(n, 0.95);
     let envSpec = sampleEnvIBL(refl, pbr.rough);
     let f0 = mix(vec3f(0.04), pbr.color, pbr.metal);
-    let fresnel = f0 + (max(vec3f(1.0 - pbr.rough), f0) - f0) * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
+    let fresnel = f0 + (max(vec3f(1.0 - pbr.rough), f0) - f0) * pow(max(1e-6, 1.0 - clamp(dot(n, v), 0.0, 1.0)), 5.0);
 
     var rgb = pbr.color * (1.0 - pbr.metal) * envDiff * frame.sunColorAmbient.w * pbr.ao_mul;
     rgb += envSpec * fresnel * frame.sunColorAmbient.w * (0.45 + 0.55 * pbr.ao_mul);
     if (pbr.coat > 0.001) {
         let coatEnv = sampleEnvIBL(refl, pbr.coat_rough);
-        let fc = 0.04 + 0.96 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
+        let fc = 0.04 + 0.96 * pow(max(1e-6, 1.0 - clamp(dot(n, v), 0.0, 1.0)), 5.0);
         rgb += coatEnv * fc * pbr.coat * frame.sunColorAmbient.w;
     }
-    rgb += pbr.color * pbr.emit;
+    rgb += select(pbr.color * pbr.emit, pbr.emit_color, pbr.emit_has_color > 0.5);
 
     // Directional Sun with PCF shadow
     let sunVis = sunVisibility(i.world, n);
@@ -491,14 +558,14 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
     if (pbr.trans > 0.01) {
         let refr = refract(-v, n, 1.0 / pbr.ior);
         let refrEnv = sampleEnvIBL(select(refl, refr, length(refr) > 0.01), pbr.rough * 0.5);
-        let fGlass = 0.04 + 0.96 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
+        let fGlass = 0.04 + 0.96 * pow(max(1e-6, 1.0 - clamp(dot(n, v), 0.0, 1.0)), 5.0);
         rgb = mix(refrEnv * pbr.color + rgb * 0.35, rgb + envSpec * 0.6, fGlass);
         outAlpha = clamp(mix(1.0 - pbr.trans * 0.78, 0.96, fGlass), 0.12, 1.0);
     }
 
     // Exponential distance fog
     let fog = 1.0 - exp(-frame.skyFog.w * distance(frame.eye.xyz, i.world));
-    return vec4f(mix(rgb, frame.skyFog.rgb, fog), outAlpha);
+    return vec4f(sanitize3(mix(rgb, frame.skyFog.rgb, fog)), outAlpha);
 }
 
 // ---- Post-Processing: GTAO + Bloom + AgX Filmic Tone Mapping ----
@@ -548,7 +615,7 @@ fn agxTonemap(x: vec3f) -> vec3f {
         -0.09802088, 1.15190313, -0.09804345,
         -0.09902974, -0.09896118, 1.15107367
     );
-    var v = agx_mat * max(x, vec3f(0.0));
+    var v = agx_mat * max(sanitize3(x), vec3f(0.0));
     v = clamp((log2(max(v, vec3f(1e-5))) + 12.47393) / 16.5, vec3f(0.0), vec3f(1.0));
     let v2 = v * v;
     let v4 = v2 * v2;
@@ -560,19 +627,19 @@ fn agxTonemap(x: vec3f) -> vec3f {
     let p = vec2i(pt.xy);
     let dim = vec2i(textureDimensions(hdrTex));
     let mode = i32(round(frame.timeParams.y));
-    let raw = textureLoad(hdrTex, p, 0).rgb;
+    let raw = sanitize3(textureLoad(hdrTex, p, 0).rgb);
     if (mode >= 3) {
         // Diagnostic G-buffer modes bypass tonemapping/bloom
-        return vec4f(pow(clamp(raw, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2)), 1.0);
+        return vec4f(linearToSrgb(raw), 1.0);
     }
     var color = raw * gtao(p, f32(dim.y));
     var bloom = vec3f(0.0);
     for (var i = 0; i < 16; i++) {
         let a = f32(i) * 2.3999632;
         let off = vec2i(vec2f(cos(a), sin(a)) * f32(i + 1) * f32(dim.y) * 0.0014);
-        let sc = textureLoad(hdrTex, clamp(p + off, vec2i(0), dim - 1), 0).rgb;
+        let sc = sanitize3(textureLoad(hdrTex, clamp(p + off, vec2i(0), dim - 1), 0).rgb);
         bloom += clamp(sc - 1.35, vec3f(0.0), vec3f(6.0));
     }
     let mapped = agxTonemap(color + bloom * 0.016);
-    return vec4f(pow(mapped, vec3f(1.0 / 2.2)), 1.0);
+    return vec4f(linearToSrgb(mapped), 1.0);
 }

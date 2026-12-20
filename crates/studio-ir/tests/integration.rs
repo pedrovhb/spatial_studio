@@ -551,5 +551,211 @@ scene tier3_scene {
     assert_eq!(w2.stats.mesh_cache_misses, 0);
 }
 
+#[test]
+fn test_tier4_fixes_and_features() {
+    use glam::Vec3;
+    use studio_geom::primitives::{make_ball, make_shell_split};
+
+    // 1. Bug 1: make_ball outward triangle winding
+    let ball = make_ball(1.0, 1.0, 1.0, 16).expect("make_ball");
+    for tri in ball.indices.chunks_exact(3) {
+        let a = Vec3::from(ball.vertices[tri[0] as usize].pos);
+        let b = Vec3::from(ball.vertices[tri[1] as usize].pos);
+        let c = Vec3::from(ball.vertices[tri[2] as usize].pos);
+        let fnrm = (b - a).cross(c - a);
+        if fnrm.length_squared() > 1e-10 {
+            let centroid = (a + b + c) / 3.0;
+            assert!(
+                fnrm.dot(centroid) > 0.0,
+                "ball triangle has inward winding: centroid={centroid:?}, fnrm={fnrm:?}"
+            );
+        }
+    }
+
+    // 2. Bug 2: make_shell / make_shell_split on split-normal grid has zero internal diagonal rim fins
+    let tier4_src = r#"
+tex dial_tex 256 {
+  clear #121a24
+  ring #d8b460 0.5 0.5 0.45 0.02
+  arc_text #f5ecd2 0.5 0.5 0.34 -145 -35 0.085 "RPM x1000"
+  arc_text #f5ecd2 0.5 0.5 0.34 30 150 0.085 "OIL TEMP" flip=1
+  arc_text #a0d8ff 0.5 0.5 0.24 150 30 0.070 "BAR" flip=1
+}
+
+mat pow_and_emit {
+  let mask = pow(max(0.0, x), 2.2) + (max(0.0, y) ** 1.5)
+  color = mix(#223344, #cc8844, clamp(mask, 0.0, 1.0))
+  emit = #33ccff * (0.5 + 0.5 * sin(t * 3.0))
+  rough = 0.35
+}
+
+mat waving_cloth {
+  let wave = sin(wx * 4.0 + t * 5.0) * 0.08
+  color = #8c2832
+  rough = 0.72
+  deform_y = wave * clamp(u, 0.0, 1.0)
+}
+
+mat dial_mat {
+  color = sample(dial_tex, u, v)
+  rough = 0.25
+}
+
+mat steel #8a95a5 rough=0.30 metal=0.90
+mat interior #2c2420 rough=0.75
+
+scene tier4_scene {
+  camera 0 1.2 3.2 0 0.3 0 40
+
+  // Multiline continuation with backslash and parenthesized multiline expression + inline comment
+  group ground {
+    box steel \
+      0 (
+        -0.05 // floor offset
+        + 0.0
+      ) 0 4.0 0.1 4.0
+  }
+
+  // Elliptical flattened tube with roll
+  group leaf_blade {
+    tube steel 0.08 0,0.1,0:0.06 0.2,0.5,0.05:0.10 0.5,0.8,0.1:0.02 aspect=0.28 roll=25 n=14
+  }
+
+  // Parametric dome with split normals + shell_split (no internal fins!) and flip=1 comparison
+  group dome_up {
+    surface pow_and_emit 8 6 (u - 0.5) (0.2 + 0.15 * sin(u * 180) * sin(v * 180)) (v - 0.5)
+  }
+  group dome_flip {
+    surface pow_and_emit 8 6 (u - 0.5) (0.2 + 0.15 * sin(u * 180) * sin(v * 180)) (v - 0.5) flip=1
+  }
+
+  // subd_loft with longitudinal crease_cols + thickness + back_mat
+  group fender {
+    subd_loft steel levels=2 mirror=x crease_cols=1 crease_weight=2.5 thickness=0.025 back_mat=interior 0 0.4 0 {
+      ring z=-0.5 0.0,0.0 0.25,0.05 0.30,0.22 0.0,0.28
+      ring z=0.0  0.0,0.0 0.32,0.06 0.38,0.26 0.0,0.34
+      ring z=0.5  0.0,0.0 0.22,0.04 0.26,0.20 0.0,0.24
+    }
+  }
+
+  // GPU vertex-deformed banner
+  group banner {
+    surface waving_cloth 12 4 (u * 0.8) (0.6 + v * 0.4) -0.8
+  }
+
+  decal dial_mat 0.9 0.5 0.2 0.4 0.4
+
+  scatter ground count=25 min_dist=0.15 seed=3 {
+    ball steel 0 0.03 0 0.03 n=8
+  }
+}
+"#;
+    let proj = Project::from_source(tier4_src).expect("parse tier4_scene");
+    let mut comp = SceneCompiler::new();
+    comp.bake_ao_rays = 4;
+    let w = comp.compile(&proj, "tier4_scene", 0.0).expect("compile tier4_scene");
+
+    // 3. Bug 3: pow clamping in WGSL & colored emit
+    let m_pow = w.materials.iter().find(|m| m.name == "pow_and_emit").expect("pow_and_emit");
+    assert!(
+        m_pow.wgsl_body.contains("pow(max(1e-6,"),
+        "pow must clamp base >= 1e-6:\n{}",
+        m_pow.wgsl_body
+    );
+    assert!(
+        m_pow.wgsl_body.contains("out.emit_color =") && m_pow.wgsl_body.contains("out.emit_has_color = 1.0"),
+        "vector emit must emit out.emit_color:\n{}",
+        m_pow.wgsl_body
+    );
+
+    // 4. GPU vertex deform populated and included in shader_hash
+    let m_wave = w.materials.iter().find(|m| m.name == "waving_cloth").expect("waving_cloth");
+    assert!(
+        m_wave.deform_wgsl_body.contains("d_out.y +=") && m_wave.deform_wgsl_body.contains("is_active = 1.0"),
+        "deform_y must compile into deform_wgsl_body:\n{}",
+        m_wave.deform_wgsl_body
+    );
+
+    // 5. surface flip=1 reverses average normal Y compared to flip=0
+    let dome_up = w.instances.iter().find(|i| i.path.contains("dome_up")).expect("dome_up");
+    let dome_flip = w.instances.iter().find(|i| i.path.contains("dome_flip")).expect("dome_flip");
+    let avg_ny = |mesh: &studio_geom::Mesh| -> f32 {
+        mesh.vertices.iter().map(|v| v.normal[1]).sum::<f32>() / mesh.vertices.len().max(1) as f32
+    };
+    assert!(
+        avg_ny(&dome_up.mesh) * avg_ny(&dome_flip.mesh) < -0.5,
+        "flip=1 should negate surface normals: up={}, flip={}",
+        avg_ny(&dome_up.mesh),
+        avg_ny(&dome_flip.mesh)
+    );
+
+    // Verify make_shell_split on dome_up produces exact perimeter rim count (no internal diagonal fins)
+    let (front_s, back_s) = make_shell_split(&dome_up.mesh, 0.02, 85.0).expect("shell_split");
+    let base_tris = dome_up.mesh.indices.len() / 3;
+    let perimeter_edges = 2 * (8 + 6); // 28 boundary edges -> 56 rim triangles
+    assert_eq!(back_s.indices.len() / 3, base_tris);
+    assert_eq!(
+        front_s.indices.len() / 3,
+        base_tris + perimeter_edges * 2,
+        "shell_split should only bridge true outer boundary edges, not internal split-normal seams"
+    );
+
+    // 6. subd_loft with crease_cols + back_mat emits front + back instances
+    let fender_parts: Vec<_> = w.instances.iter().filter(|i| i.path.contains("fender")).collect();
+    assert_eq!(fender_parts.len(), 2, "subd_loft with back_mat should emit front and back meshes");
+
+    // 7. Elliptical tube aspect != 1 compiles with valid non-degenerate geometry
+    let blade = w.instances.iter().find(|i| i.path.contains("leaf_blade")).expect("leaf_blade");
+    assert!(blade.mesh.indices.len() > 200);
+
+    // 8. arc_text flip=1 rendered non-background pixels onto dial_tex
+    let dial_tex = &w.textures[0];
+    let bright_px = dial_tex
+        .rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 180 && px[1] > 170)
+        .count();
+    assert!(bright_px > 200, "expected readable arc_text glyphs on dial_tex, got {bright_px}");
+
+    // 9. Warm recompile across time hits mesh cache AND scatter cache
+    let w2 = comp.compile(&proj, "tier4_scene", 0.5).expect("warm compile tier4");
+    assert_eq!(w2.stats.mesh_cache_misses, 0);
+    assert_eq!(w.instances.len(), w2.instances.len());
+
+    // 10. Strict material type-checking rejects color assigned to scalar channel
+    let bad_mat = Project::from_source(
+        "mat bad { rough = #ff0000 }\nscene s { box bad 0 0 0 1 1 1 }",
+    )
+    .expect("parse bad_mat");
+    let err_mat = comp.compile(&bad_mat, "s", 0.0).unwrap_err().to_string();
+    assert!(
+        err_mat.contains("expects scalar f32") && err_mat.contains("mat bad"),
+        "expected strict material type error, got: {err_mat}"
+    );
+
+    // 11. Vertex deform rejects texture sample()
+    let bad_deform = Project::from_source(
+        "tex t 64 { clear #888 }\nmat m { color = #fff\n deform_y = luma(sample(t, u, v)) }\nscene s { box m 0 0 0 1 1 1 }",
+    )
+    .expect("parse bad_deform");
+    let err_deform = comp.compile(&bad_deform, "s", 0.0).unwrap_err().to_string();
+    assert!(
+        err_deform.contains("sample()"),
+        "expected deform texture error, got: {err_deform}"
+    );
+
+    // 12. SDF arity diagnostics hint `cone` when 6 args passed to `cyl`
+    let bad_sdf = Project::from_source(
+        "scene s { sdf #888 res=12 { cyl 0 0 0 0.2 0.1 0.5 } }",
+    )
+    .expect("parse bad_sdf");
+    let err_sdf = comp.compile(&bad_sdf, "s", 0.0).unwrap_err().to_string();
+    assert!(
+        err_sdf.contains("sdf cyl expects 5 arguments") && err_sdf.contains("cone"),
+        "expected SDF arity hint, got: {err_sdf}"
+    );
+}
+
+
 
 

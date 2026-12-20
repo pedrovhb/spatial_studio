@@ -47,10 +47,14 @@ pub struct MaterialIr {
     pub sss: f32,
     pub bump_scale: f32,
     pub alpha_cut: f32,
-    /// Optional texture index if the material primarily references a 2D canvas texture (for glTF export).
+    /// Optional static emissive RGB color (when `emit` or `emit_color` uses a color/vec3 expression).
+    pub emit_color: Option<[f32; 3]>,
+    /// Optional texture index if the material primarily references a 2D canvas texture (for glTF export / path tracer).
     pub primary_tex: Option<u32>,
     /// Compiled WGSL body statements evaluated inside `evalMaterial(id, ...)`. Empty => constant scalar PBR.
     pub wgsl_body: String,
+    /// Compiled WGSL vertex deformation statements evaluated inside `evalDeform(id, ...)`. Empty => rigid.
+    pub deform_wgsl_body: String,
     pub content_hash: String,
 }
 
@@ -71,8 +75,10 @@ impl MaterialIr {
             sss: 0.0,
             bump_scale: 0.0,
             alpha_cut: 0.0,
+            emit_color: None,
             primary_tex: None,
             wgsl_body: String::new(),
+            deform_wgsl_body: String::new(),
             content_hash: String::new(),
         }
     }
@@ -172,6 +178,8 @@ impl CompiledWorld {
         for m in &self.materials {
             h.update(m.id.to_le_bytes().as_slice());
             h.update(m.wgsl_body.as_bytes());
+            h.update(&[0xff]);
+            h.update(m.deform_wgsl_body.as_bytes());
         }
         h.finalize().to_hex().to_string()
     }

@@ -118,6 +118,18 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
             i += 1;
             continue;
         }
+        // Backslash line continuation: `\` followed by optional horizontal whitespace and `\n`
+        if b == b'\\' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'\n' {
+                line += 1;
+                i = j + 1;
+                continue;
+            }
+        }
         if b == b'\n' {
             out.push(RawTok::Sep(i, line));
             line += 1;
@@ -145,15 +157,18 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
             i += 1;
             continue;
         }
-        // Read a word token, keeping (...) and "..." intact
+        // Read a word token, keeping (...) and "..." intact across newlines
         let start = i;
         let start_line = line;
         let mut paren_depth = 0usize;
         let mut in_str = false;
+        let mut word_buf = String::new();
         while i < bytes.len() {
             let c = bytes[i];
             if in_str {
                 if c == b'\\' && i + 1 < bytes.len() {
+                    word_buf.push('\\');
+                    word_buf.push(bytes[i + 1] as char);
                     i += 2;
                     continue;
                 }
@@ -166,16 +181,29 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
                         message: "unterminated string literal".into(),
                     });
                 }
+                word_buf.push(c as char);
                 i += 1;
                 continue;
+            }
+            // Stop before a trailing line-continuation backslash when outside parens
+            if paren_depth == 0 && c == b'\\' {
+                let mut j = i + 1;
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\n' {
+                    break;
+                }
             }
             match c {
                 b'"' => {
                     in_str = true;
+                    word_buf.push('"');
                     i += 1;
                 }
                 b'(' => {
                     paren_depth += 1;
+                    word_buf.push('(');
                     i += 1;
                 }
                 b')' => {
@@ -186,15 +214,45 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
                         });
                     }
                     paren_depth -= 1;
+                    word_buf.push(')');
                     i += 1;
                 }
                 b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'}' if paren_depth == 0 => break,
-                b'/' if paren_depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'/' => break,
-                _ => {
-                    if c == b'\n' {
-                        line += 1;
+                b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                    if paren_depth == 0 {
+                        break;
                     }
+                    // Strip inline `//` comments inside multiline parenthesized expressions
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'\\' if paren_depth > 0 => {
+                    let mut j = i + 1;
+                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'\n' {
+                        line += 1;
+                        i = j + 1;
+                        word_buf.push(' ');
+                    } else {
+                        word_buf.push('\\');
+                        i += 1;
+                    }
+                }
+                b'\n' => {
+                    line += 1;
+                    word_buf.push(' ');
                     i += 1;
+                }
+                b'\r' => {
+                    i += 1;
+                }
+                _ => {
+                    let ch = src[i..].chars().next().unwrap();
+                    word_buf.push(ch);
+                    i += ch.len_utf8();
                 }
             }
         }
@@ -204,7 +262,7 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
                 message: "unclosed string or parenthesis".into(),
             });
         }
-        out.push(RawTok::Word(src[start..i].to_string(), start, i, start_line));
+        out.push(RawTok::Word(word_buf, start, i, start_line));
     }
     Ok(out)
 }

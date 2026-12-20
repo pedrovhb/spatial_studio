@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 use crate::mesh::Mesh;
 
@@ -88,6 +88,9 @@ pub struct BvhTri {
     pub n0: Vec3,
     pub n1: Vec3,
     pub n2: Vec3,
+    pub uv0: Vec2,
+    pub uv1: Vec2,
+    pub uv2: Vec2,
     pub item_index: u32,
     pub tri_index: u32,
 }
@@ -139,6 +142,9 @@ impl Bvh {
                 n0: Vec3::from(va.normal),
                 n1: Vec3::from(vb.normal),
                 n2: Vec3::from(vc.normal),
+                uv0: Vec2::from(va.uv),
+                uv1: Vec2::from(vb.uv),
+                uv2: Vec2::from(vc.uv),
                 item_index: 0,
                 tri_index: ti as u32,
             });

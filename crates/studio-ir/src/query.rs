@@ -139,6 +139,9 @@ impl SpaceIndex {
                     n0: nmat.transform_vector3(Vec3::from(va.normal)).normalize_or_zero(),
                     n1: nmat.transform_vector3(Vec3::from(vb.normal)).normalize_or_zero(),
                     n2: nmat.transform_vector3(Vec3::from(vc.normal)).normalize_or_zero(),
+                    uv0: glam::Vec2::from(va.uv),
+                    uv1: glam::Vec2::from(vb.uv),
+                    uv2: glam::Vec2::from(vc.uv),
                     item_index: idx as u32,
                     tri_index: ti as u32,
                 });

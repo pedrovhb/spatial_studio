@@ -382,4 +382,100 @@ scene tier3_suite {
     assert "webgl2" in html
 
 
+def test_tier4_gpu_and_pathtrace_end_to_end() -> None:
+    import numpy as np
+
+    code = """
+tex checker_dial 256 {
+  clear #162230
+  rect #d64545 0.05 0.05 0.40 0.40
+  rect #3ec97c 0.55 0.55 0.40 0.40
+  ring #e8c36a 0.5 0.5 0.44 0.025
+  arc_text #ffffff 0.5 0.5 0.32 30 150 0.085 "BOTTOM" flip=1
+}
+
+mat dial_mat {
+  color = sample(checker_dial, u, v)
+  rough = 0.30
+}
+
+mat pow_neon {
+  let p = pow(max(0.0, x), 1.8) + (max(0.0, y) ** 2.0)
+  color = mix(#1d2a3a, #4285f4, clamp(p, 0.0, 1.0))
+  emit = #38d6ff * (0.6 + 0.4 * sin(t * 180.0))
+  rough = 0.25
+}
+
+mat wave_flag {
+  color = #c93b4b
+  rough = 0.65
+  deform_y = 0.18 * sin(wx * 220.0 + t * 180.0) * clamp(u, 0.0, 1.0)
+}
+
+mat steel #96a0ad rough=0.28 metal=0.88
+mat leather #4a2e22 rough=0.68
+
+scene tier4_gpu {
+  sky #182232 0.70 0.0 studio=1
+  sun #fff3de 2.6 -0.4 0.9 0.5
+  camera 0.0 0.65 2.15 0.0 0.35 0.0 42
+
+  group floor {
+    box steel 0 -0.05 0 3.0 0.1 3.0
+  }
+  group sphere_test {
+    ball pow_neon -0.55 0.32 0.0 0.22 n=20
+  }
+  group dial_card {
+    decal dial_mat 0.0 0.38 0.12 0.52 0.52
+  }
+  group waving {
+    surface wave_flag 14 6 (0.35 + u * 0.65) (0.20 + v * 0.45) -0.10
+  }
+  group hull {
+    subd_loft steel levels=2 mirror=x crease_cols=1 crease_weight=2.2 thickness=0.02 back_mat=leather 0 0.18 -0.65 {
+      ring z=-0.35 0.0,0.0 0.20,0.04 0.22,0.16 0.0,0.22
+      ring z=0.00  0.0,0.0 0.28,0.06 0.30,0.20 0.0,0.28
+      ring z=0.35  0.0,0.0 0.18,0.04 0.20,0.14 0.0,0.20
+    }
+  }
+  group blade {
+    tube steel 0.06 -0.85,0.05,0.3:0.05 -0.75,0.35,0.2:0.07 -0.65,0.65,0.1:0.02 aspect=0.25 roll=30 n=14
+  }
+}
+"""
+    session = StudioSession(width=256, height=192, bake_ao_rays=4)
+    r0 = session.build(code)
+    assert r0.ok and r0.png is not None, r0.text
+    arr0 = np.asarray(_decode_png(r0.png), dtype=np.int16)
+    assert arr0.mean() > 15.0, "expected non-black lit raster frame"
+
+    # Vertex deform animation across time must change pixels cleanly with 0 mesh misses
+    r1 = session.view(time=0.5)
+    assert r1.ok and r1.png is not None, r1.text
+    assert r1.stats["mesh_cache_misses"] == 0
+    arr1 = np.asarray(_decode_png(r1.png), dtype=np.int16)
+    assert np.abs(arr1 - arr0).mean() > 0.3, "expected vertex deform + animated emit to move pixels across time"
+
+    # Section-cut pochè shading should render cleanly without errors
+    rcut = session.view(cuts=["+z=0.0"])
+    assert rcut.ok and rcut.png is not None, rcut.text
+    assert session.view(cuts=[]).ok
+
+    # Progressive textured path trace + follow-up raster view stability check
+    rpt = session.view(mode="pathtrace", spp=4, bounces=3)
+    assert rpt.ok and rpt.png is not None, rpt.text
+    pt_arr = np.asarray(_decode_png(rpt.png), dtype=np.float32)
+    assert pt_arr.mean() > 15.0, "path trace should not produce black image"
+    # Verify textured red & green quadrants from checker_dial appear in path-traced image
+    red_px = np.sum((pt_arr[:, :, 0] > pt_arr[:, :, 1] + 25) & (pt_arr[:, :, 0] > 70))
+    green_px = np.sum((pt_arr[:, :, 1] > pt_arr[:, :, 0] + 20) & (pt_arr[:, :, 1] > 70))
+    assert red_px > 20 and green_px > 20, f"expected textured dial colors in pathtrace (red={red_px}, green={green_px})"
+
+    # Follow-up raster call must succeed on the same persistent GPU context
+    r_after = session.view(time=0.0)
+    assert r_after.ok and r_after.png is not None, r_after.text
+
+
+
 

@@ -7,11 +7,12 @@ use studio_canvas2d::{render_texture_with_ctx, Texture2d};
 use studio_geom::bvh::{Aabb, Bvh, BvhTri};
 use studio_geom::mesh::{bake_ao_and_curvature, Mesh, Vertex};
 use studio_geom::primitives::{
-    catmull_rom_path, catmull_rom_path_with_radii, circle_profile, endpoint_frame, make_ball,
-    make_band, make_box, make_branch_tree, make_catenary, make_convex_hull, make_cyl, make_disc,
-    make_extrude, make_lathe, make_ring, make_shell, make_shell_split, sweep_profile_along_path,
+    catmull_rom_path, catmull_rom_path_with_radii, circle_profile, ellipse_profile, endpoint_frame,
+    make_ball, make_band, make_box, make_branch_tree, make_catenary, make_convex_hull, make_cyl,
+    make_disc, make_extrude, make_lathe, make_ring, make_shell, make_shell_split,
+    sweep_profile_along_path,
 };
-use studio_geom::scatter::{drape_cloth, scatter_on_mesh};
+use studio_geom::scatter::{drape_cloth, scatter_on_mesh, ScatterSample};
 use studio_geom::sdf::{polygonize_sdf, NoiseKind, SdfNode};
 use studio_geom::subd::{build_subd_loft_cage, mirror_cage, subdivide_catmull_clark, ControlCage};
 use studio_lang::wgsl::{emit_wgsl_expr, hex_to_linear_rgb, WgslEmitCtx, WgslType};
@@ -35,12 +36,13 @@ pub struct CompileStats {
 }
 
 /// Persistent incremental DAG compiler.
-/// Keeps content-addressed caches for parsed ASTs, 2D canvas textures, and built + AO/curvature-baked meshes
-/// across edits and time (`t`) evaluations.
+/// Keeps content-addressed caches for parsed ASTs, 2D canvas textures, built + AO/curvature-baked meshes,
+/// and deterministic scatter placement lists across edits and time (`t`) evaluations.
 pub struct SceneCompiler {
     ast_cache: HashMap<String, (String, Statement)>,
     tex_cache: HashMap<String, Arc<Texture2d>>,
     mesh_cache: HashMap<String, Arc<Mesh>>,
+    scatter_cache: HashMap<String, Vec<ScatterSample>>,
     pub bake_ao_rays: usize,
 }
 
@@ -56,6 +58,7 @@ impl SceneCompiler {
             ast_cache: HashMap::new(),
             tex_cache: HashMap::new(),
             mesh_cache: HashMap::new(),
+            scatter_cache: HashMap::new(),
             bake_ao_rays: 12,
         }
     }
@@ -331,9 +334,17 @@ fn compile_material(
     let (args, opts) = stmt.split_fields();
     let mut mat = MaterialIr::solid_color(id, name.to_string(), [0.7, 0.7, 0.7]);
     let mut wgsl_lines = Vec::new();
+    let mut deform_lines = Vec::new();
+    let mut has_deform = false;
     let mut emit_ctx = WgslEmitCtx {
         locals: HashMap::new(),
         textures: tex_map.clone(),
+        consts: base_env.vars.clone(),
+        fns: base_env.fns.clone(),
+    };
+    let mut deform_emit_ctx = WgslEmitCtx {
+        locals: HashMap::new(),
+        textures: HashMap::new(),
         consts: base_env.vars.clone(),
         fns: base_env.fns.clone(),
     };
@@ -347,7 +358,14 @@ fn compile_material(
         let s_val = eval_expr(&parse_expr(args[2])?, base_env)?;
         let sec = hex_to_linear_rgb(s_val.as_str()?).map_err(studio_lang::LangError::from)?;
         let mask_ast = parse_expr(args[3])?;
-        let (mask_wgsl, _) = emit_wgsl_expr(&mask_ast, &emit_ctx).map_err(studio_lang::LangError::from)?;
+        let (mask_wgsl, mask_ty) = emit_wgsl_expr(&mask_ast, &emit_ctx)
+            .map_err(|e| annotate_err(studio_lang::LangError::from(e).into(), &format!("mat {name}"), stmt.span.line))?;
+        if mask_ty != WgslType::F32 {
+            return Err(IrError::Compile(format!(
+                "in 'mat {name}' line {}: shorthand mask expression must evaluate to scalar f32, got color/vec3",
+                stmt.span.line
+            )));
+        }
         wgsl_lines.push(format!("  let l_mask = clamp({mask_wgsl}, 0.0, 1.0);"));
         wgsl_lines.push(format!(
             "  out.color = mix(out.color, vec3f({:.6},{:.6},{:.6}), l_mask);",
@@ -373,7 +391,7 @@ fn compile_material(
         }
     }
 
-    // Block form: `mat name { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; ior = ...; sss = ...; emit = ...; alpha = ...; }`
+    // Block form: `mat name { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; ior = ...; sss = ...; emit = ...; emit_color = ...; alpha = ...; deform = ...; }`
     if let Some(block) = &stmt.block {
         let mut block_hex_colors: Vec<[f32; 3]> = Vec::new();
         let mut color_was_const = false;
@@ -385,10 +403,20 @@ fn compile_material(
                 let ast = parse_expr(&expr_str)
                     .map_err(|e| annotate_err(e.into(), &format!("mat {name}"), s.span.line))?;
                 collect_hex_colors(&ast, base_env, &mut block_hex_colors);
+                if mat.primary_tex.is_none() {
+                    if let Some(tid) = find_first_sample_tex(&ast, tex_map) {
+                        mat.primary_tex = Some(tid);
+                    }
+                }
                 let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx)
                     .map_err(|e| annotate_err(studio_lang::LangError::from(e).into(), &format!("mat {name}"), s.span.line))?;
                 emit_ctx.locals.insert(var.clone(), ty);
                 wgsl_lines.push(format!("  let l_{var} = {w};"));
+                // Also expose texture-free locals to vertex `deform` expressions
+                if let Ok((dw, dty)) = emit_wgsl_expr(&ast, &deform_emit_ctx) {
+                    deform_lines.push(format!("  let l_{var} = {dw};"));
+                    deform_emit_ctx.locals.insert(var, dty);
+                }
                 continue;
             }
             // Channel assignment: `color = expr` or `color expr` or `color=expr`
@@ -406,6 +434,58 @@ fn compile_material(
             };
             let ast = parse_expr(&expr_str)
                 .map_err(|e| annotate_err(e.into(), &format!("mat {name}"), s.span.line))?;
+
+            // Vertex deformation channels are evaluated in the vertex shader (`evalDeform`)
+            if matches!(chan.as_str(), "deform" | "deform_x" | "deform_y" | "deform_z") {
+                let (dw, dty) = emit_wgsl_expr(&ast, &deform_emit_ctx).map_err(|e| {
+                    let hint = if expr_str.contains("sample(") {
+                        " (texture sample() is not supported inside vertex deform)"
+                    } else {
+                        ""
+                    };
+                    IrError::Compile(format!(
+                        "in 'mat {name}' line {}: {e}{hint}",
+                        s.span.line
+                    ))
+                })?;
+                match chan.as_str() {
+                    "deform" => match dty {
+                        WgslType::F32 => deform_lines.push(format!("  d_out += in_normal * ({dw});")),
+                        WgslType::Vec3 => deform_lines.push(format!("  d_out += {dw};")),
+                    },
+                    "deform_x" => {
+                        if dty != WgslType::F32 {
+                            return Err(IrError::Compile(format!(
+                                "in 'mat {name}' line {}: channel 'deform_x' expects scalar f32, got vec3/color",
+                                s.span.line
+                            )));
+                        }
+                        deform_lines.push(format!("  d_out.x += {dw};"));
+                    }
+                    "deform_y" => {
+                        if dty != WgslType::F32 {
+                            return Err(IrError::Compile(format!(
+                                "in 'mat {name}' line {}: channel 'deform_y' expects scalar f32, got vec3/color",
+                                s.span.line
+                            )));
+                        }
+                        deform_lines.push(format!("  d_out.y += {dw};"));
+                    }
+                    "deform_z" => {
+                        if dty != WgslType::F32 {
+                            return Err(IrError::Compile(format!(
+                                "in 'mat {name}' line {}: channel 'deform_z' expects scalar f32, got vec3/color",
+                                s.span.line
+                            )));
+                        }
+                        deform_lines.push(format!("  d_out.z += {dw};"));
+                    }
+                    _ => unreachable!(),
+                }
+                has_deform = true;
+                continue;
+            }
+
             // Track primary texture if `sample(tex, ...)` appears in `color`
             if chan == "color" {
                 if let Some(tid) = find_first_sample_tex(&ast, tex_map) {
@@ -429,6 +509,12 @@ fn compile_material(
                     ("rough", Value::Num(n)) => mat.rough = (n as f32).clamp(0.02, 1.0),
                     ("metal", Value::Num(n)) => mat.metal = (n as f32).clamp(0.0, 1.0),
                     ("emit", Value::Num(n)) => mat.emit = (n as f32).clamp(0.0, 50.0),
+                    ("emit" | "emit_color", Value::Str(hex)) => {
+                        if let Ok(rgb) = hex_to_linear_rgb(&hex) {
+                            mat.emit_color = Some(rgb);
+                            mat.emit = mat.emit.max(1.0);
+                        }
+                    }
                     ("alpha", Value::Num(n)) => mat.alpha = (n as f32).clamp(0.0, 1.0),
                     ("coat", Value::Num(n)) => mat.coat = (n as f32).clamp(0.0, 1.0),
                     ("coat_rough", Value::Num(n)) => mat.coat_rough = (n as f32).clamp(0.02, 1.0),
@@ -448,29 +534,88 @@ fn compile_material(
             }
             let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx)
                 .map_err(|e| annotate_err(studio_lang::LangError::from(e).into(), &format!("mat {name}"), s.span.line))?;
+            let require_f32 = |ch: &str| -> Result<()> {
+                if ty != WgslType::F32 {
+                    Err(IrError::Compile(format!(
+                        "in 'mat {name}' line {}: channel '{ch}' expects scalar f32, got color/vec3",
+                        s.span.line
+                    )))
+                } else {
+                    Ok(())
+                }
+            };
             match chan.as_str() {
                 "color" => {
                     let expr_v3 = if ty == WgslType::Vec3 { w } else { format!("vec3f({w})") };
                     wgsl_lines.push(format!("  out.color = {expr_v3};"));
                 }
-                "rough" => wgsl_lines.push(format!("  out.rough = clamp({w}, 0.02, 1.0);")),
-                "metal" => wgsl_lines.push(format!("  out.metal = clamp({w}, 0.0, 1.0);")),
-                "emit" => wgsl_lines.push(format!("  out.emit = max(0.0, {w});")),
-                "alpha" => wgsl_lines.push(format!("  out.alpha = clamp({w}, 0.0, 1.0);")),
-                "coat" => wgsl_lines.push(format!("  out.coat = clamp({w}, 0.0, 1.0);")),
-                "coat_rough" => wgsl_lines.push(format!("  out.coat_rough = clamp({w}, 0.02, 1.0);")),
-                "trans" => wgsl_lines.push(format!("  out.trans = clamp({w}, 0.0, 1.0);")),
-                "ior" => wgsl_lines.push(format!("  out.ior = clamp({w}, 1.0, 2.6);")),
-                "sss" => wgsl_lines.push(format!("  out.sss = clamp({w}, 0.0, 1.0);")),
+                "rough" => {
+                    require_f32("rough")?;
+                    wgsl_lines.push(format!("  out.rough = clamp({w}, 0.02, 1.0);"));
+                }
+                "metal" => {
+                    require_f32("metal")?;
+                    wgsl_lines.push(format!("  out.metal = clamp({w}, 0.0, 1.0);"));
+                }
+                "emit" => match ty {
+                    WgslType::F32 => {
+                        wgsl_lines.push(format!("  out.emit = max(0.0, {w}); out.emit_has_color = 0.0;"));
+                    }
+                    WgslType::Vec3 => {
+                        wgsl_lines.push(format!(
+                            "  out.emit_color = max(vec3f(0.0), {w}); out.emit_has_color = 1.0;"
+                        ));
+                    }
+                },
+                "emit_color" => {
+                    let expr_v3 = if ty == WgslType::Vec3 { w } else { format!("vec3f({w})") };
+                    wgsl_lines.push(format!(
+                        "  out.emit_color = max(vec3f(0.0), {expr_v3}); out.emit_has_color = 1.0;"
+                    ));
+                }
+                "alpha" => {
+                    require_f32("alpha")?;
+                    wgsl_lines.push(format!("  out.alpha = clamp({w}, 0.0, 1.0);"));
+                }
+                "coat" => {
+                    require_f32("coat")?;
+                    wgsl_lines.push(format!("  out.coat = clamp({w}, 0.0, 1.0);"));
+                }
+                "coat_rough" => {
+                    require_f32("coat_rough")?;
+                    wgsl_lines.push(format!("  out.coat_rough = clamp({w}, 0.02, 1.0);"));
+                }
+                "trans" => {
+                    require_f32("trans")?;
+                    wgsl_lines.push(format!("  out.trans = clamp({w}, 0.0, 1.0);"));
+                }
+                "ior" => {
+                    require_f32("ior")?;
+                    wgsl_lines.push(format!("  out.ior = clamp({w}, 1.0, 2.6);"));
+                }
+                "sss" => {
+                    require_f32("sss")?;
+                    wgsl_lines.push(format!("  out.sss = clamp({w}, 0.0, 1.0);"));
+                }
                 "bump" => {
+                    require_f32("bump")?;
                     wgsl_lines.push(format!("  out.bump = {w};"));
                     if mat.bump_scale == 0.0 {
                         mat.bump_scale = 0.015;
                     }
                 }
-                "bump_scale" => wgsl_lines.push(format!("  out.bump_scale = {w};")),
-                "ao_mul" => wgsl_lines.push(format!("  out.ao_mul = clamp({w}, 0.0, 1.0);")),
-                "alpha_cut" => wgsl_lines.push(format!("  out.alpha_cut = clamp({w}, 0.0, 1.0);")),
+                "bump_scale" => {
+                    require_f32("bump_scale")?;
+                    wgsl_lines.push(format!("  out.bump_scale = {w};"));
+                }
+                "ao_mul" => {
+                    require_f32("ao_mul")?;
+                    wgsl_lines.push(format!("  out.ao_mul = clamp({w}, 0.0, 1.0);"));
+                }
+                "alpha_cut" => {
+                    require_f32("alpha_cut")?;
+                    wgsl_lines.push(format!("  out.alpha_cut = clamp({w}, 0.0, 1.0);"));
+                }
                 other => {
                     return Err(IrError::Compile(format!(
                         "in 'mat {name}' line {}: unknown PBR channel '{other}'",
@@ -492,6 +637,10 @@ fn compile_material(
     }
 
     mat.wgsl_body = wgsl_lines.join("\n");
+    if has_deform {
+        deform_lines.push("  is_active = 1.0;".into());
+        mat.deform_wgsl_body = deform_lines.join("\n");
+    }
     mat.content_hash = blake3::hash(format!("{mat:?}").as_bytes()).to_hex().to_string();
     Ok(mat)
 }
@@ -1302,7 +1451,7 @@ impl<'a> ExpandState<'a> {
                 return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
             }
             "subd_loft" => {
-                // `subd_loft M [levels=2] [sharp=70] [cap=1] [closed=0] [mirror=x|y|z] [tx ty tz] [rot/scale] { ring [z=...] [crease=...] x0,y0 ...; ... }`
+                // `subd_loft M [levels=2] [sharp=70] [cap=1] [closed=0] [mirror=x|y|z] [crease_cols=i0,i1] [crease_weight=2.0] [thickness=0] [back_mat=M2] [tx ty tz] [rot/scale] { ring [z=...] [crease=...] x0,y0 ...; ... }`
                 if args.is_empty() {
                     return Err(IrError::Compile("subd_loft requires a material".into()));
                 }
@@ -1312,22 +1461,103 @@ impl<'a> ExpandState<'a> {
                 let cap = opt_num(&opts, "cap", 1.0, env)? > 0.5;
                 let closed = opt_num(&opts, "closed", 0.0, env)? > 0.5;
                 let mirror_axis = parse_mirror_axis(&opts)?;
+                let crease_weight = opt_num(&opts, "crease_weight", 2.0, env)?.max(0.0);
+                let col_creases: Vec<(usize, f32)> = if let Some((_, cols_spec)) =
+                    opts.iter().find(|(k, _)| *k == "crease_cols")
+                {
+                    let mut out = Vec::new();
+                    for tok in cols_spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        let idx = eval_num(tok, env)?.round();
+                        if idx < 0.0 {
+                            return Err(IrError::Compile(format!(
+                                "subd_loft crease_cols index must be >= 0, got '{tok}'"
+                            )));
+                        }
+                        out.push((idx as usize, crease_weight));
+                    }
+                    out
+                } else {
+                    Vec::new()
+                };
+                let thickness = opt_num(&opts, "thickness", 0.0, env)?;
+                let back_mat_name = opts
+                    .iter()
+                    .find(|(k, _)| *k == "back_mat")
+                    .map(|(_, v)| *v);
                 let local = parse_transform_mat(&args[1..], &opts, env)?;
                 let mut rings = Vec::new();
                 let mut ring_creases = Vec::new();
                 let mut loft_env = env.clone();
                 collect_subd_loft_rings(stmt.block_stmts()?, &mut loft_env, &mut rings, &mut ring_creases)?;
-                let cage = build_subd_loft_cage(&rings, &ring_creases, cap, closed, mirror_axis)?;
+                let cage = build_subd_loft_cage(
+                    &rings,
+                    &ring_creases,
+                    &col_creases,
+                    cap,
+                    closed,
+                    mirror_axis,
+                )?;
                 let cache_key = blake3::hash(
                     format!("subd_loft:{levels}:{sharp:.1}:{cage:?}").as_bytes(),
                 )
                 .to_hex()
                 .to_string();
-                let mesh = self.compiler.get_or_build_mesh(&cache_key, self.stats, || {
+                let base_mesh = self.compiler.get_or_build_mesh(&cache_key, self.stats, || {
                     subdivide_catmull_clark(&cage, levels, sharp)
                 })?;
                 let path = Self::next_path(prefix, counts, "subd_loft");
-                return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
+                let xform = parent * local;
+                if let Some(bm_name) = back_mat_name {
+                    let back_mat_id = self.resolve_mat(bm_name, env)?;
+                    let t = if thickness.abs() < 1e-6 { 0.004 } else { thickness };
+                    let pair_hash = blake3::hash(
+                        format!("subd_split:{cache_key}:{t:.5}:{sharp:.1}").as_bytes(),
+                    )
+                    .to_hex()
+                    .to_string();
+                    let front_key = format!("{pair_hash}:front");
+                    let back_key = format!("{pair_hash}:back");
+                    let need_front = !self.compiler.mesh_cache.contains_key(&front_key);
+                    let need_back = !self.compiler.mesh_cache.contains_key(&back_key);
+                    let (front_mesh, back_mesh) = if need_front || need_back {
+                        let (fm, bm) = make_shell_split(&base_mesh, t, sharp)?;
+                        let f_arc = self
+                            .compiler
+                            .get_or_build_mesh(&front_key, self.stats, || Ok(fm))?;
+                        let b_arc = self
+                            .compiler
+                            .get_or_build_mesh(&back_key, self.stats, || Ok(bm))?;
+                        (f_arc, b_arc)
+                    } else {
+                        let f_arc = self
+                            .compiler
+                            .get_or_build_mesh(&front_key, self.stats, || unreachable!())?;
+                        let b_arc = self
+                            .compiler
+                            .get_or_build_mesh(&back_key, self.stats, || unreachable!())?;
+                        (f_arc, b_arc)
+                    };
+                    self.push_instance(front_mesh, xform, mat_id, path.clone(), stmt_bounds)?;
+                    return self.push_instance(
+                        back_mesh,
+                        xform,
+                        back_mat_id,
+                        format!("{path}_back"),
+                        stmt_bounds,
+                    );
+                } else if thickness.abs() > 1e-6 {
+                    let shell_key = blake3::hash(
+                        format!("subd_shell:{cache_key}:{thickness:.5}:{sharp:.1}").as_bytes(),
+                    )
+                    .to_hex()
+                    .to_string();
+                    let solid = self.compiler.get_or_build_mesh(&shell_key, self.stats, || {
+                        make_shell(&base_mesh, thickness, sharp)
+                    })?;
+                    return self.push_instance(solid, xform, mat_id, path, stmt_bounds);
+                } else {
+                    return self.push_instance(base_mesh, xform, mat_id, path, stmt_bounds);
+                }
             }
             "shell" => {
                 // `shell thickness { ... }`
@@ -1577,14 +1807,8 @@ impl<'a> ExpandState<'a> {
                         "scatter target '{target_prefix}' matched no previously placed geometry"
                     )));
                 }
-                let merged_target = if matching.len() == 1 {
-                    matching[0].0.transform(matching[0].1)
-                } else {
-                    let parts: Vec<Mesh> = matching.iter().map(|(m, mat)| m.transform(*mat)).collect();
-                    Mesh::merge(&parts)?
-                };
 
-                // Build exclusion AABBs (expanded by exclude_pad) and optional occlusion BVH
+                // Build exclusion AABBs (expanded by exclude_pad)
                 let exclude_boxes: Vec<Aabb> = if exclude_patterns.is_empty() {
                     Vec::new()
                 } else {
@@ -1601,64 +1825,132 @@ impl<'a> ExpandState<'a> {
                         })
                         .collect()
                 };
-                let occluder_bvh: Option<Bvh> = if avoid_occluded {
-                    let non_target: Vec<InstanceIr> = self
-                        .instances
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, _)| !target_indices.contains(idx))
-                        .map(|(_, inst)| inst.clone())
-                        .collect();
-                    if non_target.is_empty() {
-                        None
-                    } else {
-                        Some(build_scene_bvh(&non_target))
-                    }
-                } else {
-                    None
-                };
 
-                let needs_filter = !exclude_boxes.is_empty() || occluder_bvh.is_some();
-                let raw_count = if needs_filter {
-                    (count * 5).clamp(count, 4000)
-                } else {
-                    count
-                };
-                let raw_samples = scatter_on_mesh(
-                    &merged_target,
-                    Mat4::IDENTITY,
-                    raw_count,
-                    min_dist,
-                    slope_max,
-                    smin,
-                    smax,
-                    seed,
-                );
-                let mut samples = Vec::with_capacity(count);
-                for mut s in raw_samples {
-                    let p = s.pos;
-                    if exclude_boxes.iter().any(|b| {
-                        p.x >= b.min.x
-                            && p.x <= b.max.x
-                            && p.y >= b.min.y
-                            && p.y <= b.max.y
-                            && p.z >= b.min.z
-                            && p.z <= b.max.z
-                    }) {
-                        continue;
-                    }
-                    if let Some(ref bvh) = occluder_bvh {
-                        let ray_o = p + Vec3::Y * 0.02;
-                        if bvh.intersect_ray(ray_o, Vec3::Y, 100.0).is_some() {
-                            continue;
+                // Content-addressed cache key for scatter placement (reuses placements across time when static)
+                let hash_inst = |h: &mut blake3::Hasher, inst: &InstanceIr| {
+                    h.update(&(Arc::as_ptr(&inst.mesh) as usize).to_le_bytes());
+                    h.update(&(inst.mesh.vertices.len() as u64).to_le_bytes());
+                    h.update(&(inst.mesh.indices.len() as u64).to_le_bytes());
+                    if let Some(v0) = inst.mesh.vertices.first() {
+                        for f in v0.pos {
+                            h.update(&f.to_le_bytes());
                         }
                     }
-                    s.index = samples.len();
-                    samples.push(s);
-                    if samples.len() >= count {
-                        break;
+                    if let Some(vn) = inst.mesh.vertices.last() {
+                        for f in vn.pos {
+                            h.update(&f.to_le_bytes());
+                        }
+                    }
+                    for f in inst.matrix.to_cols_array() {
+                        h.update(&f.to_le_bytes());
+                    }
+                };
+                let mut sh = blake3::Hasher::new();
+                sh.update(b"scatter_v1:");
+                sh.update(&(count as u64).to_le_bytes());
+                sh.update(&min_dist.to_bits().to_le_bytes());
+                sh.update(&slope_max.to_bits().to_le_bytes());
+                sh.update(&smin.to_bits().to_le_bytes());
+                sh.update(&smax.to_bits().to_le_bytes());
+                sh.update(&seed.to_le_bytes());
+                sh.update(&[if avoid_occluded { 1 } else { 0 }]);
+                sh.update(&(target_indices.len() as u64).to_le_bytes());
+                for &ti in &target_indices {
+                    hash_inst(&mut sh, &self.instances[ti]);
+                }
+                sh.update(&(exclude_boxes.len() as u64).to_le_bytes());
+                for b in &exclude_boxes {
+                    for f in b.min.to_array() {
+                        sh.update(&f.to_le_bytes());
+                    }
+                    for f in b.max.to_array() {
+                        sh.update(&f.to_le_bytes());
                     }
                 }
+                if avoid_occluded {
+                    sh.update(&(self.instances.len() as u64).to_le_bytes());
+                    for (idx, inst) in self.instances.iter().enumerate() {
+                        if !target_indices.contains(&idx) {
+                            hash_inst(&mut sh, inst);
+                        }
+                    }
+                }
+                let scatter_key = sh.finalize().to_hex().to_string();
+
+                let samples = if let Some(cached) = self.compiler.scatter_cache.get(&scatter_key) {
+                    cached.clone()
+                } else {
+                    let merged_target = if matching.len() == 1 {
+                        matching[0].0.transform(matching[0].1)
+                    } else {
+                        let parts: Vec<Mesh> =
+                            matching.iter().map(|(m, mat)| m.transform(*mat)).collect();
+                        Mesh::merge(&parts)?
+                    };
+
+                    let occluder_bvh: Option<Bvh> = if avoid_occluded {
+                        let non_target: Vec<InstanceIr> = self
+                            .instances
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| !target_indices.contains(idx))
+                            .map(|(_, inst)| inst.clone())
+                            .collect();
+                        if non_target.is_empty() {
+                            None
+                        } else {
+                            Some(build_scene_bvh(&non_target))
+                        }
+                    } else {
+                        None
+                    };
+
+                    let needs_filter = !exclude_boxes.is_empty() || occluder_bvh.is_some();
+                    let raw_count = if needs_filter {
+                        (count * 5).clamp(count, 4000)
+                    } else {
+                        count
+                    };
+                    let raw_samples = scatter_on_mesh(
+                        &merged_target,
+                        Mat4::IDENTITY,
+                        raw_count,
+                        min_dist,
+                        slope_max,
+                        smin,
+                        smax,
+                        seed,
+                    );
+                    let mut computed = Vec::with_capacity(count);
+                    for mut s in raw_samples {
+                        let p = s.pos;
+                        if exclude_boxes.iter().any(|b| {
+                            p.x >= b.min.x
+                                && p.x <= b.max.x
+                                && p.y >= b.min.y
+                                && p.y <= b.max.y
+                                && p.z >= b.min.z
+                                && p.z <= b.max.z
+                        }) {
+                            continue;
+                        }
+                        if let Some(ref bvh) = occluder_bvh {
+                            let ray_o = p + Vec3::Y * 0.02;
+                            if bvh.intersect_ray(ray_o, Vec3::Y, 100.0).is_some() {
+                                continue;
+                            }
+                        }
+                        s.index = computed.len();
+                        computed.push(s);
+                        if computed.len() >= count {
+                            break;
+                        }
+                    }
+                    self.compiler
+                        .scatter_cache
+                        .insert(scatter_key, computed.clone());
+                    computed
+                };
 
                 let body = stmt.block_stmts()?.to_vec();
                 let scatter_path = Self::next_path(prefix, counts, "scatter");
@@ -1889,6 +2181,9 @@ impl<'a> ExpandState<'a> {
             }
             "tube" if args.len() >= 3 => {
                 let default_r = eval_num(args[0], env)?;
+                let aspect = opt_num(opts, "aspect", 1.0, env)?.clamp(0.05, 20.0);
+                let roll_deg = opt_num(opts, "roll", 0.0, env)?;
+                let is_default_xsec = (aspect - 1.0).abs() < 1e-5 && roll_deg.abs() < 1e-5;
                 let mut ctrl_pts = Vec::with_capacity(args.len() - 1);
                 let mut ctrl_radii = Vec::with_capacity(args.len() - 1);
                 let mut has_custom_r = false;
@@ -1918,26 +2213,40 @@ impl<'a> ExpandState<'a> {
                     ctrl_radii.push(r_val);
                 }
                 if !has_custom_r {
-                    let key = blake3::hash(format!("tube:{default_r:.5}:{n}:{sharp:.1}:{ctrl_pts:?}").as_bytes())
-                        .to_hex()
-                        .to_string();
+                    let key_str = if is_default_xsec {
+                        format!("tube:{default_r:.5}:{n}:{sharp:.1}:{ctrl_pts:?}")
+                    } else {
+                        format!("tube:{default_r:.5}:{aspect:.4}:{roll_deg:.3}:{n}:{sharp:.1}:{ctrl_pts:?}")
+                    };
+                    let key = blake3::hash(key_str.as_bytes()).to_hex().to_string();
                     let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                         let path = catmull_rom_path(&ctrl_pts, 6)?;
-                        let prof = circle_profile(default_r, n);
+                        let prof = if is_default_xsec {
+                            circle_profile(default_r, n)
+                        } else {
+                            ellipse_profile(default_r, default_r * aspect, n)
+                        };
                         let scales = vec![1.0; path.len()];
-                        let twists = vec![0.0; path.len()];
+                        let twists = vec![roll_deg.to_radians(); path.len()];
                         sweep_profile_along_path(&path, &prof, &scales, &twists, true, sharp)
                     })?;
                     Ok((mesh, rot_scale))
                 } else {
                     let ctrl_pairs: Vec<(Vec3, f32)> = ctrl_pts.into_iter().zip(ctrl_radii).collect();
-                    let key = blake3::hash(format!("tube_taper:{n}:{sharp:.1}:{ctrl_pairs:?}").as_bytes())
-                        .to_hex()
-                        .to_string();
+                    let key_str = if is_default_xsec {
+                        format!("tube_taper:{n}:{sharp:.1}:{ctrl_pairs:?}")
+                    } else {
+                        format!("tube_taper:{aspect:.4}:{roll_deg:.3}:{n}:{sharp:.1}:{ctrl_pairs:?}")
+                    };
+                    let key = blake3::hash(key_str.as_bytes()).to_hex().to_string();
                     let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                         let (path, scales) = catmull_rom_path_with_radii(&ctrl_pairs, 6)?;
-                        let prof = circle_profile(1.0, n);
-                        let twists = vec![0.0; path.len()];
+                        let prof = if is_default_xsec {
+                            circle_profile(1.0, n)
+                        } else {
+                            ellipse_profile(1.0, aspect, n)
+                        };
+                        let twists = vec![roll_deg.to_radians(); path.len()];
                         sweep_profile_along_path(&path, &prof, &scales, &twists, true, sharp)
                     })?;
                     Ok((mesh, rot_scale))
@@ -2003,6 +2312,7 @@ impl<'a> ExpandState<'a> {
             "surface" if args.len() == 5 => {
                 let nu = eval_num(args[0], env)?.round().clamp(2.0, 128.0) as usize;
                 let nv = eval_num(args[1], env)?.round().clamp(2.0, 128.0) as usize;
+                let flip = opt_num(opts, "flip", 0.0, env)? > 0.5;
                 let ex = parse_expr(args[2])?;
                 let ey = parse_expr(args[3])?;
                 let ez = parse_expr(args[4])?;
@@ -2022,9 +2332,12 @@ impl<'a> ExpandState<'a> {
                         grid.push((p, Vec2::new(u as f32, v as f32)));
                     }
                 }
-                let key = blake3::hash(format!("surface:{nu}:{nv}:{grid:?}").as_bytes())
-                    .to_hex()
-                    .to_string();
+                let key_str = if flip {
+                    format!("surface_flip:{nu}:{nv}:{grid:?}")
+                } else {
+                    format!("surface:{nu}:{nv}:{grid:?}")
+                };
+                let key = blake3::hash(key_str.as_bytes()).to_hex().to_string();
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                     let verts: Vec<Vertex> = grid
                         .iter()
@@ -2038,7 +2351,11 @@ impl<'a> ExpandState<'a> {
                             let b = a + 1;
                             let c = a + stride;
                             let d = c + 1;
-                            indices.extend_from_slice(&[a, c, b, b, c, d]);
+                            if flip {
+                                indices.extend_from_slice(&[a, b, c, b, d, c]);
+                            } else {
+                                indices.extend_from_slice(&[a, c, b, b, c, d]);
+                            }
                         }
                     }
                     Mesh::new(verts, indices)?.with_split_normals(85.0)
@@ -2575,6 +2892,42 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
                 child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
             }
         }
+        "cyl" => {
+            return Err(IrError::Compile(format!(
+                "sdf cyl expects 5 arguments (x y z r h), got {}; for tapered cylinder use `cone x y z r_bot r_top h`",
+                args.len()
+            )))
+        }
+        "cone" => {
+            return Err(IrError::Compile(format!(
+                "sdf cone expects 6 arguments (x y z r_bot r_top h), got {}",
+                args.len()
+            )))
+        }
+        "ball" => {
+            return Err(IrError::Compile(format!(
+                "sdf ball expects 4 arguments (x y z r) or 6 arguments (x y z rx ry rz), got {}",
+                args.len()
+            )))
+        }
+        "box" => {
+            return Err(IrError::Compile(format!(
+                "sdf box expects 6 arguments (x y z sx sy sz), got {}",
+                args.len()
+            )))
+        }
+        "capsule" => {
+            return Err(IrError::Compile(format!(
+                "sdf capsule expects 7 arguments (ax ay az bx by bz r), got {}",
+                args.len()
+            )))
+        }
+        "torus" | "ring" => {
+            return Err(IrError::Compile(format!(
+                "sdf {op} expects 5 arguments (x y z major minor), got {}",
+                args.len()
+            )))
+        }
         other => return Err(IrError::Compile(format!("unknown sdf op '{other}'"))),
     };
 
@@ -2819,6 +3172,9 @@ fn build_scene_bvh(instances: &[InstanceIr]) -> Bvh {
                 n0: nmat.transform_vector3(Vec3::from(va.normal)).normalize_or_zero(),
                 n1: nmat.transform_vector3(Vec3::from(vb.normal)).normalize_or_zero(),
                 n2: nmat.transform_vector3(Vec3::from(vc.normal)).normalize_or_zero(),
+                uv0: Vec2::from(va.uv),
+                uv1: Vec2::from(vb.uv),
+                uv2: Vec2::from(vc.uv),
                 item_index: idx as u32,
                 tri_index: ti as u32,
             });

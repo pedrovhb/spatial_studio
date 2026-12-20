@@ -1,0 +1,955 @@
+// Challenge 5 — Sculpted Vintage Grand Tourer Concept Car ("Strada 275 GT Barchetta")
+// Exercises Tier 1-3 features: subd_loft mirror=x + crease=, disc (inner_r=), band (start=/span=),
+// tapered tube splines, surface thickness=/back_mat=, paint old -> new, tex (clip_circle,
+// arc_text, text max_w=, rectangular 512x192), joint local=1 + timeline, bounds=0 cyclorama.
+
+// ============================================================================
+// 1. GLOBAL CONSTANTS & 4D MOTION HELPERS
+// ============================================================================
+const PLINTH_H   = 0.14
+const PLINTH_R   = 2.68
+const WHEEL_R    = 0.33
+const RIM_R      = 0.212
+const FRONT_Z    = 1.26
+const REAR_Z     = -1.20
+const TRACK_F    = 0.72
+const TRACK_R    = 0.74
+const TIRE_W_F   = 0.22
+const TIRE_W_R   = 0.25
+
+const ROSSO_HI   = #8e080e
+const ROSSO_LO   = #280103
+const TAN_HI     = #7a3c19
+const TAN_LO     = #3a1908
+const WALNUT_HI  = #5e2c11
+const WALNUT_LO  = #240e04
+
+// Smooth 4D showroom kinematics: t=0 keeps turntable aligned to world axes for +x=0 cutaway
+fn table_rot(t)  = t * 18.0
+fn wheel_spin(t) = t * 180.0
+fn steer_ang(t)  = 11.0 * cos(t * 45.0) + 4.0 * sin(t * 90.0)
+
+// ============================================================================
+// 2. PROCEDURAL 2D TEXTURE CANVASES (GAUGES, EMBLEM & 512x192 SPEC PLACARD)
+// ============================================================================
+tex tacho_dial 512 {
+  rgrad #181c22 #06080b 0.50 0.50 0.52
+  clip_circle 0.50 0.50 0.47 {
+    ring #dce0e8 0.50 0.50 0.455 0.015
+    ring #2c323c 0.50 0.50 0.430 0.008
+    // Crimson redline arc (6500 - 8000 RPM)
+    arc #e62220 0.50 0.50 0.375 -15 45 0.032
+    // Graduated ticks
+    for i 0..32 {
+      let a = 135 + i * 8.4375
+      let x1 = 0.50 + 0.425 * cos(a)
+      let y1 = 0.50 + 0.425 * sin(a)
+      if mod(i, 4) == 0 {
+        let xm = 0.50 + 0.350 * cos(a)
+        let ym = 0.50 + 0.350 * sin(a)
+        line #faf6ea xm ym x1 y1 0.013
+      } else {
+        let x0 = 0.50 + 0.386 * cos(a)
+        let y0 = 0.50 + 0.386 * sin(a)
+        line #b8b4a8 x0 y0 x1 y1 0.006
+      }
+    }
+    // Major RPM numerals 0..8
+    for n 0..8 {
+      let a = 135 + n * 33.75
+      let nx = 0.50 + 0.285 * cos(a)
+      let ny = 0.50 + 0.285 * sin(a)
+      if n == 0 { text #faf6ea nx ny 0.068 "0" align=center weight=0.15 max_w=0.08 }
+      else if n == 1 { text #faf6ea nx ny 0.068 "1" align=center weight=0.15 max_w=0.08 }
+      else if n == 2 { text #faf6ea nx ny 0.068 "2" align=center weight=0.15 max_w=0.08 }
+      else if n == 3 { text #faf6ea nx ny 0.068 "3" align=center weight=0.15 max_w=0.08 }
+      else if n == 4 { text #faf6ea nx ny 0.068 "4" align=center weight=0.15 max_w=0.08 }
+      else if n == 5 { text #faf6ea nx ny 0.068 "5" align=center weight=0.15 max_w=0.08 }
+      else if n == 6 { text #faf6ea nx ny 0.068 "6" align=center weight=0.15 max_w=0.08 }
+      else if n == 7 { text #ff4638 nx ny 0.068 "7" align=center weight=0.16 max_w=0.08 }
+      else { text #ff4638 nx ny 0.068 "8" align=center weight=0.16 max_w=0.08 }
+    }
+    arc_text #e0d4a8 0.50 0.50 0.195 -140 -40 0.048 "VEGLIA"
+    text #d4d8e0 0.50 0.67 0.046 "RPM x1000" align=center weight=0.14 max_w=0.38
+    text #dfb052 0.50 0.745 0.038 "MILANO" align=center weight=0.14 max_w=0.30
+    // Indicator needle at ~3400 RPM
+    let na = 250
+    line #ff4a1e 0.50 0.50 (0.50 + 0.375 * cos(na)) (0.50 + 0.375 * sin(na)) 0.018
+    line #ff4a1e 0.50 0.50 (0.50 - 0.085 * cos(na)) (0.50 - 0.085 * sin(na)) 0.024
+    circle #262a30 0.50 0.50 0.056
+    circle #dce0e8 0.50 0.50 0.024
+  }
+}
+
+tex speedo_dial 512 {
+  rgrad #181c22 #06080b 0.50 0.50 0.52
+  clip_circle 0.50 0.50 0.47 {
+    ring #dce0e8 0.50 0.50 0.455 0.015
+    ring #2c323c 0.50 0.50 0.430 0.008
+    for i 0..30 {
+      let a = 135 + i * 9.0
+      let x1 = 0.50 + 0.425 * cos(a)
+      let y1 = 0.50 + 0.425 * sin(a)
+      if mod(i, 5) == 0 {
+        let x0 = 0.50 + 0.350 * cos(a)
+        let y0 = 0.50 + 0.350 * sin(a)
+        line #faf6ea x0 y0 x1 y1 0.013
+      } else {
+        let x0 = 0.50 + 0.386 * cos(a)
+        let y0 = 0.50 + 0.386 * sin(a)
+        line #a8acb4 x0 y0 x1 y1 0.006
+      }
+    }
+    for n 0..6 {
+      let a = 135 + n * 45.0
+      let nx = 0.50 + 0.280 * cos(a)
+      let ny = 0.50 + 0.280 * sin(a)
+      if n == 0 { text #faf6ea nx ny 0.060 "0" align=center weight=0.15 max_w=0.10 }
+      else if n == 1 { text #faf6ea nx ny 0.060 "50" align=center weight=0.15 max_w=0.11 }
+      else if n == 2 { text #faf6ea nx ny 0.060 "100" align=center weight=0.15 max_w=0.12 }
+      else if n == 3 { text #faf6ea nx ny 0.060 "150" align=center weight=0.15 max_w=0.12 }
+      else if n == 4 { text #faf6ea nx ny 0.060 "200" align=center weight=0.15 max_w=0.12 }
+      else if n == 5 { text #faf6ea nx ny 0.060 "250" align=center weight=0.15 max_w=0.12 }
+      else { text #ff4638 nx ny 0.060 "300" align=center weight=0.16 max_w=0.12 }
+    }
+    arc_text #e0d4a8 0.50 0.50 0.190 -140 -40 0.046 "STRADA"
+    rect #060709 0.33 0.615 0.34 0.10
+    text #f0ece0 0.50 0.665 0.052 "001428" align=center weight=0.15 max_w=0.29
+    text #c4cad4 0.50 0.778 0.044 "KM/H" align=center weight=0.14 max_w=0.26
+    let na = 152
+    line #ff4a1e 0.50 0.50 (0.50 + 0.365 * cos(na)) (0.50 + 0.365 * sin(na)) 0.017
+    line #ff4a1e 0.50 0.50 (0.50 - 0.085 * cos(na)) (0.50 - 0.085 * sin(na)) 0.022
+    circle #262a30 0.50 0.50 0.056
+    circle #dce0e8 0.50 0.50 0.024
+  }
+}
+
+tex aux_dial 256 {
+  rgrad #181c22 #06080b 0.50 0.50 0.52
+  clip_circle 0.50 0.50 0.46 {
+    ring #d4d8e0 0.50 0.50 0.44 0.020
+    arc #e4a432 0.50 0.50 0.34 -145 -35 0.028
+    for i 0..8 {
+      let a = 210 + i * 15.0
+      let x0 = 0.50 + 0.31 * cos(a)
+      let y0 = 0.50 + 0.31 * sin(a)
+      let x1 = 0.50 + 0.40 * cos(a)
+      let y1 = 0.50 + 0.40 * sin(a)
+      line #f6f0e2 x0 y0 x1 y1 0.014
+    }
+    arc_text #e0d4a8 0.50 0.50 0.23 -140 -40 0.072 "OIL"
+    text #dce0e8 0.50 0.72 0.068 "BAR" align=center weight=0.15 max_w=0.38
+    let na = 265
+    line #ff5024 0.50 0.50 (0.50 + 0.33 * cos(na)) (0.50 + 0.33 * sin(na)) 0.024
+    circle #2a2e36 0.50 0.50 0.068
+    circle #dce0e8 0.50 0.50 0.028
+  }
+}
+
+tex badge_emblem 256 {
+  rgrad #f2c84b #b58418 0.50 0.50 0.52
+  clip_circle 0.50 0.50 0.47 {
+    ring #181a1f 0.50 0.50 0.44 0.028
+    poly #8e080e 0.24,0.26 0.76,0.26 0.72,0.62 0.50,0.82 0.28,0.62
+    arc_text #181a1f 0.50 0.50 0.35 -140 -40 0.065 "MILANO"
+    text #f6e6b4 0.50 0.51 0.17 "275" align=center weight=0.16 max_w=0.40
+    text #f6e6b4 0.50 0.67 0.075 "GT" align=center weight=0.15 max_w=0.22
+  }
+}
+
+tex spec_placard 512x192 {
+  grad #14171e #090b10 dir=v
+  rect #d6a954 0.02 0.05 0.96 0.90 alpha=0.10
+  line #d8ad56 0.025 0.06 0.975 0.06 0.013
+  line #d8ad56 0.025 0.94 0.975 0.94 0.013
+  line #d8ad56 0.025 0.06 0.025 0.94 0.008
+  line #d8ad56 0.975 0.06 0.975 0.94 0.008
+  rect #a80c14 0.052 0.16 0.015 0.68
+  text #f6f2e8 0.092 0.275 0.178 "STRADA 275 GT BARCHETTA" align=left weight=0.15 max_w=0.86
+  text #e2b862 0.092 0.468 0.094 "1964 PROTOTIPO  -  CHASSIS NO. 0014" align=left weight=0.13 max_w=0.85
+  line #525866 0.092 0.560 0.940 0.560 0.009
+  text #dce2ec 0.092 0.680 0.090 "3.3L COLOMBO V12  |  320 BHP  |  890 KG" align=left weight=0.13 max_w=0.85
+  text #9ea8b8 0.092 0.830 0.078 "HAND-FORMED ALLOY COACHWORK  -  MILANO" align=left weight=0.12 max_w=0.85
+}
+
+// ============================================================================
+// 3. PBR MULTI-CHANNEL MATERIALS
+// ============================================================================
+mat body_paint {
+  let flake = fbm(wx * 48, wy * 48, wz * 48) * 0.5 + 0.5
+  let edge = smooth(0.12, 0.72, curv)
+  let base = mix(ROSSO_LO, ROSSO_HI, 0.42 + 0.50 * ao + 0.08 * flake)
+  color = mix(base, #b81016, edge * 0.18)
+  rough = saturate(0.085 + (1 - flake) * 0.03)
+  metal = 0.18
+  coat = 1.0
+  coat_rough = 0.022
+}
+
+mat body_trim_dark #0a0c10 rough=0.62 metal=0.12
+
+mat chrome_bright {
+  let micro = fbm(wx * 30, wy * 30, wz * 30) * 0.015
+  color = #eef3f8
+  rough = saturate(0.045 + micro)
+  metal = 0.99
+  coat = 0.35
+  coat_rough = 0.025
+}
+
+mat brushed_alu {
+  let grain = fbm(wx * 95, wy * 14, wz * 95) * 0.5 + 0.5
+  color = mix(#a4acb6, #cfd6de, grain)
+  rough = saturate(0.22 + grain * 0.10)
+  metal = 0.92
+  bump = grain * 0.008
+}
+
+// Default gold caliper material -> remapped via `paint caliper_gold -> caliper_rosso`
+mat caliper_gold #c89d38 rough=0.26 metal=0.78 coat=0.45
+
+mat caliper_rosso {
+  color = mix(#7a080c, #c81016, 0.45 + 0.55 * ao)
+  rough = 0.16
+  metal = 0.15
+  coat = 0.95
+  coat_rough = 0.04
+}
+
+mat brake_rotor {
+  let rad = hypot(y, z)
+  let rings = sin(rad * 1800.0) * 0.5 + 0.5
+  let holes = smooth(0.22, 0.30, voronoi(x * 16, y * 36, z * 36).dist)
+  color = mix(#585e68, #b0b8c2, rings * 0.35 + 0.65) * mix(0.45, 1.0, holes)
+  rough = saturate(0.22 + (1 - rings) * 0.12)
+  metal = 0.90
+  bump = (rings * 0.006) - (1 - holes) * 0.025
+}
+
+mat rubber_tire {
+  let grain = fbm(wx * 55, wy * 55, wz * 55) * 0.5 + 0.5
+  color = mix(#0a0b0e, #16181d, grain * 0.65 + ao * 0.35)
+  rough = saturate(0.72 + grain * 0.12)
+  metal = 0.02
+  bump = grain * 0.012
+}
+
+mat leather_tan {
+  let grain = voronoi(wx * 70, wy * 70, wz * 70).dist
+  let crease = smooth(0.15, 0.78, ao)
+  color = mix(TAN_LO, TAN_HI, crease * 0.78 + grain * 0.22)
+  rough = saturate(0.44 + (1 - crease) * 0.16)
+  metal = 0.02
+  coat = 0.16
+  coat_rough = 0.32
+  bump = grain * 0.018
+}
+
+mat leather_dark {
+  let grain = fbm(wx * 75, wy * 75, wz * 75) * 0.5 + 0.5
+  color = mix(#0d0c0c, #1b1817, grain * 0.5 + ao * 0.5)
+  rough = 0.74
+  metal = 0.02
+  bump = grain * 0.012
+}
+
+mat walnut_wood {
+  let g = fbm(wx * 8, wy * 26, wz * 8) * 0.5 + 0.5
+  let rings = sin((wx * 22 + wz * 14 + g * 3.5) * 180.0) * 0.5 + 0.5
+  color = mix(WALNUT_LO, WALNUT_HI, mix(g, rings, 0.45))
+  rough = 0.18
+  metal = 0.04
+  coat = 0.94
+  coat_rough = 0.05
+  bump = rings * 0.006
+}
+
+// Smoked automotive windscreen glass (front & inner frame back_mat)
+mat glass_tint #1a2c38 rough=0.03 trans=0.86 ior=1.52 coat=0.75 coat_rough=0.02
+mat glass_inner_frame #0f1b24 rough=0.05 trans=0.84 ior=1.52 coat=0.35
+
+mat headlight_lens #587080 rough=0.02 trans=0.92 ior=1.50 coat=0.95
+mat headlight_bulb #ffe2a4 rough=0.08 emit=5.2
+mat taillight_ruby #d81010 rough=0.08 trans=0.45 coat=0.95 emit=3.0
+
+mat exhaust_heat {
+  let pat = fbm(wx * 14, wy * 14, wz * 14) * 0.5 + 0.5
+  color = mix(#cbbba6, #e8ecf0, pat)
+  rough = 0.10
+  metal = 0.96
+}
+
+mat engine_crackle {
+  let crk = fbm(wx * 95, wy * 95, wz * 95) * 0.5 + 0.5
+  color = mix(#6e0a0c, #a41418, crk)
+  rough = 0.48
+  metal = 0.14
+  bump = crk * 0.024
+}
+
+mat chassis_steel #282d36 rough=0.36 metal=0.80
+mat ivory_knob #ede6d4 rough=0.14 coat=0.85
+
+mat mat_tacho {
+  color = sample(tacho_dial, u, v)
+  rough = 0.16
+  coat = 0.90
+  coat_rough = 0.03
+  emit = 0.34
+}
+
+mat mat_speedo {
+  color = sample(speedo_dial, u, v)
+  rough = 0.16
+  coat = 0.90
+  coat_rough = 0.03
+  emit = 0.34
+}
+
+mat mat_aux {
+  color = sample(aux_dial, u, v)
+  rough = 0.18
+  coat = 0.85
+  coat_rough = 0.04
+  emit = 0.28
+}
+
+mat mat_badge {
+  color = sample(badge_emblem, u, v)
+  rough = 0.14
+  metal = 0.35
+  coat = 0.92
+  coat_rough = 0.03
+}
+
+mat mat_placard {
+  color = sample(spec_placard, u, v)
+  rough = 0.62
+  metal = 0.08
+  coat = 0.06
+  emit = 0.28
+}
+
+mat plinth_slate {
+  let r = hypot(wx, wz)
+  let sheen = sin(r * 260.0) * 0.5 + 0.5
+  let n = fbm(wx * 3.5, wy * 3.5, wz * 3.5) * 0.5 + 0.5
+  color = mix(#0a0c11, #151923, n * 0.65 + sheen * 0.35)
+  rough = saturate(0.18 + n * 0.08)
+  metal = 0.14
+  coat = 0.72
+  coat_rough = 0.08
+}
+
+mat plinth_led #ff9e34 rough=0.10 emit=5.8
+
+mat studio_cyc {
+  let r = hypot(wx, wz)
+  let grad_f = smooth(2.6, 10.0, r)
+  color = mix(#161a23, #090b10, grad_f)
+  rough = 0.64
+  metal = 0.04
+}
+
+// ============================================================================
+// 4. PARAMETRIC SUB-ASSEMBLIES
+// ============================================================================
+
+// --- 4A. Sculpted Aerodynamic Bodywork (subd_loft mirror=x + crease=) ---
+def bodywork {
+  // Primary seamless vintage GT fuselage with recessed open cockpit tub & pontoon wheel cutouts
+  subd_loft body_paint levels=2 sharp=68 cap=1 mirror=x {
+    // Kammback rear tail transom
+    ring z=-2.04 crease=2.2 0,0.61 0.18,0.60 0.34,0.58 0.46,0.55 0.54,0.51 0.56,0.44 0.53,0.37 0.46,0.32 0.28,0.30 0,0.29
+    ring z=-1.95 crease=1.4 0,0.65 0.22,0.65 0.42,0.63 0.58,0.61 0.68,0.58 0.72,0.48 0.68,0.36 0.60,0.28 0.36,0.24 0,0.23
+    ring z=-1.74 0,0.72 0.25,0.72 0.48,0.71 0.66,0.71 0.78,0.68 0.83,0.54 0.80,0.36 0.70,0.24 0.42,0.19 0,0.18
+
+    // Rear haunch & wheel well cutout (axle at z=-1.20)
+    ring z=-1.52 0,0.76 0.26,0.77 0.50,0.77 0.69,0.78 0.83,0.76 0.86,0.68 0.55,0.64 0.53,0.42 0.46,0.21 0,0.18
+    ring z=-1.36 0,0.77 0.27,0.78 0.52,0.79 0.72,0.81 0.87,0.79 0.88,0.72 0.54,0.69 0.52,0.44 0.46,0.20 0,0.17
+    ring z=-1.20 0,0.77 0.27,0.78 0.52,0.80 0.73,0.83 0.88,0.81 0.89,0.74 0.54,0.71 0.52,0.45 0.46,0.19 0,0.17
+    ring z=-1.04 0,0.77 0.27,0.78 0.52,0.79 0.72,0.81 0.87,0.79 0.88,0.72 0.54,0.69 0.52,0.43 0.46,0.19 0,0.17
+    ring z=-0.88 0,0.76 0.26,0.76 0.50,0.76 0.69,0.77 0.83,0.75 0.86,0.65 0.58,0.58 0.56,0.36 0.48,0.19 0,0.17
+
+    // Rear cockpit coaming drop
+    ring z=-0.76 crease=1.5 0,0.75 0.25,0.75 0.48,0.74 0.65,0.73 0.78,0.74 0.85,0.60 0.83,0.38 0.76,0.23 0.56,0.18 0,0.17
+    ring z=-0.68 crease=1.6 0,0.28 0.22,0.26 0.54,0.28 0.63,0.67 0.75,0.73 0.84,0.59 0.82,0.38 0.76,0.23 0.56,0.18 0,0.16
+
+    // Open recessed cockpit tub (classic Coke-bottle door waist)
+    ring z=-0.46 0,0.23 0.24,0.21 0.56,0.24 0.63,0.65 0.73,0.70 0.82,0.56 0.80,0.36 0.74,0.22 0.56,0.17 0,0.16
+    ring z=-0.16 0,0.23 0.24,0.21 0.56,0.24 0.63,0.64 0.72,0.69 0.81,0.55 0.79,0.35 0.73,0.22 0.56,0.17 0,0.16
+    ring z=0.14  0,0.24 0.24,0.22 0.56,0.26 0.63,0.66 0.73,0.71 0.82,0.57 0.80,0.36 0.74,0.22 0.56,0.17 0,0.16
+    ring z=0.34 crease=1.6 0,0.28 0.24,0.26 0.54,0.30 0.63,0.69 0.74,0.74 0.83,0.60 0.81,0.38 0.74,0.23 0.56,0.18 0,0.16
+
+    // Front cowl crest & long sculpted hood with central power bulge
+    ring z=0.45 crease=1.6 0,0.79 0.26,0.78 0.48,0.76 0.64,0.75 0.76,0.76 0.84,0.61 0.82,0.39 0.74,0.23 0.55,0.18 0,0.17
+    ring z=0.68 0,0.80 0.25,0.78 0.46,0.74 0.64,0.75 0.78,0.77 0.85,0.62 0.81,0.40 0.71,0.24 0.52,0.18 0,0.17
+    ring z=0.90 0,0.78 0.24,0.76 0.45,0.72 0.65,0.76 0.80,0.78 0.85,0.67 0.58,0.60 0.54,0.38 0.48,0.19 0,0.17
+
+    // Front pontoon fender & wheel well cutout (axle at z=1.26)
+    ring z=1.08 0,0.75 0.23,0.74 0.45,0.70 0.66,0.76 0.82,0.79 0.86,0.71 0.53,0.69 0.51,0.44 0.45,0.20 0,0.18
+    ring z=1.26 0,0.72 0.22,0.71 0.45,0.68 0.67,0.77 0.83,0.80 0.86,0.72 0.52,0.70 0.50,0.44 0.44,0.20 0,0.18
+    ring z=1.44 0,0.69 0.21,0.68 0.44,0.65 0.66,0.74 0.81,0.76 0.84,0.69 0.53,0.67 0.51,0.42 0.44,0.20 0,0.19
+    ring z=1.62 0,0.65 0.21,0.64 0.43,0.61 0.63,0.68 0.78,0.69 0.81,0.57 0.62,0.48 0.56,0.32 0.44,0.21 0,0.20
+
+    // Sweeping low Italian shark nose & oval mouth lip
+    ring z=1.84 0,0.60 0.20,0.59 0.40,0.56 0.58,0.59 0.70,0.58 0.73,0.48 0.68,0.35 0.58,0.26 0.38,0.23 0,0.22
+    ring z=2.04 crease=1.4 0,0.53 0.17,0.52 0.34,0.50 0.48,0.50 0.56,0.47 0.58,0.39 0.54,0.31 0.44,0.26 0.28,0.25 0,0.24
+    ring z=2.18 crease=2.0 0,0.46 0.13,0.45 0.25,0.44 0.35,0.43 0.41,0.40 0.42,0.35 0.38,0.31 0.30,0.29 0.18,0.28 0,0.28
+  }
+
+  // Twin-hump aerodynamic speedster headrest fairing (subd_loft mirror=x + trailing crease)
+  subd_loft body_paint levels=2 sharp=62 cap=1 mirror=x {
+    ring z=-0.72 crease=1.8 0,0.73 0.12,0.75 0.24,0.92 0.34,0.99 0.45,0.95 0.55,0.82 0.61,0.72 0,0.71
+    ring z=-0.86 0,0.75 0.13,0.77 0.24,0.95 0.34,1.01 0.45,0.97 0.56,0.84 0.62,0.74 0,0.72
+    ring z=-1.10 0,0.75 0.14,0.76 0.25,0.90 0.34,0.95 0.44,0.91 0.54,0.81 0.60,0.74 0,0.73
+    ring z=-1.42 0,0.74 0.14,0.74 0.24,0.82 0.33,0.85 0.42,0.82 0.50,0.76 0.56,0.72 0,0.71
+    ring z=-1.74 crease=1.5 0,0.70 0.12,0.70 0.22,0.73 0.30,0.74 0.38,0.73 0.44,0.70 0.48,0.68 0,0.68
+  }
+
+  // Dark inner wheelhouse liners tucked cleanly inside the fender bays (zero nose protrusion)
+  mirror x {
+    at 0.61 WHEEL_R FRONT_Z rz=90 {
+      band body_trim_dark 0 0 0 0.355 0.22 thickness=0.012 n=36 start=-70 span=140
+    }
+    at 0.63 WHEEL_R REAR_Z rz=90 {
+      band body_trim_dark 0 0 0 0.365 0.24 thickness=0.012 n=36 start=-72 span=144
+    }
+  }
+
+  // Curved fender arch chrome eyebrow accent collars (partial-arc band start=/span=)
+  mirror x {
+    at 0.840 (WHEEL_R + 0.012) FRONT_Z rz=90 {
+      band chrome_bright 0 0 0 0.372 0.018 thickness=0.010 n=40 start=-66 span=132
+    }
+    at 0.865 (WHEEL_R + 0.016) REAR_Z rz=90 {
+      band chrome_bright 0 0 0 0.382 0.018 thickness=0.010 n=40 start=-66 span=132
+    }
+    // Side fender heat-extraction vent louver recess + chrome strakes behind front wheel
+    at 0.798 0.56 0.72 ry=8 {
+      box body_trim_dark 0 0 0 0.024 0.108 0.25 bevel=0.005
+      for i 0..2 {
+        box chrome_bright 0.012 (-0.030 + i * 0.030) 0 0.010 0.007 0.24 bevel=0.002
+      }
+    }
+  }
+
+  // Vintage chrome bullet racing mirror on driver-side front fender
+  at -0.74 0.765 0.70 ry=-8 {
+    rod chrome_bright 0 0 0 0 0.055 -0.02 0.008 0.006
+    at 0 0.072 -0.02 rx=-90 {
+      lathe chrome_bright 0.002,0.068 0.028,0.048 0.042,0.015 0.044,-0.025 0.038,-0.048 n=24
+      disc glass_inner_frame 0 -0.048 0 0.036 h=0.004 n=24
+    }
+  }
+
+  // Front oval radiator grille recess, partial-arc chrome surround collars & chrome egg-crate bars
+  group front_grille 0 0.368 2.172 {
+    // Deep matte-black oval intake cavity backing the grille slats cleanly
+    at 0 0 -0.018 sx=1.58 sy=0.60 sz=0.45 {
+      cyl body_trim_dark 0 0 0 0.232 0.12 rx=90 n=36
+    }
+    // Curved chrome grille surround collar using partial-arc bands (upper & lower oval lips)
+    at 0 0.006 0.014 sx=1.62 sy=0.62 {
+      band chrome_bright 0 0 0 0.234 0.036 thickness=0.013 rx=90 n=48 start=0 span=180
+      band chrome_bright 0 0 0 0.234 0.036 thickness=0.013 rx=90 n=48 start=180 span=180
+    }
+    // Delicate horizontal & vertical chrome egg-crate slats
+    for i -2..2 {
+      let gy = i * 0.025
+      let gw = 0.65 * sqrt(max(0.10, 1.0 - (gy / 0.135) * (gy / 0.135)))
+      box chrome_bright 0 gy 0.012 gw 0.0055 0.022 bevel=0.0015
+    }
+    for j -5..5 {
+      let gx = j * 0.062
+      let gh = 0.21 * sqrt(max(0.10, 1.0 - (gx / 0.36) * (gx / 0.36)))
+      box chrome_bright gx 0 0.006 0.0055 gh 0.020 bevel=0.0015
+    }
+    // Sleek split Italian chrome front corner bumperettes
+    mirror x {
+      at 0.43 -0.015 -0.06 ry=26 {
+        band chrome_bright 0 0 0 0.16 0.034 thickness=0.014 n=28 start=-35 span=85
+        box chrome_bright 0.12 0.008 0.075 0.022 0.072 0.038 bevel=0.007
+      }
+    }
+  }
+
+  // Nose cloisonne emblem disc right above the grille
+  at 0 0.542 2.015 rx=22 {
+    disc chrome_bright 0 0 0 0.042 h=0.008 n=32
+    disc mat_badge 0 0.0045 0 0.036 h=0.003 n=32
+  }
+
+  // Hood power-bulge carburetor air scoop cleanly embedded into hood slope (rx=+9 tilts nose down)
+  at 0 0.722 1.06 rx=9 {
+    subd_loft body_paint levels=2 sharp=65 cap=1 mirror=x {
+      ring z=-0.42 0,0.015 0.17,0.012 0.20,-0.015 0,-0.015
+      ring z=-0.16 0,0.052 0.16,0.042 0.19,-0.015 0,-0.015
+      ring z=0.14  0,0.070 0.14,0.056 0.18,-0.012 0,-0.012
+      ring z=0.22 crease=2.0 0,0.072 0.13,0.058 0.17,-0.010 0,-0.010
+    }
+    box body_trim_dark 0 0.032 0.212 0.23 0.040 0.025 bevel=0.004
+    at 0 0.024 0.224 sx=1.55 sy=0.55 {
+      band chrome_bright 0 0 0 0.084 0.014 thickness=0.006 rx=90 n=28 start=10 span=160
+    }
+  }
+
+  // Faired front headlight pods (recessed chrome parabolic bucket + warm glowing bulb + low-profile clear cover)
+  mirror x {
+    group headlight_pod 0.54 0.545 1.855 ry=14 rx=20 {
+      // Partial-arc hooded chrome bezel collar
+      band chrome_bright 0 0 0.012 0.098 0.036 thickness=0.009 rx=90 n=36 start=-20 span=220
+      // Deep dark bezel liner + chrome parabolic reflector dish
+      cyl body_trim_dark 0 0 -0.026 0.092 0.032 rx=90 n=28
+      at 0 0 -0.032 rx=90 {
+        lathe chrome_bright 0.012,0.0 0.048,0.008 0.082,0.028 0.090,0.044 n=28
+      }
+      ball headlight_bulb 0 0 -0.014 0.020
+      // Sleek clear faired glass lens cover
+      ball headlight_lens 0 0 0.012 0.092 0.092 0.024 n=28
+    }
+  }
+
+  // Rear fascia details: classic twin round ruby taillights, split chrome bumperettes & Monza fuel cap
+  mirror x {
+    at 0.44 0.505 -2.025 rx=90 {
+      band chrome_bright 0 0 0 0.056 0.026 thickness=0.008 n=28
+      cyl taillight_ruby 0 0.004 0 0.048 0.022 n=28
+      ball taillight_ruby 0 0.014 0 0.046 0.016 0.046 n=24
+    }
+    at 0.31 0.515 -2.035 rx=90 {
+      band chrome_bright 0 0 0 0.042 0.022 thickness=0.007 n=28
+      cyl taillight_ruby 0 0.004 0 0.035 0.018 n=24
+    }
+    at 0.44 0.35 -2.02 ry=-18 {
+      band chrome_bright 0 0 0 0.14 0.034 thickness=0.014 n=24 start=130 span=95
+    }
+  }
+  // Quick-release Monza chrome fuel filler cap on left rear deck
+  at -0.58 0.775 -1.48 rz=14 {
+    cyl chrome_bright 0 0 0 0.046 0.022 n=28
+    band chrome_bright 0 0.012 0 0.050 0.014 thickness=0.006 n=28
+    box chrome_bright 0 0.022 -0.015 0.024 0.012 0.068 bevel=0.004
+  }
+}
+
+// --- 4B. Wraparound Curved Windscreen (surface thickness= back_mat=) ---
+def windscreen {
+  // Sweeping raked 1960s barchetta wraparound smoked laminated glass canopy
+  // Thin 0.4 mm laminated offset keeps dual-material front/back shading crisp & clean
+  surface glass_tint 28 6 (0.71*sin((u-0.5)*140.0)) (0.725+0.345*v-0.055*pow((u-0.5)*2.0,2)*(0.4+0.6*v)) (0.455-0.255*v-0.35*(1.0-cos((u-0.5)*140.0))) thickness=0.0004 back_mat=glass_inner_frame
+
+  // Tapered chrome windscreen upper header rail & side A-pillar posts matching exact surface boundary
+  tube chrome_bright 0.011 -0.667,0.703,0.225:0.013 -0.667,1.015,-0.030:0.011 -0.455,1.055,0.124:0.010 0.0,1.070,0.200:0.0095 0.455,1.055,0.124:0.010 0.667,1.015,-0.030:0.011 0.667,0.703,0.225:0.013 n=14
+
+  // Lower cowl chrome windscreen moulding
+  tube chrome_bright 0.010 -0.667,0.703,0.225:0.010 -0.455,0.718,0.380:0.009 0.0,0.725,0.455:0.009 0.455,0.718,0.380:0.009 0.667,0.703,0.225:0.010 n=12
+
+  // Twin delicate chrome windscreen wiper arms resting cleanly along cowl base
+  rod chrome_bright -0.26 0.745 0.455 -0.52 0.752 0.365 0.0032
+  rod chrome_bright  0.14 0.748 0.465 -0.14 0.765 0.455 0.0032
+
+  // Center chrome rearview mirror on dashboard stalk
+  rod chrome_bright 0 0.76 0.30 0 0.90 0.25 0.0065 0.005
+  at 0 0.91 0.24 rx=-12 {
+    box chrome_bright 0 0 0 0.145 0.042 0.020 bevel=0.009
+    box glass_inner_frame 0 0 -0.010 0.132 0.032 0.004 bevel=0.002
+  }
+}
+
+// --- 4C. Contoured Leather Bucket Seat (subd_loft mirror=x + crease=) ---
+def bucket_seat {
+  subd_loft leather_tan levels=2 sharp=62 cap=1 mirror=x {
+    ring z=0.30 crease=1.2 0,0.11 0.12,0.115 0.21,0.145 0.235,0.12 0.22,0.04 0.15,0.02 0,0.02
+    ring z=0.14 0,0.085 0.13,0.095 0.225,0.165 0.255,0.13 0.235,0.03 0.16,0.015 0,0.015
+    ring z=-0.04 crease=1.4 0,0.095 0.13,0.105 0.235,0.215 0.265,0.18 0.24,0.04 0.16,0.02 0,0.02
+    ring z=-0.16 0,0.24 0.12,0.25 0.23,0.34 0.26,0.30 0.235,0.16 0.16,0.11 0,0.10
+    ring z=-0.27 0,0.42 0.12,0.43 0.225,0.50 0.25,0.46 0.22,0.34 0.15,0.30 0,0.29
+    ring z=-0.36 crease=1.0 0,0.58 0.11,0.59 0.19,0.62 0.21,0.58 0.18,0.49 0.13,0.46 0,0.45
+    ring z=-0.42 0,0.68 0.08,0.68 0.13,0.67 0.14,0.63 0.12,0.57 0.08,0.55 0,0.54
+  }
+  mirror x {
+    box brushed_alu 0.16 0.008 0.02 0.026 0.018 0.44 bevel=0.003
+  }
+}
+
+// --- 4D. Reusable Gauge Pod (supports `paint chrome_bright -> brushed_alu`) ---
+def gauge_pod r=0.056 dial=mat_tacho {
+  // Crisp recessed bezel ring + high-gloss clearcoated dial disc (no hazy double-glass disc)
+  band chrome_bright 0 0.008 0 r 0.020 thickness=0.0055 n=40
+  disc dial 0 0.004 0 (r - 0.004) h=0.004 n=40
+}
+
+// --- 4E. Cockpit Dashboard, Nardi Steering Wheel, Gated Shifter & Roll Hoops ---
+def cockpit_interior {
+  // Dark carpet floorpan & stitched leather center transmission tunnel
+  box leather_dark 0 0.225 -0.18 1.24 0.022 1.04 bevel=0.006
+  subd_loft leather_tan levels=2 sharp=62 cap=1 mirror=x {
+    ring z=-0.68 0,0.42 0.09,0.40 0.13,0.26 0.14,0.22 0,0.22
+    ring z=-0.20 0,0.40 0.09,0.38 0.13,0.25 0.14,0.22 0,0.22
+    ring z=0.22  0,0.43 0.10,0.41 0.14,0.26 0.15,0.22 0,0.22
+    ring z=0.40  0,0.50 0.11,0.47 0.15,0.28 0.16,0.22 0,0.22
+  }
+
+  // Sculpted leather-wrapped inner door cards
+  mirror x {
+    box leather_tan 0.635 0.46 -0.18 0.045 0.36 0.96 bevel=0.015
+    box leather_dark 0.625 0.57 -0.18 0.055 0.08 0.94 bevel=0.020
+    rod chrome_bright 0.595 0.48 -0.02 0.595 0.48 0.16 0.009
+  }
+
+  // Sculpted dashboard cowl, brushed aluminum fascia (via `paint`) & walnut trim bar
+  group dashboard 0 0.66 0.34 {
+    // Upper padded dark leather dash brow raised cleanly above all gauge bezels
+    subd_loft leather_dark levels=2 sharp=64 cap=1 mirror=x {
+      ring z=0.12 0,0.14 0.32,0.145 0.58,0.12 0.65,0.06 0.64,0.02 0,0.04
+      ring z=0.02 0,0.145 0.34,0.165 0.58,0.125 0.64,0.065 0.63,0.03 0,0.045
+      ring z=-0.065 crease=1.2 0,0.125 0.34,0.155 0.56,0.11 0.62,0.06 0.60,0.04 0,0.05
+    }
+    // Lower dashboard face remapped from chrome_bright -> brushed_alu using `paint`
+    paint chrome_bright -> brushed_alu {
+      box chrome_bright 0 -0.028 -0.042 1.24 0.175 0.036 bevel=0.008
+      box chrome_bright -0.34 0.018 -0.060 0.39 0.155 0.022 bevel=0.006
+    }
+    // Warm varnished walnut wood lower dash inlay strip
+    box walnut_wood 0 -0.088 -0.060 1.20 0.042 0.016 bevel=0.004
+
+    // Primary Driver Tachometer & Speedometer (facing driver -Z, tilted 10 deg upward, 100% unobstructed)
+    group driver_gauges -0.34 0.018 -0.076 {
+      // Tachometer (left)
+      at -0.086 0.002 0 ry=180 {
+        at 0 0 0 rx=80 {
+          gauge_pod r=0.066 dial=mat_tacho
+        }
+      }
+      // Speedometer (right)
+      at 0.086 0.002 0 ry=180 {
+        at 0 0 0 rx=80 {
+          gauge_pod r=0.066 dial=mat_speedo
+        }
+      }
+    }
+
+    // Three central auxiliary gauges with brushed aluminum bezels via `paint chrome_bright -> brushed_alu`
+    paint chrome_bright -> brushed_alu {
+      for j -1..1 {
+        at (j * 0.082) 0.002 -0.066 ry=180 {
+          at 0 0 0 rx=80 {
+            gauge_pod r=0.035 dial=mat_aux
+          }
+        }
+      }
+    }
+
+    // Chrome toggle switches along lower center console
+    for j -2..2 {
+      at (j * 0.034) -0.068 -0.070 rx=90 {
+        cyl chrome_bright 0 0 0 0.007 0.012 n=12
+        rod chrome_bright 0 0.005 0 0 0.022 0.004 0.0025 0.0035
+      }
+    }
+
+    // Passenger grab bar
+    tube chrome_bright 0.009 0.22,-0.02,-0.065 0.24,-0.02,-0.125 0.46,-0.02,-0.125 0.48,-0.02,-0.065 n=12
+  }
+
+  // Steering Column Shaft (extends forward through firewall to front rack — clear in cutaway!)
+  group steering_assembly {
+    rod chassis_steel -0.34 0.65 0.14 -0.34 0.36 1.18 0.020 0.016
+    rod chrome_bright -0.34 0.665 0.09 -0.34 0.62 0.26 0.030 0.034
+
+    // Animated Nardi wood-rimmed 3-spoke steering wheel driven by `steer_ang(t)` via `joint ... local=1`
+    at -0.34 0.675 0.04 rx=-16 {
+      joint steering_wheel 0 0 0 0 0 1 (steer_ang(t) * 5.0) local=1 {
+        ring walnut_wood 0 0 0 0.182 0.0155 rx=90 n=48
+        ring chrome_bright 0 0 0 0.166 0.0038 rx=90 n=40
+        paint chrome_bright -> brushed_alu {
+          radial 3 r=0 start=-30 span=360 axis=z face=1 {
+            box chrome_bright 0.088 0 0.012 0.142 0.026 0.006 bevel=0.002 ry=-8
+            cyl body_trim_dark 0.065 0 0.010 0.0068 0.008 rx=90 n=12
+            cyl body_trim_dark 0.105 0 0.016 0.0068 0.008 rx=90 n=12
+          }
+        }
+        cyl chrome_bright 0 0 0.022 0.043 0.038 rx=90 n=28
+        at 0 0 0.001 ry=180 {
+          at 0 0 0 rx=90 {
+            disc mat_badge 0 0 0 0.030 h=0.004 n=28
+          }
+        }
+      }
+    }
+  }
+
+  // Iconic open chrome H-gate shifter & handbrake on center tunnel
+  group shift_gate 0 0.425 0.05 {
+    box chrome_bright 0 0.006 0 0.096 0.012 0.135 bevel=0.003
+    box body_trim_dark -0.024 0.011 0 0.009 0.006 0.092
+    box body_trim_dark  0.000 0.011 0 0.009 0.006 0.092
+    box body_trim_dark  0.024 0.011 0 0.009 0.006 0.092
+    box body_trim_dark  0.000 0.011 0 0.062 0.006 0.010
+    rod chrome_bright 0 0.005 0 -0.015 0.185 -0.032 0.0065 0.0055
+    ball ivory_knob -0.016 0.205 -0.036 0.024 n=24
+    rod chrome_bright 0.085 0.01 -0.18 0.085 0.075 -0.01 0.009 0.011
+    cyl leather_dark 0.085 0.075 -0.01 0.013 0.085 rx=72 n=16
+  }
+
+  // Drilled aluminum foot pedals in driver footwell (visible in cutaway!)
+  group pedal_box -0.34 0.30 0.40 {
+    for j -1..1 {
+      rod chassis_steel (j * 0.078) 0.16 0.02 (j * 0.078) 0.02 -0.02 0.007
+      box brushed_alu (j * 0.078) 0.015 -0.028 0.044 0.078 0.008 bevel=0.002 rx=18
+    }
+  }
+
+  // Twin contoured leather bucket seats
+  group seat_driver -0.34 0.24 -0.18 {
+    bucket_seat
+  }
+  group seat_passenger 0.34 0.24 -0.18 {
+    bucket_seat
+  }
+
+  // Twin tapered chrome roll hoops behind seats with rear diagonal braces
+  mirror x {
+    tube chrome_bright 0.022 0.16,0.70,-0.68:0.024 0.17,0.97,-0.69:0.021 0.24,1.08,-0.71:0.020 0.34,1.11,-0.72:0.019 0.44,1.08,-0.71:0.020 0.51,0.97,-0.69:0.021 0.52,0.70,-0.68:0.024 n=16
+    tube chrome_bright 0.016 0.34,1.09,-0.72:0.016 0.34,0.94,-0.92:0.017 0.34,0.78,-1.14:0.019 n=12
+  }
+}
+
+// --- 4F. Tubular Spaceframe Chassis, 3.3L Colombo V12 & Rear Endurance Fuel Tank ---
+def chassis_and_v12 {
+  mirror x {
+    rod chassis_steel 0.32 0.21 -1.65 0.32 0.21 1.75 0.026
+    rod chassis_steel 0.32 0.34 0.45 0.32 0.36 1.70 0.020
+    rod chassis_steel 0.32 0.21 0.45 0.32 0.36 1.05 0.017
+    rod chassis_steel 0.32 0.36 1.05 0.32 0.21 1.65 0.017
+    // Front double-wishbone suspension arms & coilover damper
+    rod chassis_steel 0.32 0.24 FRONT_Z 0.62 0.26 FRONT_Z 0.013
+    rod chassis_steel 0.32 0.41 FRONT_Z 0.60 0.40 FRONT_Z 0.012
+    rod brushed_alu 0.38 0.56 FRONT_Z 0.58 0.27 FRONT_Z 0.020
+    // Rear suspension wishbones & axle half-shaft
+    rod chassis_steel 0.20 WHEEL_R REAR_Z 0.64 WHEEL_R REAR_Z 0.020
+    rod chassis_steel 0.34 0.22 REAR_Z 0.62 0.24 REAR_Z 0.014
+  }
+  rod chassis_steel -0.34 0.21 FRONT_Z 0.34 0.21 FRONT_Z 0.026
+  rod chassis_steel -0.34 0.21 REAR_Z 0.34 0.21 REAR_Z 0.026
+  box chassis_steel 0 0.44 0.46 1.18 0.48 0.026 bevel=0.005
+
+  // Rear differential pumpkin & strapped aluminum endurance racing fuel cell (visible in cutaway!)
+  ball chassis_steel 0 WHEEL_R REAR_Z 0.13 0.12 0.14 n=20
+  group fuel_tank 0 0.48 -1.58 {
+    box brushed_alu 0 0 0 0.88 0.26 0.42 bevel=0.035
+    mirror x {
+      box leather_tan 0.26 0 0 0.035 0.275 0.435 bevel=0.005
+    }
+  }
+
+  // 3.3L 60-degree Colombo V12 Engine under the long hood
+  group v12_engine 0 0.38 1.08 {
+    box brushed_alu 0 0.0 0 0.28 0.22 0.72 bevel=0.025
+    box chassis_steel 0 -0.14 0 0.24 0.08 0.64 bevel=0.012
+    mirror x {
+      at 0.14 0.12 0 rz=-30 {
+        box brushed_alu 0 0 0 0.14 0.16 0.68 bevel=0.015
+        box engine_crackle 0 0.10 0 0.13 0.055 0.66 bevel=0.014
+      }
+      // 6 Weber carburetor intake trumpets per bank
+      for i 0..5 {
+        let tz = -0.25 + i * 0.10
+        at 0.075 0.22 tz rz=-10 {
+          lathe chrome_bright 0.018,0.0 0.018,0.075 0.024,0.105 0.030,0.118 n=18
+        }
+      }
+    }
+    // Transmission bellhousing & low driveshaft routed cleanly inside the center tunnel (local y=-0.09 => car y=0.29)
+    cyl brushed_alu 0 -0.04 -0.50 0.125 0.36 rx=90 n=20
+    rod chassis_steel 0 -0.09 -0.66 0 -0.05 -2.28 0.028
+    // Aluminum cross-flow radiator behind oval nose grille
+    box brushed_alu 0 0.00 0.78 0.58 0.26 0.065 bevel=0.010
+  }
+}
+
+// --- 4G. Sweeping Side-Exit Chrome Exhaust Headers (tapered tube splines) ---
+def exhaust_system {
+  mirror x {
+    // 3 primary header runners emerging from the side fender cove into a bold tapered megaphone side-pipe
+    tube exhaust_heat 0.021 0.58,0.33,0.82:0.018 0.77,0.32,0.74:0.020 0.85,0.25,0.56:0.022 0.855,0.215,0.34:0.024 n=14
+    tube exhaust_heat 0.021 0.58,0.30,0.70:0.018 0.78,0.28,0.62:0.020 0.86,0.235,0.44:0.022 0.855,0.215,0.30:0.024 n=14
+    tube exhaust_heat 0.021 0.58,0.27,0.58:0.018 0.79,0.245,0.50:0.020 0.855,0.215,0.36:0.022 0.855,0.215,0.24:0.024 n=14
+    // Main collector & sweeping tapered chrome side-pipe with megaphone flare exiting before rear wheel
+    tube chrome_bright 0.034 0.855,0.215,0.36:0.029 0.862,0.205,0.12:0.033 0.858,0.202,-0.25:0.035 0.855,0.202,-0.58:0.037 0.885,0.208,-0.74:0.043 0.915,0.212,-0.80:0.047 n=20
+    at 0.917 0.213 -0.802 rx=90 ry=-16 {
+      cyl body_trim_dark 0 0 0 0.037 0.03 n=20
+    }
+    // Partial-arc brushed-aluminum heat shield collar remapped via `paint`
+    paint chrome_bright -> brushed_alu {
+      at 0.862 0.204 -0.18 rx=90 {
+        band chrome_bright 0 0 0 0.045 0.56 thickness=0.005 n=24 start=-65 span=155
+      }
+    }
+  }
+}
+
+// --- 4H. Brake Caliper Unit (uses `caliper_gold`, remapped via `paint` at assembly) ---
+def brake_caliper_unit side=1 {
+  at (side * -0.020) 0.055 -0.115 rx=-24 {
+    box caliper_gold 0 0 0 0.058 0.095 0.068 bevel=0.012
+    box chrome_bright (side * 0.026) 0.025 0 0.010 0.012 0.046 bevel=0.002
+    box chrome_bright (side * 0.026) -0.025 0 0.010 0.012 0.046 bevel=0.002
+  }
+}
+
+// --- 4I. Precision Multi-Piece Borrani Wire-Spoke Wheel + Ventilated Rotor + Knock-Off Spinner ---
+def wire_wheel tire_w=0.22 side=1 {
+  let hw = tire_w * 0.5
+  let rim_w = tire_w * 0.82
+  let rot_z = choose(side > 0, -90, 90)
+
+  at 0 0 0 rz=rot_z {
+    // 1. Sculpted rubber tire profile (outer radius exactly WHEEL_R = 0.33 m!)
+    lathe rubber_tire (RIM_R-0.004),(-hw*0.84) (RIM_R+0.022),(-hw*0.98) (WHEEL_R-0.048),(-hw) (WHEEL_R-0.012),(-hw*0.94) WHEEL_R,(-hw*0.72) WHEEL_R,(hw*0.72) (WHEEL_R-0.012),(hw*0.94) (WHEEL_R-0.048),hw (RIM_R+0.022),(hw*0.98) (RIM_R-0.004),(hw*0.84) n=48 sharp=45
+
+    // Subtle vintage silver sidewall pinstripe
+    ring brushed_alu 0 (hw * 0.96) 0 (RIM_R + 0.038) 0.0032 n=48
+
+    // 2. Multi-piece alloy rim barrels (`band`)
+    band chrome_bright 0 0 0 RIM_R rim_w thickness=0.014 n=48
+    band chrome_bright 0 (rim_w * 0.44) 0 (RIM_R + 0.006) 0.022 thickness=0.012 n=48
+    band brushed_alu 0 (-rim_w * 0.08) 0 (RIM_R - 0.022) (rim_w * 0.72) thickness=0.012 n=44
+
+    // 3. Ventilated annular steel brake rotor (`disc inner_r=`)
+    disc brake_rotor 0 -0.022 0 0.162 inner_r=0.068 h=0.022 n=48
+    cyl chassis_steel 0 -0.016 0 0.072 0.042 n=28
+
+    // 4. Double-crossed radial wire spokes (`radial 24` outer lace + `radial 24` inner lace)
+    radial 24 r=0 start=0 span=360 axis=y face=0 {
+      let a0 = a
+      let a1 = a + 36
+      let a2 = a - 36
+      rod chrome_bright (0.056*cos(a0)) 0.048 (0.056*sin(a0)) ((RIM_R-0.012)*cos(a1)) 0.052 ((RIM_R-0.012)*sin(a1)) 0.0026
+      rod chrome_bright (0.062*cos(a0+7.5)) -0.008 (0.062*sin(a0+7.5)) ((RIM_R-0.018)*cos(a2+7.5)) -0.032 ((RIM_R-0.018)*sin(a2+7.5)) 0.0026
+    }
+
+    // 5. Splined chrome center hub & iconic 3-eared knock-off spinner
+    lathe chrome_bright 0.064,-0.02 0.060,0.035 0.050,0.068 0.038,0.095 0.026,0.112 0.002,0.118 n=28
+    radial 3 r=0 start=15 span=360 axis=y face=1 {
+      box chrome_bright 0.046 0.098 0 0.072 0.016 0.018 bevel=0.005 rz=10
+    }
+    disc mat_badge 0 0.119 0 0.020 h=0.003 n=20
+  }
+}
+
+// --- 4J. Rotating Showroom Turntable Plinth (disc + band LED accent ring) ---
+def showroom_plinth {
+  // Single clean solid obsidian turntable slab (y = 0.000..0.140 = PLINTH_H) for crisp section cuts
+  disc plinth_slate 0 0.070 0 PLINTH_R h=0.140 n=96
+  // Subtle recessed brushed-aluminum deck inlay ring flush at y = 0.140
+  disc brushed_alu 0 0.1398 0 (PLINTH_R - 0.08) inner_r=(PLINTH_R - 0.115) h=0.002 n=96
+  // Glowing warm champagne-amber architectural LED accent ring wrapping plinth reveal
+  band plinth_led 0 0.084 0 (PLINTH_R + 0.006) 0.018 thickness=0.012 n=96
+  // Chamfered outer brushed-aluminum rim collar below LED ring
+  band brushed_alu 0 0.038 0 (PLINTH_R + 0.018) 0.076 thickness=0.022 n=96
+}
+
+// --- 4K. Showroom Spec Placard Stand (rectangular tex 512x192) ---
+def spec_stand {
+  disc brushed_alu 0 0.010 0 0.19 h=0.020 n=36
+  rod brushed_alu 0 0.018 -0.015 0 0.54 0.035 0.016 0.014
+  at 0 0.56 0.045 rx=-34 {
+    box brushed_alu 0 0 -0.012 0.68 0.262 0.020 bevel=0.005
+    decal mat_placard 0 0 0.002 0.655 0.246
+  }
+}
+
+// ============================================================================
+// 5. MAIN SHOWROOM SCENE WITH 4D TIMELINE & STUDIO CYCLORAMA (`bounds=0`)
+// ============================================================================
+scene grand_tourer_showroom {
+  timeline duration=8 fps=24 loop=1
+
+  // Dramatic museum automotive studio lighting: deep charcoal cyclorama + crisp softboxes
+  sky #0e1118 0.18 0.0 studio=1
+  sun #fff4e4 1.65 0.42 0.84 0.34
+  light #fff2e0  2.8 3.6  3.5 1.5 13.5 shadow=1
+  light #b8d4ff -3.6 2.6 -2.8 1.8  9.0 shadow=0
+  light #ffe8cc  0.0 4.0  0.5 2.0 11.0 shadow=0
+  light #ffb870 -2.4 1.1  2.6 0.9  3.5 shadow=0
+
+  // Hero 3/4 showroom camera framing entire nose-to-tail car, glowing plinth & spec placard cleanly
+  camera 4.72 1.66 4.90 0.08 0.54 0.34 34
+
+  // Seamless studio cyclorama floor excluded from auto-framing bounds
+  group studio_backdrop bounds=0 {
+    disc studio_cyc 0 -0.01 0 22.0 h=0.02 n=72
+  }
+
+  // Showroom specification placard positioned cleanly beside plinth (clear of car silhouette!)
+  group spec_placard_stand 2.40 0.0 2.05 ry=38 {
+    spec_stand
+  }
+
+  // Rotating showroom turntable + sculpted vintage Grand Tourer
+  joint turntable 0 0 0 0 1 0 table_rot(t) local=1 {
+    group plinth {
+      showroom_plinth
+    }
+
+    group car 0 PLINTH_H 0 {
+      group bodywork {
+        bodywork
+      }
+      group windscreen {
+        windscreen
+      }
+      group cockpit {
+        cockpit_interior
+      }
+      group chassis_v12 {
+        chassis_and_v12
+      }
+      group exhaust {
+        exhaust_system
+      }
+
+      // Front-Left Wheel (steers + spins; red brake caliper via `paint`)
+      joint steer_fl (-TRACK_F) WHEEL_R FRONT_Z 0 1 0 steer_ang(t) local=1 {
+        paint caliper_gold -> caliper_rosso {
+          brake_caliper_unit side=-1
+        }
+        joint wheel_fl 0 0 0 1 0 0 wheel_spin(t) local=1 {
+          wire_wheel tire_w=TIRE_W_F side=-1
+        }
+      }
+
+      // Front-Right Wheel (steers + spins; red brake caliper via `paint`)
+      joint steer_fr TRACK_F WHEEL_R FRONT_Z 0 1 0 steer_ang(t) local=1 {
+        paint caliper_gold -> caliper_rosso {
+          brake_caliper_unit side=1
+        }
+        joint wheel_fr 0 0 0 1 0 0 wheel_spin(t) local=1 {
+          wire_wheel tire_w=TIRE_W_F side=1
+        }
+      }
+
+      // Rear-Left Wheel (spins; red brake caliper via `paint`)
+      group rear_left (-TRACK_R) WHEEL_R REAR_Z {
+        paint caliper_gold -> caliper_rosso {
+          brake_caliper_unit side=-1
+        }
+        joint wheel_rl 0 0 0 1 0 0 wheel_spin(t) local=1 {
+          wire_wheel tire_w=TIRE_W_R side=-1
+        }
+      }
+
+      // Rear-Right Wheel (spins; red brake caliper via `paint`)
+      group rear_right TRACK_R WHEEL_R REAR_Z {
+        paint caliper_gold -> caliper_rosso {
+          brake_caliper_unit side=1
+        }
+        joint wheel_rr 0 0 0 1 0 0 wheel_spin(t) local=1 {
+          wire_wheel tire_w=TIRE_W_R side=1
+        }
+      }
+    }
+  }
+}

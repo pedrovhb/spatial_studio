@@ -10,20 +10,23 @@ Spatial Studio is a standalone, deliberately engineered Rust + Python studio bui
 .studio source (tex, mat, def, scene)
    │
    ▼
-studio-lang       Unified parser, unit-aware expression evaluator, incremental editor, WGSL emitter
+studio-lang       Unified parser (with `\` & multiline `(...)`), unit-aware evaluator,
+                  incremental editor, strict-typed NaN-safe WGSL emitter
 studio-canvas2d   Deterministic 2D vector/procedural decal & texture rasterizer (tiny-skia)
-studio-geom       Beveled primitives, Catmull-Clark SubD, SDF smooth CSG + Surface Nets,
-                  arbitrary-profile loft/sweep, cloth drape (XPBD), Poisson scatter,
-                  parallel vertex AO/curvature baking, 32-byte GPU SAH BVH
+studio-geom       Beveled primitives, Catmull-Clark SubD & creased lofts, SDF smooth CSG +
+                  Surface Nets, elliptical tapered tubes, cloth drape (XPBD), Poisson scatter,
+                  parallel vertex AO/curvature baking, 32-byte GPU SAH BVH with UVs
    │
    ▼
-studio-ir         Content-addressed blake3 incremental DAG compiler, 4D time (t) evaluator,
-                  and exact BVH SpaceIndex (measure, support/overlap rays, pixel ray pick)
+studio-ir         Content-addressed blake3 incremental DAG + scatter cache, 4D time (t)
+                  evaluator, and exact BVH SpaceIndex (measure, support/overlap, ray pick)
    │
    ├──▶ studio-render      Native wgpu PBR rasterizer (clearcoat, Fresnel glass, SSS, bump,
-   │                       sun PCF + dual-paraboloid local shadows, GTAO, bloom, AgX,
-   │                       diagnostic G-buffer views, 2x2 turnaround sheets, turntables)
-   ├──▶ studio-pathtrace   Native WGSL compute BVH path tracer + bilateral denoiser + AgX
+   │                       colored emission, GPU vertex deformation + deformed shadows,
+   │                       section-cut pochè shading, sun PCF + local shadows, GTAO, bloom,
+   │                       AgX, diagnostic views, 2x2 sheets, turntables)
+   ├──▶ studio-pathtrace   Progressive WGSL compute BVH path tracer (textured UV sampling,
+   │                       colored emission, bilateral denoiser + AgX)
    ├──▶ studio-export      glTF 2.0 (.glb), OpenUSD (.usda), standalone offline HTML viewer
    ├──▶ studio-cli         `spatial-studio` CLI (`render`, `sheet`, `pathtrace`, `turntable`,
    │                       `play`, `export`, `query`, `bench`)

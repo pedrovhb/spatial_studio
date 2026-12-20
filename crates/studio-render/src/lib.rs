@@ -942,12 +942,21 @@ fn encode_instance(mat: Mat4, mat_id: u32, inst_id: u32) -> GpuInstance {
 
 fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet {
     let mut cases = String::new();
+    let mut deform_cases = String::new();
     for m in materials {
         if !m.wgsl_body.is_empty() {
             cases.push_str(&format!("        case {}u: {{\n{}\n        }}\n", m.id, m.wgsl_body));
         }
+        if !m.deform_wgsl_body.is_empty() {
+            deform_cases.push_str(&format!(
+                "        case {}u: {{\n{}\n        }}\n",
+                m.id, m.deform_wgsl_body
+            ));
+        }
     }
-    let wgsl_src = SHADER_TEMPLATE.replace("// MATERIAL_CASES", &cases);
+    let wgsl_src = SHADER_TEMPLATE
+        .replace("// MATERIAL_CASES", &cases)
+        .replace("// DEFORM_CASES", &deform_cases);
     let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("studio-pbr-wgsl"),
         source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),

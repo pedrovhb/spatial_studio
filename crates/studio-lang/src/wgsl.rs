@@ -197,7 +197,7 @@ pub fn emit_wgsl_expr(
                 }
                 BinOp::Pow => {
                     ensure_f32(lt, rt)?;
-                    Ok((format!("pow(max(0.0,{ls}),{rs})"), WgslType::F32))
+                    Ok((format!("pow(max(1e-6,{ls}),{rs})"), WgslType::F32))
                 }
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     ensure_f32(lt, rt)?;
@@ -462,7 +462,7 @@ fn emit_wgsl_call(
             let a = expect_f32(&args[0], ctx)?;
             let b = expect_f32(&args[1], ctx)?;
             if name == "pow" {
-                Ok((format!("pow(max(0.0,{a}),{b})"), WgslType::F32))
+                Ok((format!("pow(max(1e-6,{a}),{b})"), WgslType::F32))
             } else {
                 Ok((format!("{name}({a},{b})"), WgslType::F32))
             }
