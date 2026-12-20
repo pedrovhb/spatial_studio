@@ -154,7 +154,32 @@ impl SpaceIndex {
     }
 
     pub fn locate(&self, path: &str) -> Result<(String, Vec<usize>)> {
-        let key: String = path
+        let trimmed = path.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok((String::new(), (0..self.paths.len()).collect()));
+        }
+
+        // 1. Glob pattern matching (`*` single-segment/substring wildcard, `**` multi-segment wildcard)
+        if trimmed.contains('*') {
+            let pat_segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+            let indices: Vec<usize> = self
+                .paths
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    let segs: Vec<&str> = p.split('/').collect();
+                    glob_matches_prefix_or_full(&pat_segs, &segs)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if indices.is_empty() {
+                return Err(IrError::Query(format!("unknown path pattern '{path}'")));
+            }
+            return Ok((trimmed.to_string(), indices));
+        }
+
+        // 2. Exact / prefix hierarchical lookup (auto-appending `:1` where index omitted)
+        let key: String = trimmed
             .split('/')
             .filter(|s| !s.is_empty())
             .map(|p| if p.contains(':') { p.to_string() } else { format!("{p}:1") })
@@ -164,13 +189,34 @@ impl SpaceIndex {
             .paths
             .iter()
             .enumerate()
-            .filter(|(_, p)| key.is_empty() || *p == &key || p.starts_with(&format!("{key}/")))
+            .filter(|(_, p)| *p == &key || p.starts_with(&format!("{key}/")))
             .map(|(i, _)| i)
             .collect();
-        if indices.is_empty() {
+        if !indices.is_empty() {
+            return Ok((key, indices));
+        }
+
+        // 3. Fallback: match contiguous segment suffix/subsequence anywhere in the hierarchy
+        //    (e.g. `saturn` matches `orrery_planets:1/saturn_sys:1/saturn:1/...`)
+        let query_segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        let mut matched_prefixes: BTreeSet<String> = BTreeSet::new();
+        let mut fallback_indices: Vec<usize> = Vec::new();
+        for (i, p) in self.paths.iter().enumerate() {
+            let segs: Vec<&str> = p.split('/').collect();
+            if let Some(end_idx) = find_segment_subsequence(&segs, &query_segs) {
+                matched_prefixes.insert(segs[..=end_idx].join("/"));
+                fallback_indices.push(i);
+            }
+        }
+        if fallback_indices.is_empty() {
             return Err(IrError::Query(format!("unknown path '{path}'")));
         }
-        Ok((key, indices))
+        let resolved_key = if matched_prefixes.len() == 1 {
+            matched_prefixes.into_iter().next().unwrap()
+        } else {
+            trimmed.to_string()
+        };
+        Ok((resolved_key, fallback_indices))
     }
 
     pub fn group_bounds(&self, indices: &[usize]) -> Aabb {
@@ -194,7 +240,13 @@ impl SpaceIndex {
 
         let mut children: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for &i in &own {
-            let tail = self.paths[i][key.len()..].trim_start_matches('/');
+            let tail = if key.is_empty() {
+                self.paths[i].as_str()
+            } else if let Some(rest) = self.paths[i].strip_prefix(&key) {
+                rest.trim_start_matches('/')
+            } else {
+                self.paths[i].as_str()
+            };
             if let Some(first) = tail.split('/').next() {
                 if !first.is_empty() {
                     children.entry(first.to_string()).or_default().push(i);
@@ -285,7 +337,7 @@ impl SpaceIndex {
     pub fn pick(
         &self,
         view: View,
-        cuts: Vec3,
+        cuts: (Vec3, Vec3),
         px: f32,
         py: f32,
         width: u32,
@@ -339,6 +391,86 @@ impl SpaceIndex {
         let info = self.measure(&key)?;
         Ok((view, info))
     }
+}
+
+fn seg_matches(pat: &str, seg: &str) -> bool {
+    if pat == "*" {
+        return true;
+    }
+    if pat.contains('*') {
+        return wildcard_match(pat, seg);
+    }
+    if pat.contains(':') {
+        seg == pat
+    } else {
+        seg == pat || seg.starts_with(&format!("{pat}:"))
+    }
+}
+
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_matches_prefix_or_full(pat: &[&str], segs: &[&str]) -> bool {
+    fn rec(pat: &[&str], segs: &[&str]) -> bool {
+        if pat.is_empty() {
+            // Matching a prefix of a hierarchy path selects the whole subtree
+            return true;
+        }
+        if pat[0] == "**" {
+            if rec(&pat[1..], segs) {
+                return true;
+            }
+            if !segs.is_empty() && rec(pat, &segs[1..]) {
+                return true;
+            }
+            return false;
+        }
+        if segs.is_empty() {
+            return false;
+        }
+        seg_matches(pat[0], segs[0]) && rec(&pat[1..], &segs[1..])
+    }
+    rec(pat, segs)
+}
+
+fn find_segment_subsequence(segs: &[&str], query: &[&str]) -> Option<usize> {
+    if query.is_empty() || query.len() > segs.len() {
+        return None;
+    }
+    for start in 0..=(segs.len() - query.len()) {
+        if query
+            .iter()
+            .enumerate()
+            .all(|(k, q)| seg_matches(q, segs[start + k]))
+        {
+            return Some(start + query.len() - 1);
+        }
+    }
+    None
 }
 
 fn fmt_vec3(v: Vec3) -> String {

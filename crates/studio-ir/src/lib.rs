@@ -90,6 +90,7 @@ pub struct InstanceIr {
     pub material_id: u32,
     pub path: String,
     pub world_bounds: Aabb,
+    pub include_in_bounds: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

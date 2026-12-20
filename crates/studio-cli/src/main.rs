@@ -200,7 +200,7 @@ fn main() -> Result<()> {
             let world = compiler.compile(&project, &scr, time)?;
             let mut renderer = WgpuRenderer::new(width, height)?;
             let view = resolve_view(&world, az, el, ortho);
-            let (img, gpu_ms) = renderer.render(&world, view, Vec3::splat(1.0e6), rmode)?;
+            let (img, gpu_ms) = renderer.render(&world, view, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), rmode)?;
             if let Some(p) = out.parent() {
                 if !p.as_os_str().is_empty() {
                     std::fs::create_dir_all(p)?;
@@ -236,7 +236,7 @@ fn main() -> Result<()> {
             let mut compiler = SceneCompiler::new();
             let world = compiler.compile(&project, &scr, time)?;
             let mut renderer = WgpuRenderer::new(size, size)?;
-            let (img, gpu_ms) = renderer.render_sheet(&world, Vec3::splat(1.0e6), rmode)?;
+            let (img, gpu_ms) = renderer.render_sheet(&world, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), rmode)?;
             if let Some(p) = out.parent() {
                 if !p.as_os_str().is_empty() {
                     std::fs::create_dir_all(p)?;
@@ -308,7 +308,7 @@ fn main() -> Result<()> {
             let mut renderer = WgpuRenderer::new(size, size)?;
             std::fs::create_dir_all(&out_dir)?;
             let (imgs, ms) =
-                renderer.render_turntable(&world, frames, el, Vec3::splat(1.0e6), rmode)?;
+                renderer.render_turntable(&world, frames, el, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), rmode)?;
             for (i, img) in imgs.iter().enumerate() {
                 img.save(out_dir.join(format!("frame_{i:03}.png")))?;
             }
@@ -348,7 +348,7 @@ fn main() -> Result<()> {
                 let t = t0 + (end_t - t0) * frac;
                 let w = compiler.compile(&project, &scr, t)?;
                 let view = resolve_view(&w, None, None, false);
-                let (img, _) = renderer.render(&w, view, Vec3::splat(1.0e6), rmode)?;
+                let (img, _) = renderer.render(&w, view, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), rmode)?;
                 img.save(out_dir.join(format!("t_{i:03}_{:.3}s.png", t)))?;
             }
             println!(
@@ -422,8 +422,8 @@ fn main() -> Result<()> {
             let warm_t = compiler.compile(&project, &scr, 1.25)?;
             let mut renderer = WgpuRenderer::new(size, size)?;
             let view = resolve_view(&cold, None, None, false);
-            let (_, gpu_cold_ms) = renderer.render(&cold, view, Vec3::splat(1.0e6), RenderMode::Lit)?;
-            let (_, gpu_warm_ms) = renderer.render(&warm_same, view, Vec3::splat(1.0e6), RenderMode::Lit)?;
+            let (_, gpu_cold_ms) = renderer.render(&cold, view, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), RenderMode::Lit)?;
+            let (_, gpu_warm_ms) = renderer.render(&warm_same, view, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), RenderMode::Lit)?;
             let report = serde_json::json!({
                 "screen": scr,
                 "adapter": renderer.ctx.adapter_name,

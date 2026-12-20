@@ -134,41 +134,22 @@ pub fn emit_wgsl_expr(
             Err(ShaderExprError::UnknownVar(name.clone()))
         }
         Expr::Field(base, field) => {
-            if let Expr::Call(name, args) = base.as_ref() {
-                if name == "voronoi" && args.len() == 3 {
-                    let a0 = expect_f32(&args[0], ctx)?;
-                    let a1 = expect_f32(&args[1], ctx)?;
-                    let a2 = expect_f32(&args[2], ctx)?;
-                    let comp = match field.as_str() {
-                        "dist" => "x",
-                        "edge" => "y",
-                        "cell" => "z",
-                        _ => {
-                            return Err(ShaderExprError::TypeMismatch(format!(
-                                "voronoi has fields .dist, .edge, .cell; got .{field}"
-                            )))
-                        }
-                    };
-                    return Ok((format!("voronoi3({a0},{a1},{a2}).{comp}"), WgslType::F32));
-                }
-            }
-            if let Expr::Ident(var) = base.as_ref() {
-                if ctx.locals.get(var) == Some(&WgslType::Vec3) {
-                    let comp = match field.as_str() {
-                        "x" | "r" | "dist" => "x",
-                        "y" | "g" | "edge" => "y",
-                        "z" | "b" | "cell" => "z",
-                        _ => {
-                            return Err(ShaderExprError::TypeMismatch(format!(
-                                "invalid vec3 field '.{field}'"
-                            )))
-                        }
-                    };
-                    return Ok((format!("l_{var}.{comp}"), WgslType::F32));
-                }
+            let (bs, bt) = emit_wgsl_expr(base, ctx)?;
+            if bt == WgslType::Vec3 {
+                let comp = match field.as_str() {
+                    "x" | "r" | "dist" => "x",
+                    "y" | "g" | "edge" => "y",
+                    "z" | "b" | "cell" => "z",
+                    _ => {
+                        return Err(ShaderExprError::TypeMismatch(format!(
+                            "invalid vec3 field '.{field}'"
+                        )))
+                    }
+                };
+                return Ok((format!("({bs}).{comp}"), WgslType::F32));
             }
             Err(ShaderExprError::TypeMismatch(format!(
-                "unsupported field access '.{field}'"
+                "unsupported field access '.{field}' on scalar f32"
             )))
         }
         Expr::Unary(op, inner) => {
@@ -296,11 +277,46 @@ fn emit_wgsl_call(
         return emit_wgsl_expr(&expanded, &next_ctx);
     }
     match name {
-        "rgb" if args.len() == 3 => {
+        "rgb" | "vec3" if args.len() == 3 => {
             let r = expect_f32(&args[0], ctx)?;
             let g = expect_f32(&args[1], ctx)?;
             let b = expect_f32(&args[2], ctx)?;
             Ok((format!("vec3f({r},{g},{b})"), WgslType::Vec3))
+        }
+        "hsv" if args.len() == 3 => {
+            let h = expect_f32(&args[0], ctx)?;
+            let s = expect_f32(&args[1], ctx)?;
+            let v = expect_f32(&args[2], ctx)?;
+            Ok((format!("hsvToLinearRgb({h},{s},{v})"), WgslType::Vec3))
+        }
+        "luma" if args.len() == 1 => {
+            let v = expect_vec3(&args[0], ctx)?;
+            Ok((format!("luma3({v})"), WgslType::F32))
+        }
+        "dot" if args.len() == 2 => {
+            let a = expect_vec3(&args[0], ctx)?;
+            let b = expect_vec3(&args[1], ctx)?;
+            Ok((format!("dot({a},{b})"), WgslType::F32))
+        }
+        "cross" if args.len() == 2 => {
+            let a = expect_vec3(&args[0], ctx)?;
+            let b = expect_vec3(&args[1], ctx)?;
+            Ok((format!("cross({a},{b})"), WgslType::Vec3))
+        }
+        "normalize" if args.len() == 1 => {
+            let v = expect_vec3(&args[0], ctx)?;
+            Ok((format!("normalize({v})"), WgslType::Vec3))
+        }
+        "length" if args.len() == 1 => {
+            let v = expect_vec3(&args[0], ctx)?;
+            Ok((format!("length({v})"), WgslType::F32))
+        }
+        "saturate" if args.len() == 1 => {
+            let (x, tx) = emit_wgsl_expr(&args[0], ctx)?;
+            match tx {
+                WgslType::F32 => Ok((format!("clamp({x},0.0,1.0)"), WgslType::F32)),
+                WgslType::Vec3 => Ok((format!("clamp({x},vec3f(0.0),vec3f(1.0))"), WgslType::Vec3)),
+            }
         }
         "mix" | "lerp" if args.len() == 3 => {
             let (a, ta) = emit_wgsl_expr(&args[0], ctx)?;
@@ -387,6 +403,15 @@ fn emit_wgsl_call(
         "sin" | "cos" | "tan" if args.len() == 1 => {
             let x = expect_f32(&args[0], ctx)?;
             Ok((format!("{name}d({x})"), WgslType::F32))
+        }
+        "sind" | "cosd" | "tand" if args.len() == 1 => {
+            let x = expect_f32(&args[0], ctx)?;
+            Ok((format!("{name}({x})"), WgslType::F32))
+        }
+        "sinr" | "cosr" | "tanr" if args.len() == 1 => {
+            let x = expect_f32(&args[0], ctx)?;
+            let base = &name[..3];
+            Ok((format!("{base}({x})"), WgslType::F32))
         }
         "atan2" if args.len() == 2 => {
             let y = expect_f32(&args[0], ctx)?;

@@ -1,13 +1,14 @@
 //! Deterministic 2D procedural/vector texture and decal rasterizer.
 //!
-//! Renders `tex name size { ... }` blocks into RGBA8 images for GPU texture arrays and glTF export.
-//! Supports: `clear`, `grad`, `rect`, `circle`, `ellipse`, `line`, `arc`, `poly`, `ring`, `text`,
-//! `checker`, `stripes`, `for` (count, comma list, or `start..end[..step]`), `if`, `let`.
+//! Renders `tex name [size | WxH | W H] { ... }` blocks into RGBA8 images for GPU texture arrays and glTF export.
+//! Supports: `clear`, `grad`, `rgrad`, `clip_circle`, `clip_rect`, `rect`, `circle`, `ellipse`,
+//! `line`, `arc`, `poly`, `ring`, `text` (with `rot=`, `max_w=`), `arc_text`, `checker`, `stripes`,
+//! `for` (count, comma list with optional spaces, or `start..end[..step]`), `if` / `else if` / `else`, `let`.
 
 use studio_lang::{eval_expr, parse_expr, EvalContext, Statement, Value};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap,
-    Point, Rect, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder,
+    Pixmap, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -21,8 +22,10 @@ pub enum Canvas2dError {
 #[derive(Debug, Clone)]
 pub struct Texture2d {
     pub name: String,
-    pub size: u32,
-    pub rgba: Vec<u8>, // size * size * 4, unpremultiplied straight RGBA8
+    pub width: u32,
+    pub height: u32,
+    pub size: u32, // max(width, height) for backwards compatibility
+    pub rgba: Vec<u8>, // width * height * 4, unpremultiplied straight RGBA8
 }
 
 fn parse_color_rgba(s: &str) -> Result<Color, Canvas2dError> {
@@ -62,7 +65,52 @@ fn eval_color(s: &str, ctx: &EvalContext) -> Result<Color, Canvas2dError> {
     parse_color_rgba(val.as_str()?)
 }
 
-/// Render a `tex name [size] { ... }` statement into a deterministic RGBA8 `Texture2d`.
+fn parse_tex_dims(
+    args: &[&str],
+    opts: &[(&str, &str)],
+    ctx: &EvalContext,
+) -> Result<(u32, u32), Canvas2dError> {
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+    if args.len() >= 3 {
+        w = Some(eval_num(args[1], ctx)?.round() as u32);
+        h = Some(eval_num(args[2], ctx)?.round() as u32);
+    } else if args.len() == 2 {
+        let spec = args[1];
+        if let Some((ws, hs)) = spec.split_once('x').or_else(|| spec.split_once('X')) {
+            if !ws.is_empty() && !hs.is_empty() {
+                w = Some(eval_num(ws, ctx)?.round() as u32);
+                h = Some(eval_num(hs, ctx)?.round() as u32);
+            }
+        }
+        if w.is_none() {
+            let s = eval_num(spec, ctx)?.round() as u32;
+            w = Some(s);
+            h = Some(s);
+        }
+    }
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "size") {
+        let s = eval_num(v, ctx)?.round() as u32;
+        w = Some(s);
+        h = Some(s);
+    }
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "width" || *k == "w") {
+        w = Some(eval_num(v, ctx)?.round() as u32);
+    }
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "height" || *k == "h") {
+        h = Some(eval_num(v, ctx)?.round() as u32);
+    }
+    let width = w.unwrap_or(256);
+    let height = h.unwrap_or(width);
+    if !(16..=1024).contains(&width) || !(16..=1024).contains(&height) {
+        return Err(Canvas2dError::Invalid(format!(
+            "tex dimensions must be between 16 and 1024; got {width}x{height}"
+        )));
+    }
+    Ok((width, height))
+}
+
+/// Render a `tex name [size | WxH | W H] { ... }` statement into a deterministic RGBA8 `Texture2d`.
 pub fn render_texture(stmt: &Statement) -> Result<Texture2d, Canvas2dError> {
     render_texture_with_ctx(stmt, &EvalContext::default())
 }
@@ -77,24 +125,27 @@ pub fn render_texture_with_ctx(
         .first()
         .ok_or_else(|| Canvas2dError::Invalid("tex requires a name".into()))?
         .to_string();
-    let size = if args.len() >= 2 {
-        eval_num(args[1], base_ctx)?.round() as u32
-    } else if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "size") {
-        eval_num(v, base_ctx)?.round() as u32
-    } else {
-        256
-    };
-    if !(16..=1024).contains(&size) {
-        return Err(Canvas2dError::Invalid("tex size must be between 16 and 1024".into()));
-    }
-    let mut pixmap =
-        Pixmap::new(size, size).ok_or_else(|| Canvas2dError::Invalid("failed to allocate pixmap".into()))?;
+    let (width, height) = parse_tex_dims(&args, &opts, base_ctx)?;
+    let size = width.max(height);
+    let mut pixmap = Pixmap::new(width, height)
+        .ok_or_else(|| Canvas2dError::Invalid("failed to allocate pixmap".into()))?;
     let mut ctx = base_ctx.clone();
+    ctx.set("width", Value::Num(width as f64));
+    ctx.set("height", Value::Num(height as f64));
+    ctx.set("aspect", Value::Num(width as f64 / height as f64));
     ctx.set("size", Value::Num(size as f64));
-    exec_block(&mut pixmap, stmt.block_stmts()?, &mut ctx, size as f32)?;
+    exec_block(
+        &mut pixmap,
+        stmt.block_stmts()?,
+        &mut ctx,
+        width as f32,
+        height as f32,
+        None,
+        &name,
+    )?;
 
     // Convert premultiplied RGBA -> straight RGBA8 for standard GPU/PNG sampling.
-    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for px in pixmap.pixels() {
         let a = px.alpha();
         if a == 0 {
@@ -105,17 +156,33 @@ pub fn render_texture_with_ctx(
             rgba.extend_from_slice(&[unpre(px.red()), unpre(px.green()), unpre(px.blue()), a]);
         }
     }
-    Ok(Texture2d { name, size, rgba })
+    Ok(Texture2d {
+        name,
+        width,
+        height,
+        size,
+        rgba,
+    })
+}
+
+fn coalesce_for_spec<'a>(args: &[&'a str]) -> Result<(&'a str, String), Canvas2dError> {
+    if args.len() < 2 {
+        return Err(Canvas2dError::Invalid("tex for requires `for var spec { ... }`".into()));
+    }
+    let var = args[0];
+    let spec = args[1..].join(" ");
+    Ok((var, spec))
 }
 
 fn eval_for_values(spec: &str, ctx: &EvalContext) -> Result<Vec<Value>, Canvas2dError> {
+    let spec = spec.trim();
     // Support `start..end` or `start..end..step`
     if let Some(parts) = split_range_outside_parens(spec) {
         if parts.len() == 2 || parts.len() == 3 {
-            let start = eval_expr(&parse_expr(&parts[0])?, ctx)?.as_num()?;
-            let end = eval_expr(&parse_expr(&parts[1])?, ctx)?.as_num()?;
+            let start = eval_expr(&parse_expr(parts[0].trim())?, ctx)?.as_num()?;
+            let end = eval_expr(&parse_expr(parts[1].trim())?, ctx)?.as_num()?;
             let step = if parts.len() == 3 {
-                eval_expr(&parse_expr(&parts[2])?, ctx)?.as_num()?
+                eval_expr(&parse_expr(parts[2].trim())?, ctx)?.as_num()?
             } else if end >= start {
                 1.0
             } else {
@@ -141,6 +208,8 @@ fn eval_for_values(spec: &str, ctx: &EvalContext) -> Result<Vec<Value>, Canvas2d
         let items = split_top_level(spec, b',');
         return items
             .into_iter()
+            .map(|it| it.trim().to_string())
+            .filter(|it| !it.is_empty())
             .map(|it| Ok(eval_expr(&parse_expr(&it)?, ctx)?))
             .collect();
     }
@@ -208,12 +277,28 @@ fn unquote_string(s: &str) -> String {
     }
 }
 
+fn combine_masks(existing: Option<&Mask>, new_mask: Mask) -> Mask {
+    if let Some(prev) = existing {
+        let mut out = new_mask;
+        for (dst, &src) in out.data_mut().iter_mut().zip(prev.data().iter()) {
+            *dst = ((*dst as u16 * src as u16 + 127) / 255) as u8;
+        }
+        out
+    } else {
+        new_mask
+    }
+}
+
 fn exec_block(
     pixmap: &mut Pixmap,
     stmts: &[Statement],
     ctx: &mut EvalContext,
-    size: f32,
+    w_px: f32,
+    h_px: f32,
+    mask: Option<&Mask>,
+    tex_name: &str,
 ) -> Result<(), Canvas2dError> {
+    let min_px = w_px.min(h_px);
     let mut prev_if: Option<bool> = None;
     for stmt in stmts {
         let (args, opts) = stmt.split_fields();
@@ -226,13 +311,17 @@ fn exec_block(
         };
         let alpha = opt_num("alpha", 1.0, ctx)?.clamp(0.0, 1.0);
         if stmt.op == "if" {
-            let cond = eval_num(
-                args.first().ok_or_else(|| Canvas2dError::Invalid("tex if needs condition".into()))?,
-                ctx,
-            )?;
+            if stmt.words.is_empty() {
+                return Err(Canvas2dError::Invalid(format!(
+                    "tex '{tex_name}' line {}: if needs condition",
+                    stmt.span.line
+                )));
+            }
+            let cond_str = stmt.words.join(" ");
+            let cond = eval_num(&cond_str, ctx)?;
             if cond != 0.0 {
                 let mut child = ctx.clone();
-                exec_block(pixmap, stmt.block_stmts()?, &mut child, size)?;
+                exec_block(pixmap, stmt.block_stmts()?, &mut child, w_px, h_px, mask, tex_name)?;
                 prev_if = Some(true);
             } else {
                 prev_if = Some(false);
@@ -240,11 +329,28 @@ fn exec_block(
             continue;
         }
         if stmt.op == "else" && prev_if.is_some() {
-            if prev_if == Some(false) {
-                let mut child = ctx.clone();
-                exec_block(pixmap, stmt.block_stmts()?, &mut child, size)?;
+            if stmt.words.is_empty() {
+                if prev_if == Some(false) {
+                    let mut child = ctx.clone();
+                    exec_block(pixmap, stmt.block_stmts()?, &mut child, w_px, h_px, mask, tex_name)?;
+                }
+                prev_if = None;
+            } else if stmt.words.first().map(|s| s.as_str()) == Some("if") && stmt.words.len() >= 2 {
+                if prev_if == Some(false) {
+                    let cond_str = stmt.words[1..].join(" ");
+                    let cond = eval_num(&cond_str, ctx)?;
+                    if cond != 0.0 {
+                        let mut child = ctx.clone();
+                        exec_block(pixmap, stmt.block_stmts()?, &mut child, w_px, h_px, mask, tex_name)?;
+                        prev_if = Some(true);
+                    }
+                }
+            } else {
+                return Err(Canvas2dError::Invalid(format!(
+                    "tex '{tex_name}' line {}: invalid else/else if syntax",
+                    stmt.span.line
+                )));
             }
-            prev_if = None;
             continue;
         }
         prev_if = None;
@@ -256,24 +362,83 @@ fn exec_block(
                 } else if stmt.words.len() >= 2 {
                     (stmt.words[0].as_str(), stmt.words[1..].join(" "))
                 } else {
-                    return Err(Canvas2dError::Invalid("tex let requires var and expression".into()));
+                    return Err(Canvas2dError::Invalid(format!(
+                        "tex '{tex_name}' line {}: let requires var and expression",
+                        stmt.span.line
+                    )));
                 };
                 let v = eval_expr(&parse_expr(&rhs)?, ctx)?;
                 ctx.set(var, v);
             }
-            "for" if args.len() == 2 => {
-                let vals = eval_for_values(args[1], ctx)?;
+            "for" if args.len() >= 2 => {
+                let (var, spec) = coalesce_for_spec(&args)?;
+                let vals = eval_for_values(&spec, ctx)?;
                 let body = stmt.block_stmts()?;
                 for val in vals {
                     let mut child = ctx.clone();
-                    child.set(args[0], val);
-                    exec_block(pixmap, body, &mut child, size)?;
+                    child.set(var, val);
+                    exec_block(pixmap, body, &mut child, w_px, h_px, mask, tex_name)?;
                 }
+            }
+            "clip_circle" if args.len() == 3 => {
+                // clip_circle cx cy r { ... }
+                let cx = eval_num(args[0], ctx)? * w_px;
+                let cy = eval_num(args[1], ctx)? * h_px;
+                let r = (eval_num(args[2], ctx)? * min_px).max(0.5);
+                let mut m = Mask::new(pixmap.width(), pixmap.height())
+                    .ok_or_else(|| Canvas2dError::Invalid("failed to allocate clip mask".into()))?;
+                if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+                    m.fill_path(&path, FillRule::Winding, true, Transform::identity());
+                }
+                let combined = combine_masks(mask, m);
+                let mut child = ctx.clone();
+                exec_block(
+                    pixmap,
+                    stmt.block_stmts()?,
+                    &mut child,
+                    w_px,
+                    h_px,
+                    Some(&combined),
+                    tex_name,
+                )?;
+            }
+            "clip_rect" if args.len() == 4 => {
+                // clip_rect x y w h { ... }
+                let x = eval_num(args[0], ctx)? * w_px;
+                let y = eval_num(args[1], ctx)? * h_px;
+                let w = (eval_num(args[2], ctx)? * w_px).max(0.5);
+                let h = (eval_num(args[3], ctx)? * h_px).max(0.5);
+                let mut m = Mask::new(pixmap.width(), pixmap.height())
+                    .ok_or_else(|| Canvas2dError::Invalid("failed to allocate clip mask".into()))?;
+                if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+                    let path = PathBuilder::from_rect(rect);
+                    m.fill_path(&path, FillRule::Winding, true, Transform::identity());
+                }
+                let combined = combine_masks(mask, m);
+                let mut child = ctx.clone();
+                exec_block(
+                    pixmap,
+                    stmt.block_stmts()?,
+                    &mut child,
+                    w_px,
+                    h_px,
+                    Some(&combined),
+                    tex_name,
+                )?;
             }
             "clear" if args.len() == 1 => {
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                pixmap.fill(c);
+                if let Some(m) = mask {
+                    let mut paint = Paint::default();
+                    paint.set_color(c);
+                    paint.anti_alias = true;
+                    if let Some(rect) = Rect::from_xywh(0.0, 0.0, w_px, h_px) {
+                        pixmap.fill_rect(rect, &paint, Transform::identity(), Some(m));
+                    }
+                } else {
+                    pixmap.fill(c);
+                }
             }
             "grad" if args.len() == 2 || args.len() == 6 => {
                 // grad #c0 #c1 [x y w h] [dir=v|h|d]
@@ -283,13 +448,13 @@ fn exec_block(
                 c1.set_alpha(c1.alpha() * alpha);
                 let (rx, ry, rw, rh) = if args.len() == 6 {
                     (
-                        eval_num(args[2], ctx)? * size,
-                        eval_num(args[3], ctx)? * size,
-                        (eval_num(args[4], ctx)? * size).max(1.0),
-                        (eval_num(args[5], ctx)? * size).max(1.0),
+                        eval_num(args[2], ctx)? * w_px,
+                        eval_num(args[3], ctx)? * h_px,
+                        (eval_num(args[4], ctx)? * w_px).max(1.0),
+                        (eval_num(args[5], ctx)? * h_px).max(1.0),
                     )
                 } else {
-                    (0.0, 0.0, size, size)
+                    (0.0, 0.0, w_px, h_px)
                 };
                 let dir = opts
                     .iter()
@@ -309,7 +474,40 @@ fn exec_block(
                     paint.shader = shader;
                     paint.anti_alias = true;
                     if let Some(rect) = Rect::from_xywh(rx, ry, rw, rh) {
-                        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+                        pixmap.fill_rect(rect, &paint, Transform::identity(), mask);
+                    }
+                }
+            }
+            "rgrad" if args.len() == 2 || args.len() == 5 => {
+                // rgrad #center #edge [cx cy r]
+                let mut c0 = eval_color(args[0], ctx)?;
+                let mut c1 = eval_color(args[1], ctx)?;
+                c0.set_alpha(c0.alpha() * alpha);
+                c1.set_alpha(c1.alpha() * alpha);
+                let (cx, cy, r) = if args.len() == 5 {
+                    (
+                        eval_num(args[2], ctx)? * w_px,
+                        eval_num(args[3], ctx)? * h_px,
+                        (eval_num(args[4], ctx)? * min_px).max(1.0),
+                    )
+                } else {
+                    (w_px * 0.5, h_px * 0.5, min_px * 0.5)
+                };
+                let center = Point::from_xy(cx, cy);
+                let stops = vec![GradientStop::new(0.0, c0), GradientStop::new(1.0, c1)];
+                if let Some(shader) = RadialGradient::new(
+                    center,
+                    center,
+                    r,
+                    stops,
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let mut paint = Paint::default();
+                    paint.shader = shader;
+                    paint.anti_alias = true;
+                    if let Some(rect) = Rect::from_xywh(0.0, 0.0, w_px, h_px) {
+                        pixmap.fill_rect(rect, &paint, Transform::identity(), mask);
                     }
                 }
             }
@@ -318,16 +516,30 @@ fn exec_block(
                 let ca = eval_color(args[0], ctx)?;
                 let cb = eval_color(args[1], ctx)?;
                 let n = eval_num(args[2], ctx)?.round().max(1.0) as i32;
-                let step = size / n as f32;
-                pixmap.fill(ca);
+                let step_x = w_px / n as f32;
+                let step_y = h_px / n as f32;
+                if let Some(m) = mask {
+                    let mut pa = Paint::default();
+                    pa.set_color(ca);
+                    if let Some(rect) = Rect::from_xywh(0.0, 0.0, w_px, h_px) {
+                        pixmap.fill_rect(rect, &pa, Transform::identity(), Some(m));
+                    }
+                } else {
+                    pixmap.fill(ca);
+                }
                 let mut paint = Paint::default();
                 paint.set_color(cb);
                 paint.anti_alias = true;
                 for y in 0..n {
                     for x in 0..n {
                         if (x + y) % 2 == 1 {
-                            if let Some(r) = Rect::from_xywh(x as f32 * step, y as f32 * step, step, step) {
-                                pixmap.fill_rect(r, &paint, Transform::identity(), None);
+                            if let Some(r) = Rect::from_xywh(
+                                x as f32 * step_x,
+                                y as f32 * step_y,
+                                step_x,
+                                step_y,
+                            ) {
+                                pixmap.fill_rect(r, &paint, Transform::identity(), mask);
                             }
                         }
                     }
@@ -337,19 +549,19 @@ fn exec_block(
                 // stripes #color x y w h count gap (normalized 0..1)
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                let x = eval_num(args[1], ctx)? * size;
-                let y = eval_num(args[2], ctx)? * size;
-                let w = eval_num(args[3], ctx)? * size;
-                let h = eval_num(args[4], ctx)? * size;
+                let x = eval_num(args[1], ctx)? * w_px;
+                let y = eval_num(args[2], ctx)? * h_px;
+                let w = eval_num(args[3], ctx)? * w_px;
+                let h = eval_num(args[4], ctx)? * h_px;
                 let count = eval_num(args[5], ctx)?.round().clamp(1.0, 256.0) as i32;
-                let gap = eval_num(args[6], ctx)? * size;
+                let gap = eval_num(args[6], ctx)? * h_px;
                 let mut paint = Paint::default();
                 paint.set_color(c);
                 paint.anti_alias = true;
                 for i in 0..count {
                     let yi = y + i as f32 * (h + gap);
                     if let Some(r) = Rect::from_xywh(x, yi, w.max(0.5), h.max(0.5)) {
-                        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+                        pixmap.fill_rect(r, &paint, Transform::identity(), mask);
                     }
                 }
             }
@@ -357,56 +569,62 @@ fn exec_block(
                 // rect #color x y w h  (coordinates in 0..1 normalized UV space)
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                let x = eval_num(args[1], ctx)? * size;
-                let y = eval_num(args[2], ctx)? * size;
-                let w = eval_num(args[3], ctx)? * size;
-                let h = eval_num(args[4], ctx)? * size;
+                let x = eval_num(args[1], ctx)? * w_px;
+                let y = eval_num(args[2], ctx)? * h_px;
+                let w = eval_num(args[3], ctx)? * w_px;
+                let h = eval_num(args[4], ctx)? * h_px;
                 let mut paint = Paint::default();
                 paint.set_color(c);
                 paint.anti_alias = true;
                 if let Some(r) = Rect::from_xywh(x, y, w.max(0.5), h.max(0.5)) {
-                    pixmap.fill_rect(r, &paint, Transform::identity(), None);
+                    pixmap.fill_rect(r, &paint, Transform::identity(), mask);
                 }
             }
             "circle" if args.len() == 4 => {
-                // circle #color cx cy r  (normalized 0..1)
+                // circle #color cx cy r  (r scaled by min(w,h) to stay circular)
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                let cx = eval_num(args[1], ctx)? * size;
-                let cy = eval_num(args[2], ctx)? * size;
-                let r = eval_num(args[3], ctx)? * size;
+                let cx = eval_num(args[1], ctx)? * w_px;
+                let cy = eval_num(args[2], ctx)? * h_px;
+                let r = eval_num(args[3], ctx)? * min_px;
                 if let Some(path) = PathBuilder::from_circle(cx, cy, r.max(0.5)) {
                     let mut paint = Paint::default();
                     paint.set_color(c);
                     paint.anti_alias = true;
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
                 }
             }
             "ellipse" if args.len() == 5 => {
                 // ellipse #color cx cy rx ry (normalized 0..1)
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                let cx = eval_num(args[1], ctx)? * size;
-                let cy = eval_num(args[2], ctx)? * size;
-                let rx = (eval_num(args[3], ctx)? * size).max(0.5);
-                let ry = (eval_num(args[4], ctx)? * size).max(0.5);
+                let cx = eval_num(args[1], ctx)? * w_px;
+                let cy = eval_num(args[2], ctx)? * h_px;
+                let rx = (eval_num(args[3], ctx)? * w_px).max(0.5);
+                let ry = (eval_num(args[4], ctx)? * h_px).max(0.5);
                 if let Some(rect) = Rect::from_xywh(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry) {
                     if let Some(path) = PathBuilder::from_oval(rect) {
                         let mut paint = Paint::default();
                         paint.set_color(c);
                         paint.anti_alias = true;
-                        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                        pixmap.fill_path(
+                            &path,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            mask,
+                        );
                     }
                 }
             }
             "ring" if args.len() == 5 => {
-                // ring #color cx cy r width (normalized 0..1)
+                // ring #color cx cy r width
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                let cx = eval_num(args[1], ctx)? * size;
-                let cy = eval_num(args[2], ctx)? * size;
-                let r = eval_num(args[3], ctx)? * size;
-                let width = eval_num(args[4], ctx)? * size;
+                let cx = eval_num(args[1], ctx)? * w_px;
+                let cy = eval_num(args[2], ctx)? * h_px;
+                let r = eval_num(args[3], ctx)? * min_px;
+                let width = eval_num(args[4], ctx)? * min_px;
                 if let Some(path) = PathBuilder::from_circle(cx, cy, r.max(0.5)) {
                     let mut paint = Paint::default();
                     paint.set_color(c);
@@ -415,19 +633,19 @@ fn exec_block(
                         width: width.max(1.0),
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
                 }
             }
             "arc" if args.len() == 7 => {
                 // arc #color cx cy r start_deg end_deg width
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                let cx = eval_num(args[1], ctx)? * size;
-                let cy = eval_num(args[2], ctx)? * size;
-                let r = (eval_num(args[3], ctx)? * size).max(0.5);
+                let cx = eval_num(args[1], ctx)? * w_px;
+                let cy = eval_num(args[2], ctx)? * h_px;
+                let r = (eval_num(args[3], ctx)? * min_px).max(0.5);
                 let a0 = eval_num(args[4], ctx)?;
                 let a1 = eval_num(args[5], ctx)?;
-                let width = eval_num(args[6], ctx)? * size;
+                let width = eval_num(args[6], ctx)? * min_px;
                 let segs = ((a1 - a0).abs() / 5.0).ceil().clamp(4.0, 180.0) as usize;
                 let mut pb = PathBuilder::new();
                 for k in 0..=segs {
@@ -450,18 +668,18 @@ fn exec_block(
                         line_join: LineJoin::Round,
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
                 }
             }
             "line" if args.len() == 6 => {
                 // line #color x1 y1 x2 y2 width
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                let x1 = eval_num(args[1], ctx)? * size;
-                let y1 = eval_num(args[2], ctx)? * size;
-                let x2 = eval_num(args[3], ctx)? * size;
-                let y2 = eval_num(args[4], ctx)? * size;
-                let width = eval_num(args[5], ctx)? * size;
+                let x1 = eval_num(args[1], ctx)? * w_px;
+                let y1 = eval_num(args[2], ctx)? * h_px;
+                let x2 = eval_num(args[3], ctx)? * w_px;
+                let y2 = eval_num(args[4], ctx)? * h_px;
+                let width = eval_num(args[5], ctx)? * min_px;
                 let mut pb = PathBuilder::new();
                 pb.move_to(x1, y1);
                 pb.line_to(x2, y2);
@@ -475,16 +693,16 @@ fn exec_block(
                         line_join: LineJoin::Round,
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
                 }
             }
             "text" if args.len() == 5 => {
-                // text #color x y height "STRING" [align=left|center|right] [weight=0.14] [track=0.22]
+                // text #color x y height "STRING" [align=left|center|right] [weight=0.13] [track=0.22] [rot=0] [max_w=0]
                 let mut c = eval_color(args[0], ctx)?;
                 c.set_alpha(c.alpha() * alpha);
-                let x = eval_num(args[1], ctx)? * size;
-                let y = eval_num(args[2], ctx)? * size;
-                let h = (eval_num(args[3], ctx)? * size).max(4.0);
+                let x = eval_num(args[1], ctx)? * w_px;
+                let y = eval_num(args[2], ctx)? * h_px;
+                let h = (eval_num(args[3], ctx)? * h_px).max(4.0);
                 let raw_text = unquote_string(args[4]);
                 let align = opts
                     .iter()
@@ -493,7 +711,25 @@ fn exec_block(
                     .unwrap_or("left");
                 let weight = opt_num("weight", 0.13, ctx)?.clamp(0.04, 0.35);
                 let track = opt_num("track", 0.22, ctx)?.clamp(0.05, 0.8);
-                draw_vector_text(pixmap, c, x, y, h, &raw_text, align, weight, track);
+                let rot = opt_num("rot", 0.0, ctx)?;
+                let max_w = opt_num("max_w", 0.0, ctx)?.max(0.0) * w_px;
+                draw_vector_text(
+                    pixmap, c, x, y, h, &raw_text, align, weight, track, rot, max_w, mask,
+                );
+            }
+            "arc_text" if args.len() == 8 => {
+                // arc_text #color cx cy r start_deg end_deg height "STRING" [weight=0.13]
+                let mut c = eval_color(args[0], ctx)?;
+                c.set_alpha(c.alpha() * alpha);
+                let cx = eval_num(args[1], ctx)? * w_px;
+                let cy = eval_num(args[2], ctx)? * h_px;
+                let r = (eval_num(args[3], ctx)? * min_px).max(4.0);
+                let a0 = eval_num(args[4], ctx)?;
+                let a1 = eval_num(args[5], ctx)?;
+                let h = (eval_num(args[6], ctx)? * min_px).max(4.0);
+                let raw_text = unquote_string(args[7]);
+                let weight = opt_num("weight", 0.13, ctx)?.clamp(0.04, 0.35);
+                draw_arc_text(pixmap, c, cx, cy, r, a0, a1, h, &raw_text, weight, mask);
             }
             "poly" if args.len() >= 4 => {
                 // poly #color x,y x,y x,y ...
@@ -501,15 +737,15 @@ fn exec_block(
                 c.set_alpha(c.alpha() * alpha);
                 let mut pb = PathBuilder::new();
                 for (idx, pt) in args[1..].iter().enumerate() {
-                    let mut parts = pt.split(',');
-                    let px = eval_num(
-                        parts.next().ok_or_else(|| Canvas2dError::Invalid("bad point".into()))?,
-                        ctx,
-                    )? * size;
-                    let py = eval_num(
-                        parts.next().ok_or_else(|| Canvas2dError::Invalid("bad point".into()))?,
-                        ctx,
-                    )? * size;
+                    let parts = split_top_level(pt, b',');
+                    if parts.len() != 2 {
+                        return Err(Canvas2dError::Invalid(format!(
+                            "tex '{tex_name}' line {}: bad poly point '{pt}'",
+                            stmt.span.line
+                        )));
+                    }
+                    let px = eval_num(&parts[0], ctx)? * w_px;
+                    let py = eval_num(&parts[1], ctx)? * h_px;
                     if idx == 0 {
                         pb.move_to(px, py);
                     } else {
@@ -521,12 +757,13 @@ fn exec_block(
                     let mut paint = Paint::default();
                     paint.set_color(c);
                     paint.anti_alias = true;
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
                 }
             }
             other => {
                 return Err(Canvas2dError::Invalid(format!(
-                    "unsupported tex operation '{other}' with {} args",
+                    "tex '{tex_name}' line {}: unsupported tex operation '{other}' with {} args",
+                    stmt.span.line,
                     args.len()
                 )))
             }
@@ -601,20 +838,28 @@ fn glyph_strokes(ch: char) -> &'static [&'static [(f32, f32)]] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_vector_text(
     pixmap: &mut Pixmap,
     color: Color,
     x: f32,
     y: f32,
-    h: f32,
+    mut h: f32,
     text: &str,
     align: &str,
     weight: f32,
     track: f32,
+    rot_deg: f32,
+    max_w: f32,
+    mask: Option<&Mask>,
 ) {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
         return;
+    }
+    let unit_total_w = (chars.len().saturating_sub(1) as f32) * (0.62 + track) + 0.62;
+    if max_w > 1.0 && unit_total_w * h > max_w {
+        h = (max_w / unit_total_w).max(3.0);
     }
     let glyph_w = 0.62 * h;
     let step = (0.62 + track) * h;
@@ -650,6 +895,72 @@ fn draw_vector_text(
         }
     }
     if let Some(path) = pb.finish() {
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        let tf = if rot_deg.abs() > 1e-4 {
+            Transform::from_rotate_at(rot_deg, x, y + h * 0.5)
+        } else {
+            Transform::identity()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, tf, mask);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arc_text(
+    pixmap: &mut Pixmap,
+    color: Color,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    a0: f32,
+    a1: f32,
+    h: f32,
+    text: &str,
+    weight: f32,
+    mask: Option<&Mask>,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width: (h * weight).max(1.2),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    let n = chars.len();
+    for (idx, ch) in chars.iter().enumerate() {
+        let frac = if n == 1 {
+            0.5
+        } else {
+            idx as f32 / (n - 1) as f32
+        };
+        let ang_deg = a0 + (a1 - a0) * frac;
+        let ang_rad = ang_deg.to_radians();
+        let px = cx + r * ang_rad.cos();
+        let py = cy + r * ang_rad.sin();
+        let mut pb = PathBuilder::new();
+        for poly in glyph_strokes(*ch) {
+            if poly.len() == 1 {
+                let (gx, gy) = poly[0];
+                let lx = (gx - 0.31) * h;
+                let ly = (gy - 0.5) * h;
+                pb.move_to(lx, ly);
+                pb.line_to(lx + 0.01, ly + 0.01);
+            } else if let Some((&(gx0, gy0), rest)) = poly.split_first() {
+                pb.move_to((gx0 - 0.31) * h, (gy0 - 0.5) * h);
+                for &(gx, gy) in rest {
+                    pb.line_to((gx - 0.31) * h, (gy - 0.5) * h);
+                }
+            }
+        }
+        if let Some(path) = pb.finish() {
+            // Tangent rotation: at angle -90 deg (top), character stands upright (rot = 0)
+            let tf = Transform::from_rotate(ang_deg + 90.0).post_translate(px, py);
+            pixmap.stroke_path(&path, &paint, &stroke, tf, mask);
+        }
     }
 }

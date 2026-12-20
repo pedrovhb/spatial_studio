@@ -82,6 +82,7 @@ struct GpuFrame {
     sun_color_ambient: [f32; 4],
     sky_fog: [f32; 4],
     cut_lights: [f32; 4],
+    cut_min: [f32; 4],
     lens: [f32; 4],
     time_params: [f32; 4],
     lights: [GpuLight; 32],
@@ -271,9 +272,10 @@ impl WgpuRenderer {
         &mut self,
         world: &CompiledWorld,
         view: View,
-        cuts: Vec3,
+        cuts: (Vec3, Vec3),
         mode: RenderMode,
     ) -> Result<(RgbImage, f64)> {
+        let (cut_min, cut_max) = cuts;
         let t0 = Instant::now();
         let shader_hash = world.shader_hash();
         if !self.pipelines.contains_key(&shader_hash) {
@@ -339,7 +341,8 @@ impl WgpuRenderer {
                 world.sky.ambient,
             ],
             sky_fog: [world.sky.color[0], world.sky.color[1], world.sky.color[2], world.sky.fog],
-            cut_lights: [cuts.x, cuts.y, cuts.z, world.lights.len().min(32) as f32],
+            cut_lights: [cut_max.x, cut_max.y, cut_max.z, world.lights.len().min(32) as f32],
+            cut_min: [cut_min.x, cut_min.y, cut_min.z, 0.0],
             lens: [view.near, view.far, view.span, tan_half_fov],
             time_params: [world.time, mode as u32 as f32, self.width as f32, self.height as f32],
             lights: gpu_lights,
@@ -627,7 +630,7 @@ impl WgpuRenderer {
     pub fn render_sheet(
         &mut self,
         world: &CompiledWorld,
-        cuts: Vec3,
+        cuts: (Vec3, Vec3),
         mode: RenderMode,
     ) -> Result<(RgbImage, f64)> {
         let t0 = Instant::now();
@@ -671,7 +674,7 @@ impl WgpuRenderer {
         world: &CompiledWorld,
         frames: usize,
         elevation_deg: f32,
-        cuts: Vec3,
+        cuts: (Vec3, Vec3),
         mode: RenderMode,
     ) -> Result<(Vec<RgbImage>, f64)> {
         let t0 = Instant::now();
@@ -818,20 +821,27 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         })
         .collect();
 
-    // Pack 2D textures into a uniform 2D texture array (resampling to common max_size up to 512)
-    let tex_size = world
+    // Pack 2D textures into a uniform 2D texture array (resampling to common max width/height up to 1024)
+    let tex_w = world
         .textures
         .iter()
-        .map(|t| t.size)
+        .map(|t| t.width)
         .max()
         .unwrap_or(16)
-        .clamp(16, 512);
+        .clamp(16, 1024);
+    let tex_h = world
+        .textures
+        .iter()
+        .map(|t| t.height)
+        .max()
+        .unwrap_or(16)
+        .clamp(16, 1024);
     let layers = world.textures.len().max(1) as u32;
     let tex_array = dev.create_texture(&wgpu::TextureDescriptor {
         label: Some("canvas2d-array"),
         size: wgpu::Extent3d {
-            width: tex_size,
-            height: tex_size,
+            width: tex_w,
+            height: tex_h,
             depth_or_array_layers: layers.max(2), // Always >=2 so D2Array view is universally valid
         },
         mip_level_count: 1,
@@ -842,11 +852,11 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         view_formats: &[],
     });
     for (layer, tex) in world.textures.iter().enumerate() {
-        let data = if tex.size == tex_size {
+        let data = if tex.width == tex_w && tex.height == tex_h {
             tex.rgba.clone()
         } else {
-            let src = image::RgbaImage::from_raw(tex.size, tex.size, tex.rgba.clone()).unwrap();
-            image::imageops::resize(&src, tex_size, tex_size, image::imageops::FilterType::Triangle)
+            let src = image::RgbaImage::from_raw(tex.width, tex.height, tex.rgba.clone()).unwrap();
+            image::imageops::resize(&src, tex_w, tex_h, image::imageops::FilterType::Triangle)
                 .into_raw()
         };
         queue.write_texture(
@@ -859,10 +869,10 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
             &data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(tex_size * 4),
-                rows_per_image: Some(tex_size),
+                bytes_per_row: Some(tex_w * 4),
+                rows_per_image: Some(tex_h),
             },
-            wgpu::Extent3d { width: tex_size, height: tex_size, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: tex_w, height: tex_h, depth_or_array_layers: 1 },
         );
     }
     let tex_view = tex_array.create_view(&wgpu::TextureViewDescriptor {

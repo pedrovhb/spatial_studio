@@ -727,9 +727,12 @@ fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext, depth: usize) -> Resu
         .map(|a| eval_expr_depth(a, ctx, depth)?.as_num())
         .collect::<Result<_>>()?;
     let val = match (name, nums.as_slice()) {
-        ("sin", [x]) => x.to_radians().sin(),
-        ("cos", [x]) => x.to_radians().cos(),
-        ("tan", [x]) => x.to_radians().tan(),
+        ("sin" | "sind", [x]) => x.to_radians().sin(),
+        ("cos" | "cosd", [x]) => x.to_radians().cos(),
+        ("tan" | "tand", [x]) => x.to_radians().tan(),
+        ("sinr", [x]) => x.sin(),
+        ("cosr", [x]) => x.cos(),
+        ("tanr", [x]) => x.tan(),
         ("asin", [x]) => x.clamp(-1.0, 1.0).asin().to_degrees(),
         ("acos", [x]) => x.clamp(-1.0, 1.0).acos().to_degrees(),
         ("atan", [x]) => x.atan().to_degrees(),
@@ -750,6 +753,7 @@ fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext, depth: usize) -> Resu
         ("fract", [x]) => x - x.floor(),
         ("exp", [x]) => x.exp(),
         ("ln" | "log", [x]) => x.ln(),
+        ("saturate", [x]) => x.clamp(0.0, 1.0),
         ("min", [a, b]) => a.min(*b),
         ("max", [a, b]) => a.max(*b),
         ("pow", [a, b]) => a.powf(*b),

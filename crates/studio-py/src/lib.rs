@@ -45,6 +45,7 @@ pub struct StudioEngine {
     space: Option<SpaceIndex>,
     view: Option<View>,
     cuts: Vec3,
+    cuts_min: Vec3,
     mode: RenderMode,
     time: f32,
     width: u32,
@@ -128,6 +129,7 @@ impl StudioEngine {
             space: None,
             view: None,
             cuts: Vec3::splat(1.0e6),
+            cuts_min: Vec3::splat(-1.0e6),
             mode: RenderMode::Lit,
             time: 0.0,
             width: width.clamp(64, 2048),
@@ -204,7 +206,7 @@ impl StudioEngine {
         self.stats_dict(py, None)
     }
 
-    #[pyo3(signature = (az=None, el=None, eye=None, target=None, fov=None, ortho=false, path=None, mode=None, cuts=None, time=None))]
+    #[pyo3(signature = (az=None, el=None, eye=None, target=None, fov=None, ortho=false, path=None, mode=None, cuts=None, cuts_min=None, time=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn set_view<'py>(
         &mut self,
@@ -218,6 +220,7 @@ impl StudioEngine {
         path: Option<&str>,
         mode: Option<&str>,
         cuts: Option<[f32; 3]>,
+        cuts_min: Option<[f32; 3]>,
         time: Option<f32>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if let Some(m) = mode {
@@ -226,6 +229,9 @@ impl StudioEngine {
         }
         if let Some(c) = cuts {
             self.cuts = Vec3::from(c);
+        }
+        if let Some(cm) = cuts_min {
+            self.cuts_min = Vec3::from(cm);
         }
         if let Some(t) = time {
             if (t - self.time).abs() > 1e-6 {
@@ -285,7 +291,7 @@ impl StudioEngine {
             .clone()
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
         let view = self.view.unwrap_or_else(|| default_view(&world));
-        let cuts = self.cuts;
+        let cuts = (self.cuts_min, self.cuts);
         let mode = self.mode;
         let renderer = self.ensure_renderer()?;
         let (img, gpu_ms) = renderer
@@ -306,7 +312,7 @@ impl StudioEngine {
             .clone()
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
         let view = self.view.unwrap_or_else(|| default_view(&world));
-        let cuts = self.cuts;
+        let cuts = (self.cuts_min, self.cuts);
         let mode = self.mode;
         let renderer = self.ensure_renderer()?;
         let (img, gpu_ms) = renderer
@@ -332,7 +338,7 @@ impl StudioEngine {
                 .ok_or_else(|| PyValueError::new_err(format!("unknown render mode '{m}'")))?,
             None => self.mode,
         };
-        let cuts = self.cuts;
+        let cuts = (self.cuts_min, self.cuts);
         let renderer = self.ensure_renderer()?;
         let (img, gpu_ms) = renderer
             .render_sheet(&world, cuts, rmode)
@@ -359,7 +365,7 @@ impl StudioEngine {
                 .ok_or_else(|| PyValueError::new_err(format!("unknown render mode '{m}'")))?,
             None => self.mode,
         };
-        let cuts = self.cuts;
+        let cuts = (self.cuts_min, self.cuts);
         let renderer = self.ensure_renderer()?;
         let (imgs, gpu_ms) = renderer
             .render_turntable(&world, frames, elevation_deg, cuts, rmode)
@@ -398,7 +404,7 @@ impl StudioEngine {
             None => self.mode,
         };
         let n = frames.clamp(2, 120);
-        let cuts = self.cuts;
+        let cuts = (self.cuts_min, self.cuts);
         let saved_view = self.view;
         let _ = self.ensure_renderer()?;
         let list = PyList::empty(py);
@@ -478,7 +484,7 @@ impl StudioEngine {
         let space = self.space.as_ref().unwrap();
         let view = self.view.unwrap_or_else(|| default_view(world));
         space
-            .pick(view, self.cuts, px, py_coord, self.width, self.height)
+            .pick(view, (self.cuts_min, self.cuts), px, py_coord, self.width, self.height)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 

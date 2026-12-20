@@ -212,3 +212,98 @@ scene expressiveness_check {
     assert res2.ok, res2.text
     assert res2.stats["mesh_cache_misses"] == 0
 
+
+def test_tier1_and_tier2_end_to_end() -> None:
+    code = """
+tex wide_gauge 512x128 {
+  rgrad #1c2c42 #080d14 0.5 0.5 0.6
+  clip_circle 0.20 0.50 0.38 {
+    ring #45d1ff 0.20 0.50 0.34 0.03
+    arc_text #f4ecd8 0.20 0.50 0.23 -140 -40 0.09 "PRESSURE"
+  }
+  clip_rect 0.45 0.14 0.50 0.72 {
+    for x 0.55, 0.70, 0.85 {
+      if (x < 0.60) {
+        rect #2f8f5b (x - 0.04) 0.25 0.08 0.50
+      } else if (x < 0.75) {
+        rect #e0a82e (x - 0.04) 0.35 0.08 0.40
+      } else {
+        rect #d1495b (x - 0.04) 0.20 0.08 0.55
+      }
+    }
+    text #ffffff 0.70 0.82 0.14 "SYSTEM NOMINAL" align=center rot=6 max_w=0.44
+  }
+}
+
+mat glass_hud {
+  let nrm = normalize(vec3(nx, ny, nz))
+  let s = sample(wide_gauge, u, v)
+  let tinted = hsv(fract(u * 0.2 + luma(s) * 0.1), 0.35, saturate(dot(nrm, vec3(0, 1, 0)) + 0.5))
+  color = mix(s, tinted, 0.15)
+  rough = saturate(0.12 + 0.05 * length(cross(nrm, vec3(0, 1, 0))))
+  trans = 0.25
+  ior = 1.48
+}
+
+mat brass #c99a44 rough=0.25 metal=0.92
+mat steel #8b96a6 rough=0.35 metal=0.88
+mat copper #b5653d rough=0.30 metal=0.90
+
+def module_pair {
+  group left_cap { box brass -0.14 0.10 0 0.12 0.12 0.12 bevel=0.01 }
+  group right_cap { box steel 0.14 0.10 0 0.12 0.12 0.12 bevel=0.01 }
+}
+
+scene tier_suite {
+  sky #141c28 0.65 0.0 studio=1
+  sun #fff3de 2.5 -0.4 0.9 0.5
+  camera 0.0 0.45 1.35 0.0 0.16 0.0 38
+
+  // Excluded huge backdrop
+  box #1a2433 0 -1.5 0 60 0.1 60 bounds=0
+
+  group chassis {
+    paint brass -> copper {
+      module_pair
+    }
+  }
+
+  joint dial_arm 0.0 0.22 0.0 0 1 0 (sind(30) * 40 + sinr(0.0) * 10) local=1 {
+    group hud_panel {
+      decal glass_hud 0 0 0.18 0.48 0.14
+    }
+  }
+}
+"""
+    session = StudioSession(width=320, height=240, bake_ao_rays=4)
+    r = session.build(code)
+    assert r.ok, r.text
+    assert r.png is not None and len(r.png) > 1500
+    assert _decode_png(r.png).size == (320, 240)
+
+    # Glob and bare-segment path queries
+    q_bare = session.query(path="hud_panel")
+    assert q_bare.ok and "hud_panel" in q_bare.text, q_bare.text
+    q_glob = session.query(path="**/left_cap")
+    assert q_glob.ok and "left_cap" in q_glob.text, q_glob.text
+
+    # Bidirectional signed cuts (string list, dict, and clear)
+    r_cut1 = session.view(cuts=["+x=0.05", "-z=-0.5"])
+    assert r_cut1.ok and r_cut1.png is not None, r_cut1.text
+    # Clipping everything below x=1.0 should hide center scene from center pick
+    r_cut_hide = session.view(cuts={"-x": 1.0})
+    assert r_cut_hide.ok, r_cut_hide.text
+    q_pick_cut = session.query(pick=[160, 120])
+    assert q_pick_cut.ok and "No hit." in q_pick_cut.text, q_pick_cut.text
+
+    # Reset cuts -> center pick should hit again
+    r_reset = session.view(cuts=[])
+    assert r_reset.ok and r_reset.png is not None, r_reset.text
+    q_pick_open = session.query(pick=[160, 120])
+    assert q_pick_open.ok and "Hit " in q_pick_open.text, q_pick_open.text
+
+    # Cross-kind top-level collision must fail cleanly
+    r_bad = session.build("def dup { box #888 0 0 0 0.1 0.1 0.1 }\nscene dup { box #888 0 0 0 0.1 0.1 0.1 }")
+    assert not r_bad.ok and "dup" in r_bad.text
+
+

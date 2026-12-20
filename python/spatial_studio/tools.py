@@ -13,17 +13,17 @@ from spatial_studio.replay import ReplayLog, ToolCallRecord
 SYSTEM_PROMPT = """\
 You are modeling in Spatial Studio (right-handed, Y-up, meters; unit suffixes mm/cm/m/km/ms/s/deg/rad).
 Work declaratively with `.studio` blocks:
-- `const NAME = expr` and `fn name(a, b) = expr` for shared parameters, palettes, and math/easing helpers (usable in `tex`, `mat`, `def`, `scene`).
-- `tex <name> 256 { clear/grad/rect/circle/ellipse/line/arc/poly/ring/text/checker/stripes/for/if/let ... }` for crisp 2D decals, signage, gauges, dials, and vector typography (`text #col x y h "STR" align=center`) in [0,1] UV space.
+- `const NAME = expr` and `fn name(a, b) = expr` for shared parameters, palettes, and math/easing helpers (usable in `tex`, `mat`, `def`, `scene`). Trig: `sin`/`cos`/`tan` (and `sind`/`cosd`/`tand`) take degrees; `sinr`/`cosr`/`tanr` take radians.
+- `tex <name> W [H] | WxH { clear/grad/rgrad/rect/circle/ellipse/line/arc/poly/ring/text/arc_text/clip_circle/clip_rect/checker/stripes/for/if/else/let ... }` for crisp rectangular (16..1024) 2D decals, gauges, dials, and vector typography (`text #col x y h "STR" align=center rot=deg max_w=..`, `arc_text #col cx cy r start span h "STR"`) in [0,1] UV space.
 - `mat <name> #hex [rough=.. metal=.. coat=.. trans=.. ior=.. sss=.. emit=..]` or multi-channel block:
-  `mat <name> { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; sss = ...; }`
-  Shader builtins: `x,y,z` (local pos), `wx,wy,wz` (world pos), `nx,ny,nz` (normal), `u,v` (UV), `ao` (baked ambient occlusion), `curv` (curvature), `t` (time), `fbm`, `voronoi` (`.dist/.edge/.cell`), `ridged`, `brick`, `weave`, `noise`, `sample(tex_name, u, v)`, `mix`/`lerp`, `remap`, `step`, `ramp`, `smooth`, `smoother`, `clamp`, `hypot`, `rgb`.
-- `def <name> [param=default ...] { ... }` reusable parametric assemblies (supports recursion up to depth 16 for branching/fractals), `scene <name> { sky/sun/camera/light/timeline ... }`.
-- Spatial combinators & control flow: `at`, `group <name>`, `paint <mat>`, `mirror x|y|z|xz [keep=1]`, `radial N [r=0 start=0 span=360 axis=y face=1]` (binds `i,a,u`), `grid nx [ny] nz [dx= dy= dz= centered=1]` (binds `ix,iy,iz,i`), `for var N | a,b,c | start..end[..step]`, `if/else`, `let`, `joint` (kinematic pivots using `t`).
-- Geometry: `box` (`bevel=`), `cyl` (`bevel=`, `r0`/`r1`), `ball`, `ring`, `rod`, `beam`, `lathe`, `extrude`, `tube`, `sweep`, `loft`, `surface`, `shell`, `warp`, `catenary`, `branch`, `hull`, `union`/`diff`/`intersect`, `sdf M [res=40] { ... }` (`smin`, `sdiff`, `sinter`, `round`, `onion`, `displace`, `mirror`, `for`, `if`, `let`), `subd M [levels=2] { v/f/crease }`, `scatter`, `drop`, `drape` (cloth sim), `decal`.
+  `mat <name> { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; ior = ...; sss = ...; }`
+  Shader builtins: `x,y,z` (local pos), `wx,wy,wz` (world pos), `nx,ny,nz` (normal), `u,v` (UV), `ao`, `curv`, `t`, `fbm`, `voronoi` (`.dist/.edge/.cell`), `ridged`, `brick`, `weave`, `noise`, `sample(tex_name, u, v)`, `mix`/`lerp`, `remap`, `step`, `ramp`, `smooth`, `smoother`, `clamp`, `saturate`, `hypot`, `rgb`/`vec3`, `hsv`, `luma`, `dot`, `cross`, `normalize`, `length`, `sind`/`sinr`.
+- `def <name> [param=default ...] { ... }` reusable parametric assemblies (supports recursion up to depth 16), `scene <name> { sky/sun/camera/light/timeline ... }`.
+- Spatial combinators & control flow: `at`, `group <name>`, `paint <mat>` or `paint old -> new ...`, `mirror x|y|z|xz [keep=1]`, `radial N [r=0 start=0 span=360 axis=y face=1]` (binds `i,a,u`), `grid nx [ny] nz [dx= dy= dz= centered=1]` (binds `ix,iy,iz,i`), `for var N | a,b,c | start..end[..step]`, `if/else if/else`, `let`, `joint name px py pz ax ay az angle [local=1] { ... }`. Add `bounds=0` on decorative backdrop groups/parts to exclude them from auto-framing bounds.
+- Geometry: `box` (`bevel=`), `cyl` (`bevel=`, `r0`/`r1`), `ball`, `ring`, `rod`, `beam`, `lathe`, `extrude`, `tube`, `sweep`, `loft`, `surface`, `shell`, `warp`, `catenary`, `branch`, `hull`, `union`/`diff`/`intersect`, `sdf M [res=40] { ... }` (`smin`, `sdiff`, `sinter`, `round`, `onion`, `displace`, `mirror`, `for`, `if/else`, `let`), `subd M [levels=2] { v/f/crease }`, `scatter`, `drop`, `drape`, `decal`.
 Workflow:
 1. Author named `const`, `fn`, `tex`, `mat`, `def`, and `scene` blocks with `build`.
-2. Inspect silhouettes with `view(mode="sheet")` or `view(mode="clay")`, verify contacts/clearances with `query`, then refine surgically with `edit` or `add`.
+2. Inspect silhouettes with `view(mode="sheet")` or `view(mode="clay")`, slice interiors with signed `cuts` (e.g. `["+x=0.0", "-z=-0.8"]`), verify contacts/clearances with `query` (supports bare names & globs like `**/saturn`), then refine surgically with `edit` or `add`.
 3. For look-dev realism, inspect with `view(mode="pathtrace", spp=16)` and for 4D motion use `view(mode="play", t0=0, t1=6)`.
 """
 
@@ -32,7 +32,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "name": "build",
         "description": (
-            "Define or replace one or more top-level `.studio` blocks (`tex`, `mat`, `def`, `scene`). "
+            "Define or replace one or more top-level `.studio` blocks (`const`, `fn`, `tex`, `mat`, `def`, `scene`). "
             "Compiles incrementally and renders the last supplied entry."
         ),
         "parameters": {
@@ -77,7 +77,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "name": "view",
         "description": (
-            "Inspect the active or named screen: change camera/orbit/focus/section cuts/time `t`, "
+            "Inspect the active or named screen: change camera/orbit/focus/bidirectional section cuts/time `t`, "
             "switch diagnostic modes (`lit`, `clay`, `wire`, `albedo`, `rough`, `normal`, `ao`, `curv`, `depth`), "
             "request a 2x2 turnaround `sheet`, a 360-deg `turntable` burst, a 4D `play` animation clip, "
             "or a GPU `pathtrace` look-dev frame."
@@ -120,13 +120,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "fov": {"type": "number", "description": "Vertical field of view in degrees."},
                 "ortho": {"type": "boolean", "description": "Use orthographic framing."},
-                "path": {"type": "string", "description": "Focus camera closely on an instance path."},
+                "path": {"type": "string", "description": "Focus camera closely on an instance path (supports bare names and `*`/`**` globs)."},
                 "cuts": {
+                    "description": (
+                        "World-space section-plane cuts: legacy max-only `[x, y, z]`, signed strings "
+                        "`[\"+x=0.0\", \"-z=-0.5\"]` (or `[\"x>0\", \"z<-0.5\"]`; `[]` clears), or dict "
+                        "`{\"+x\": 0.0, \"-z\": -0.5}` / `{\"min\": [...], \"max\": [...]}`."
+                    ),
+                },
+                "cuts_min": {
                     "type": "array",
                     "items": {"type": "number"},
                     "minItems": 3,
                     "maxItems": 3,
-                    "description": "World-space section-plane cuts [x, y, z].",
+                    "description": "Optional lower-bound world-space cut planes [x, y, z] (clips world < cuts_min).",
                 },
                 "time": {"type": "number", "description": "Evaluate 4D scene at time t (seconds)."},
                 "frames": {"type": "integer", "description": "Frame count for `turntable` or `play`."},
@@ -142,12 +149,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "query",
         "description": (
             "Query exact world-space geometry via the BVH spatial index: measure bounds/children/support/overlap "
-            "at `path`, ray-pick at image pixel `[px, py]`, read `.studio` source, or export `.glb`/`.usda`/`.html`."
+            "at `path` (supports bare names and `*`/`**` globs), ray-pick at image pixel `[px, py]`, "
+            "read `.studio` source, or export `.glb`/`.usda`/`.html`."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Instance path to measure (empty string for root)."},
+                "path": {"type": "string", "description": "Instance path or glob pattern to measure (empty string for root)."},
                 "pick": {
                     "type": "array",
                     "items": {"type": "number"},
@@ -161,6 +169,94 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+_CUT_INF = 1.0e6
+_AXIS_MAP = {"x": 0, "y": 1, "z": 2}
+
+
+def _apply_cut_rule(spec: str, cmin: list[float], cmax: list[float]) -> None:
+    s = spec.strip().lower().replace(" ", "")
+    if not s or s in ("none", "clear", "reset"):
+        return
+    # Forms: "+x=0.5", "-z=-0.2", "x>0.5", "x>=0.5", "z<-0.2", "z<=-0.2"
+    if len(s) >= 4 and s[0] in ("+", "-") and s[1] in _AXIS_MAP and s[2] == "=":
+        ax = _AXIS_MAP[s[1]]
+        val = float(s[3:])
+        if s[0] == "+":
+            cmax[ax] = val
+        else:
+            cmin[ax] = val
+        return
+    if len(s) >= 3 and s[0] in _AXIS_MAP:
+        ax = _AXIS_MAP[s[0]]
+        rest = s[1:]
+        if rest.startswith(">="):
+            cmax[ax] = float(rest[2:])
+            return
+        if rest.startswith(">"):
+            cmax[ax] = float(rest[1:])
+            return
+        if rest.startswith("<="):
+            cmin[ax] = float(rest[2:])
+            return
+        if rest.startswith("<"):
+            cmin[ax] = float(rest[1:])
+            return
+        if rest.startswith("="):
+            cmax[ax] = float(rest[1:])
+            return
+    raise ValueError(
+        f"Invalid cut plane '{spec}'; use e.g. '+x=0.0', '-z=-0.5', 'x>0', or 'z<-0.5'"
+    )
+
+
+def _parse_cuts(
+    cuts: list[float] | list[str] | dict[str, Any] | str | None,
+    cuts_min: list[float] | None = None,
+) -> tuple[list[float] | None, list[float] | None]:
+    if cuts is None and cuts_min is None:
+        return None, None
+    cmin = [-_CUT_INF, -_CUT_INF, -_CUT_INF]
+    cmax = [_CUT_INF, _CUT_INF, _CUT_INF]
+    if cuts is not None:
+        if isinstance(cuts, str):
+            for part in cuts.split(","):
+                if part.strip():
+                    _apply_cut_rule(part, cmin, cmax)
+        elif isinstance(cuts, dict):
+            if "min" in cuts:
+                cmin = [float(v) for v in cuts["min"]]
+            if "max" in cuts:
+                cmax = [float(v) for v in cuts["max"]]
+            for k, v in cuts.items():
+                if k in ("min", "max"):
+                    continue
+                ks = str(k).strip().lower().replace(" ", "")
+                if ks in ("+x", "+y", "+z", "x", "y", "z", "x>", "y>", "z>"):
+                    ax = _AXIS_MAP[ks.lstrip("+").rstrip(">")]
+                    cmax[ax] = float(v)
+                elif ks in ("-x", "-y", "-z", "x<", "y<", "z<"):
+                    ax = _AXIS_MAP[ks.lstrip("-").rstrip("<")]
+                    cmin[ax] = float(v)
+                else:
+                    raise ValueError(f"Unknown cut key '{k}'")
+        elif isinstance(cuts, (list, tuple)):
+            if len(cuts) == 0:
+                pass  # reset cuts
+            elif len(cuts) == 3 and all(isinstance(x, (int, float)) for x in cuts):
+                cmax = [float(x) for x in cuts]
+            elif all(isinstance(x, str) for x in cuts):
+                for item in cuts:
+                    _apply_cut_rule(item, cmin, cmax)
+            else:
+                raise ValueError(
+                    "cuts must be [x, y, z], a list of signed strings like ['+x=0', '-z=-0.5'], or a dict"
+                )
+        else:
+            raise ValueError(f"Unsupported cuts specification: {type(cuts).__name__}")
+    if cuts_min is not None:
+        cmin = [float(v) for v in cuts_min]
+    return cmin, cmax
 
 
 @dataclass
@@ -246,7 +342,8 @@ class StudioSession:
         fov: float | None = None,
         ortho: bool = False,
         path: str | None = None,
-        cuts: list[float] | None = None,
+        cuts: list[float] | list[str] | dict[str, Any] | str | None = None,
+        cuts_min: list[float] | None = None,
         time: float | None = None,
         frames: int = 12,
         t0: float = 0.0,
@@ -267,6 +364,7 @@ class StudioSession:
                 "ortho": ortho if ortho else None,
                 "path": path,
                 "cuts": cuts,
+                "cuts_min": cuts_min,
                 "time": time,
                 "frames": frames if mode in ("turntable", "play") else None,
                 "t0": t0 if mode == "play" else None,
@@ -280,6 +378,7 @@ class StudioSession:
             if screen:
                 self.engine.set_screen(screen)
 
+            parsed_min, parsed_max = _parse_cuts(cuts, cuts_min)
             raster_mode = mode if mode not in (None, "sheet", "turntable", "play", "pathtrace") else None
             view_stats = self.engine.set_view(
                 az=az,
@@ -290,7 +389,8 @@ class StudioSession:
                 ortho=ortho,
                 path=path,
                 mode=raster_mode,
-                cuts=cuts,
+                cuts=parsed_max,
+                cuts_min=parsed_min,
                 time=time,
             )
 

@@ -341,7 +341,7 @@ impl Bvh {
         origin: Vec3,
         dir: Vec3,
         max_t: f32,
-        cuts: Option<Vec3>,
+        cuts: Option<(Vec3, Vec3)>,
         exclude_item: Option<u32>,
     ) -> Option<RayHit> {
         if self.nodes.is_empty() {
@@ -378,8 +378,14 @@ impl Bvh {
                     if let Some((t, u, v)) = intersect_tri(origin, dir, tri.v0, tri.v1, tri.v2) {
                         if t > 1e-5 && t < best_t {
                             let pt = origin + dir * t;
-                            if let Some(c) = cuts {
-                                if pt.x > c.x || pt.y > c.y || pt.z > c.z {
+                            if let Some((cmin, cmax)) = cuts {
+                                if pt.x < cmin.x
+                                    || pt.y < cmin.y
+                                    || pt.z < cmin.z
+                                    || pt.x > cmax.x
+                                    || pt.y > cmax.y
+                                    || pt.z > cmax.z
+                                {
                                     continue;
                                 }
                             }

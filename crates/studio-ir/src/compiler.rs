@@ -174,6 +174,7 @@ impl SceneCompiler {
                 matrix: Mat4::IDENTITY,
                 material_id: mat_id,
                 path: "preview:1".into(),
+                include_in_bounds: true,
             });
         } else if target_stmt.op == "tex" {
             sky.studio_ibl = true;
@@ -184,8 +185,13 @@ impl SceneCompiler {
             mat.primary_tex = Some(tid);
             mat.wgsl_body = format!("  out.color = sampleTex({tid}u, in_uv).rgb;\n");
             materials.push(mat);
-            let quad = self.get_or_build_mesh("preview_tex_quad", &mut stats, || {
-                make_box(0.5, 0.5, 0.02, 0.0, 2, 50.0)
+            let tex_ref = &textures[tid as usize];
+            let aspect = (tex_ref.width as f32 / tex_ref.height.max(1) as f32).clamp(0.15, 6.0);
+            let qw = 0.5 * aspect.min(1.5);
+            let qh = qw / aspect;
+            let quad_key = format!("preview_tex_quad:{qw:.4}:{qh:.4}");
+            let quad = self.get_or_build_mesh(&quad_key, &mut stats, || {
+                make_box(qw, qh, 0.02, 0.0, 2, 50.0)
             })?;
             let mid = register_mesh(&mut meshes, &mut mesh_id_map, &quad);
             instances.push(InstanceIr {
@@ -195,6 +201,7 @@ impl SceneCompiler {
                 matrix: Mat4::IDENTITY,
                 material_id: mat_id,
                 path: "tex_quad:1".into(),
+                include_in_bounds: true,
             });
         } else {
             if screen != "scene" {
@@ -225,6 +232,7 @@ impl SceneCompiler {
                 stats: &mut stats,
                 stack: Vec::new(),
                 work: 0,
+                include_in_bounds: true,
             };
             state.expand_def(screen, &BTreeMap::new(), Mat4::IDENTITY, "", &env)?;
         }
@@ -234,10 +242,19 @@ impl SceneCompiler {
         }
 
         let mut bounds = Aabb::empty();
+        let mut all_bounds = Aabb::empty();
+        let mut any_bounded = false;
         let mut tri_count = 0usize;
         for inst in &instances {
-            bounds.expand_aabb(inst.world_bounds);
+            if inst.include_in_bounds {
+                bounds.expand_aabb(inst.world_bounds);
+                any_bounded = true;
+            }
+            all_bounds.expand_aabb(inst.world_bounds);
             tri_count += inst.mesh.tri_count();
+        }
+        if !any_bounded {
+            bounds = all_bounds;
         }
 
         stats.compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -356,17 +373,20 @@ fn compile_material(
         }
     }
 
-    // Block form: `mat name { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; sss = ...; emit = ...; alpha = ...; }`
+    // Block form: `mat name { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; ior = ...; sss = ...; emit = ...; alpha = ...; }`
     if let Some(block) = &stmt.block {
         let mut block_hex_colors: Vec<[f32; 3]> = Vec::new();
         let mut color_was_const = false;
         for s in &block.statements {
             if s.op == "let" {
                 // `let var expr` or `let var = expr`
-                let (var, expr_str) = parse_let_or_assign_rhs(&s.words)?;
-                let ast = parse_expr(&expr_str)?;
+                let (var, expr_str) = parse_let_or_assign_rhs(&s.words)
+                    .map_err(|e| annotate_err(e, &format!("mat {name}"), s.span.line))?;
+                let ast = parse_expr(&expr_str)
+                    .map_err(|e| annotate_err(e.into(), &format!("mat {name}"), s.span.line))?;
                 collect_hex_colors(&ast, base_env, &mut block_hex_colors);
-                let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx).map_err(studio_lang::LangError::from)?;
+                let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx)
+                    .map_err(|e| annotate_err(studio_lang::LangError::from(e).into(), &format!("mat {name}"), s.span.line))?;
                 emit_ctx.locals.insert(var.clone(), ty);
                 wgsl_lines.push(format!("  let l_{var} = {w};"));
                 continue;
@@ -380,11 +400,12 @@ fn compile_material(
                 (s.op.clone(), s.words.join(" "))
             } else {
                 return Err(IrError::Compile(format!(
-                    "mat '{name}' line {}: expected channel assignment",
+                    "in 'mat {name}' line {}: expected channel assignment",
                     s.span.line
                 )));
             };
-            let ast = parse_expr(&expr_str)?;
+            let ast = parse_expr(&expr_str)
+                .map_err(|e| annotate_err(e.into(), &format!("mat {name}"), s.span.line))?;
             // Track primary texture if `sample(tex, ...)` appears in `color`
             if chan == "color" {
                 if let Some(tid) = find_first_sample_tex(&ast, tex_map) {
@@ -425,7 +446,8 @@ fn compile_material(
                     _ => {}
                 }
             }
-            let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx).map_err(studio_lang::LangError::from)?;
+            let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx)
+                .map_err(|e| annotate_err(studio_lang::LangError::from(e).into(), &format!("mat {name}"), s.span.line))?;
             match chan.as_str() {
                 "color" => {
                     let expr_v3 = if ty == WgslType::Vec3 { w } else { format!("vec3f({w})") };
@@ -438,6 +460,7 @@ fn compile_material(
                 "coat" => wgsl_lines.push(format!("  out.coat = clamp({w}, 0.0, 1.0);")),
                 "coat_rough" => wgsl_lines.push(format!("  out.coat_rough = clamp({w}, 0.02, 1.0);")),
                 "trans" => wgsl_lines.push(format!("  out.trans = clamp({w}, 0.0, 1.0);")),
+                "ior" => wgsl_lines.push(format!("  out.ior = clamp({w}, 1.0, 2.6);")),
                 "sss" => wgsl_lines.push(format!("  out.sss = clamp({w}, 0.0, 1.0);")),
                 "bump" => {
                     wgsl_lines.push(format!("  out.bump = {w};"));
@@ -450,7 +473,8 @@ fn compile_material(
                 "alpha_cut" => wgsl_lines.push(format!("  out.alpha_cut = clamp({w}, 0.0, 1.0);")),
                 other => {
                     return Err(IrError::Compile(format!(
-                        "mat '{name}': unknown PBR channel '{other}'"
+                        "in 'mat {name}' line {}: unknown PBR channel '{other}'",
+                        s.span.line
                     )))
                 }
             }
@@ -579,6 +603,7 @@ struct ExpandState<'a> {
     stats: &'a mut CompileStats,
     stack: Vec<String>,
     work: usize,
+    include_in_bounds: bool,
 }
 
 impl<'a> ExpandState<'a> {
@@ -641,9 +666,9 @@ impl<'a> ExpandState<'a> {
         self.stack.push(name.to_string());
         let body = stmt.block_stmts()?.to_vec();
         let mut counts: HashMap<String, usize> = HashMap::new();
-        self.run_block(&body, &mut env, parent, prefix, &mut counts)?;
+        let res = self.run_block(&body, &mut env, parent, prefix, &mut counts);
         self.stack.pop();
-        Ok(())
+        res
     }
 
     fn next_path(prefix: &str, counts: &mut HashMap<String, usize>, name: &str) -> String {
@@ -656,7 +681,14 @@ impl<'a> ExpandState<'a> {
         }
     }
 
-    fn push_instance(&mut self, mesh: Arc<Mesh>, matrix: Mat4, mat_id: u32, path: String) -> Result<()> {
+    fn push_instance(
+        &mut self,
+        mesh: Arc<Mesh>,
+        matrix: Mat4,
+        mat_id: u32,
+        path: String,
+        include_in_bounds: bool,
+    ) -> Result<()> {
         if self.instances.len() >= 50_000 {
             return Err(IrError::Compile("scene exceeded 50,000 parts".into()));
         }
@@ -669,6 +701,7 @@ impl<'a> ExpandState<'a> {
             material_id: mat_id,
             path,
             world_bounds,
+            include_in_bounds,
         });
         Ok(())
     }
@@ -685,13 +718,23 @@ impl<'a> ExpandState<'a> {
         for stmt in stmts {
             self.spend(1)?;
             let op = stmt.op.as_str();
+            let ctx_name = self.stack.last().cloned().unwrap_or_else(|| "<root>".into());
+            let line = stmt.span.line;
             if op == "if" || (op == "else" && prev_if.is_some()) {
-                let block = stmt.block_stmts()?.to_vec();
+                let block = stmt
+                    .block_stmts()
+                    .map_err(|e| annotate_err(e.into(), &ctx_name, line))?
+                    .to_vec();
                 if op == "if" {
-                    let cond = eval_num(
-                        stmt.words.first().ok_or_else(|| IrError::Compile("if needs condition".into()))?,
-                        env,
-                    )?;
+                    if stmt.words.is_empty() {
+                        return Err(annotate_err(
+                            IrError::Compile("if needs condition".into()),
+                            &ctx_name,
+                            line,
+                        ));
+                    }
+                    let cond_src = stmt.words.join(" ");
+                    let cond = eval_num(&cond_src, env).map_err(|e| annotate_err(e, &ctx_name, line))?;
                     if cond != 0.0 {
                         let mut child_env = env.clone();
                         self.run_block(&block, &mut child_env, parent, prefix, counts)?;
@@ -705,9 +748,10 @@ impl<'a> ExpandState<'a> {
                         self.run_block(&block, &mut child_env, parent, prefix, counts)?;
                     }
                     prev_if = None;
-                } else if stmt.words.first().map(|s| s.as_str()) == Some("if") && stmt.words.len() == 2 {
+                } else if stmt.words.first().map(|s| s.as_str()) == Some("if") && stmt.words.len() >= 2 {
                     if prev_if == Some(false) {
-                        let cond = eval_num(&stmt.words[1], env)?;
+                        let cond_src = stmt.words[1..].join(" ");
+                        let cond = eval_num(&cond_src, env).map_err(|e| annotate_err(e, &ctx_name, line))?;
                         if cond != 0.0 {
                             let mut child_env = env.clone();
                             self.run_block(&block, &mut child_env, parent, prefix, counts)?;
@@ -715,12 +759,18 @@ impl<'a> ExpandState<'a> {
                         }
                     }
                 } else {
-                    return Err(IrError::Compile("invalid if/else syntax".into()));
+                    return Err(annotate_err(
+                        IrError::Compile("invalid if/else syntax".into()),
+                        &ctx_name,
+                        line,
+                    ));
                 }
                 continue;
             }
             prev_if = None;
-            self.exec_stmt(stmt, env, parent, prefix, counts)?;
+            if let Err(err) = self.exec_stmt(stmt, env, parent, prefix, counts) {
+                return Err(annotate_err(err, &ctx_name, line));
+            }
         }
         Ok(())
     }
@@ -735,6 +785,8 @@ impl<'a> ExpandState<'a> {
     ) -> Result<()> {
         let (args, opts) = stmt.split_fields();
         let op = stmt.op.as_str();
+        let prev_bounds = self.include_in_bounds;
+        let stmt_bounds = opt_num(&opts, "bounds", if prev_bounds { 1.0 } else { 0.0 }, env)? != 0.0;
 
         match op {
             "let" => {
@@ -744,21 +796,24 @@ impl<'a> ExpandState<'a> {
                 return Ok(());
             }
             "for" => {
-                if args.len() < 2 || args.len() % 2 != 0 {
-                    return Err(IrError::Compile("for requires pairs of `var spec`".into()));
-                }
+                let pairs = parse_for_pairs(&args)?;
                 let body = stmt.block_stmts()?.to_vec();
-                self.run_for_pairs(&args, &body, env, parent, prefix, counts)?;
-                return Ok(());
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_for_pairs(&pairs, &body, env, parent, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                return res;
             }
             "at" => {
                 let local = parse_transform_mat(&args, &opts, env)?;
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
-                return self.run_block(&body, &mut child_env, parent * local, prefix, counts);
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, parent * local, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                return res;
             }
             "group" => {
-                // `group name [tx ty tz] [rx= ry= rz= s= sx= sy= sz=] { ... }`
+                // `group name [tx ty tz] [rx= ry= rz= s= sx= sy= sz= bounds=0|1] { ... }`
                 let gname = args
                     .first()
                     .ok_or_else(|| IrError::Compile("group requires a name".into()))?;
@@ -767,20 +822,45 @@ impl<'a> ExpandState<'a> {
                 let path = Self::next_path(prefix, counts, gname);
                 let mut child_env = env.clone();
                 let mut sub_counts = HashMap::new();
-                return self.run_block(&body, &mut child_env, parent * local, &path, &mut sub_counts);
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, parent * local, &path, &mut sub_counts);
+                self.include_in_bounds = prev_bounds;
+                return res;
             }
             "paint" => {
-                // `paint M { ... }` — override material on all child geometry
-                let mat_tok = args
-                    .first()
-                    .ok_or_else(|| IrError::Compile("paint requires a material name or #color".into()))?;
-                let mat_id = self.resolve_mat(mat_tok, env)?;
+                // `paint M { ... }` (replace all) OR `paint old -> new [old2 -> new2 ...] { ... }` (targeted remap)
+                if args.is_empty() {
+                    return Err(IrError::Compile(
+                        "paint requires a material name/#color or `old -> new` remapping".into(),
+                    ));
+                }
+                let is_remap = args.iter().any(|a| *a == "->" || a.contains("->"));
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
-                self.run_block(&body, &mut child_env, parent, prefix, counts)?;
-                for inst in &mut self.instances[start_idx..] {
-                    inst.material_id = mat_id;
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, parent, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                res?;
+
+                if is_remap {
+                    let mappings = parse_paint_remaps(&args)?;
+                    let mut id_map: HashMap<u32, u32> = HashMap::new();
+                    for (from_tok, to_tok) in mappings {
+                        let from_id = self.resolve_mat(&from_tok, env)?;
+                        let to_id = self.resolve_mat(&to_tok, env)?;
+                        id_map.insert(from_id, to_id);
+                    }
+                    for inst in &mut self.instances[start_idx..] {
+                        if let Some(&new_id) = id_map.get(&inst.material_id) {
+                            inst.material_id = new_id;
+                        }
+                    }
+                } else {
+                    let mat_id = self.resolve_mat(args[0], env)?;
+                    for inst in &mut self.instances[start_idx..] {
+                        inst.material_id = mat_id;
+                    }
                 }
                 return Ok(());
             }
@@ -800,7 +880,10 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
-                self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts)?;
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                res?;
                 let mut current: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 for (ax_idx, scale_v) in axes.iter().enumerate() {
                     let r_mat = Mat4::from_scale(*scale_v);
@@ -827,12 +910,19 @@ impl<'a> ExpandState<'a> {
                             matrix: conj_mat,
                             material_id: inst.material_id,
                             path: format!("{}_m{}", inst.path, ax_idx + 1),
+                            include_in_bounds: inst.include_in_bounds,
                         });
                     }
                     current = next;
                 }
                 for inst in current {
-                    self.push_instance(inst.mesh, parent * inst.matrix, inst.material_id, inst.path)?;
+                    self.push_instance(
+                        inst.mesh,
+                        parent * inst.matrix,
+                        inst.material_id,
+                        inst.path,
+                        inst.include_in_bounds,
+                    )?;
                 }
                 return Ok(());
             }
@@ -861,8 +951,13 @@ impl<'a> ExpandState<'a> {
                 } else {
                     (count - 1) as f32
                 };
+                self.include_in_bounds = stmt_bounds;
+                let mut run_res = Ok(());
                 for i in 0..count {
-                    self.spend(1)?;
+                    if let Err(e) = self.spend(1) {
+                        run_res = Err(e);
+                        break;
+                    }
                     let frac = i as f32 / denom;
                     let ang_deg = start_deg + span_deg * frac;
                     let ang_rad = ang_deg.to_radians();
@@ -896,9 +991,13 @@ impl<'a> ExpandState<'a> {
                     child_env.set("i", Value::Num(i as f64));
                     child_env.set("a", Value::Num(ang_deg as f64));
                     child_env.set("u", Value::Num(frac as f64));
-                    self.run_block(&body, &mut child_env, parent * local, prefix, counts)?;
+                    if let Err(e) = self.run_block(&body, &mut child_env, parent * local, prefix, counts) {
+                        run_res = Err(e);
+                        break;
+                    }
                 }
-                return Ok(());
+                self.include_in_bounds = prev_bounds;
+                return run_res;
             }
             "grid" => {
                 // `grid nx nz [dx=1 dz=1 centered=1] { ... }` or `grid nx ny nz [dx=1 dy=1 dz=1 centered=1] { ... }`
@@ -932,10 +1031,15 @@ impl<'a> ExpandState<'a> {
                 let oz = if centered { (nz - 1) as f32 * 0.5 } else { 0.0 };
                 let body = stmt.block_stmts()?.to_vec();
                 let mut lin = 0i32;
-                for iy in 0..ny {
+                self.include_in_bounds = stmt_bounds;
+                let mut run_res = Ok(());
+                'grid_outer: for iy in 0..ny {
                     for iz in 0..nz {
                         for ix in 0..nx {
-                            self.spend(1)?;
+                            if let Err(e) = self.spend(1) {
+                                run_res = Err(e);
+                                break 'grid_outer;
+                            }
                             let tr = Mat4::from_translation(Vec3::new(
                                 (ix as f32 - ox) * dx,
                                 (iy as f32 - oy) * dy,
@@ -946,18 +1050,22 @@ impl<'a> ExpandState<'a> {
                             child_env.set("iy", Value::Num(iy as f64));
                             child_env.set("iz", Value::Num(iz as f64));
                             child_env.set("i", Value::Num(lin as f64));
-                            self.run_block(&body, &mut child_env, parent * tr, prefix, counts)?;
+                            if let Err(e) = self.run_block(&body, &mut child_env, parent * tr, prefix, counts) {
+                                run_res = Err(e);
+                                break 'grid_outer;
+                            }
                             lin += 1;
                         }
                     }
                 }
-                return Ok(());
+                self.include_in_bounds = prev_bounds;
+                return run_res;
             }
             "joint" => {
-                // `joint name px py pz ax ay az angle_expr { ... }`
+                // `joint name px py pz ax ay az angle_expr [local=0|1] { ... }`
                 if args.len() != 8 {
                     return Err(IrError::Compile(
-                        "joint expects: joint name px py pz ax ay az angle { ... }".into(),
+                        "joint expects: joint name px py pz ax ay az angle [local=1] { ... }".into(),
                     ));
                 }
                 let jname = args[0];
@@ -965,7 +1073,14 @@ impl<'a> ExpandState<'a> {
                 let axis = Vec3::new(eval_num(args[4], env)?, eval_num(args[5], env)?, eval_num(args[6], env)?)
                     .normalize_or_zero();
                 let ang = eval_num(args[7], env)?.to_radians();
-                let rot = if axis.length_squared() > 0.5 {
+                let local_frame = opt_num(&opts, "local", 0.0, env)? != 0.0;
+                let rot = if local_frame {
+                    if axis.length_squared() > 0.5 {
+                        Mat4::from_translation(pivot) * Mat4::from_axis_angle(axis, ang)
+                    } else {
+                        Mat4::from_translation(pivot)
+                    }
+                } else if axis.length_squared() > 0.5 {
                     Mat4::from_translation(pivot)
                         * Mat4::from_axis_angle(axis, ang)
                         * Mat4::from_translation(-pivot)
@@ -976,7 +1091,10 @@ impl<'a> ExpandState<'a> {
                 let path = Self::next_path(prefix, counts, jname);
                 let mut child_env = env.clone();
                 let mut sub_counts = HashMap::new();
-                return self.run_block(&body, &mut child_env, parent * rot, &path, &mut sub_counts);
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, parent * rot, &path, &mut sub_counts);
+                self.include_in_bounds = prev_bounds;
+                return res;
             }
             "camera" if args.len() == 6 || args.len() == 7 => {
                 let eye = [eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?];
@@ -1056,10 +1174,10 @@ impl<'a> ExpandState<'a> {
                 let mat_id = self.resolve_mat(args[0], env)?;
                 let (mesh, local_pose) = self.build_shape(op, &args[1..], &opts, env)?;
                 let path = Self::next_path(prefix, counts, op);
-                return self.push_instance(mesh, parent * local_pose, mat_id, path);
+                return self.push_instance(mesh, parent * local_pose, mat_id, path, stmt_bounds);
             }
             "sdf" => {
-                // `sdf M [res=44] [tx ty tz] [rot/scale] { ... }`
+                // `sdf M [res=44] [tx ty tz] [rot/scale] [bounds=0|1] { ... }`
                 if args.is_empty() {
                     return Err(IrError::Compile("sdf requires a material".into()));
                 }
@@ -1075,10 +1193,10 @@ impl<'a> ExpandState<'a> {
                     .compiler
                     .get_or_build_mesh(&cache_key, self.stats, || polygonize_sdf(&node, res))?;
                 let path = Self::next_path(prefix, counts, "sdf");
-                return self.push_instance(mesh, parent * local, mat_id, path);
+                return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
             }
             "subd" => {
-                // `subd M [levels=2] [sharp=70] { v x y z; ...; f i0 i1 i2 i3; ...; crease a b s; }`
+                // `subd M [levels=2] [sharp=70] [bounds=0|1] { v x y z; ...; f i0 i1 i2 i3; ...; crease a b s; }`
                 if args.is_empty() {
                     return Err(IrError::Compile("subd requires a material".into()));
                 }
@@ -1094,7 +1212,7 @@ impl<'a> ExpandState<'a> {
                     subdivide_catmull_clark(&cage, levels, sharp)
                 })?;
                 let path = Self::next_path(prefix, counts, "subd");
-                return self.push_instance(mesh, parent * local, mat_id, path);
+                return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
             }
             "shell" => {
                 // `shell thickness { ... }`
@@ -1106,7 +1224,10 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
-                self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts)?;
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 for inst in produced {
                     let baked = inst.mesh.transform(inst.matrix);
@@ -1119,7 +1240,7 @@ impl<'a> ExpandState<'a> {
                     let shelled = self
                         .compiler
                         .get_or_build_mesh(&key, self.stats, || make_shell(&baked, thickness, sharp))?;
-                    self.push_instance(shelled, parent, inst.material_id, inst.path)?;
+                    self.push_instance(shelled, parent, inst.material_id, inst.path, inst.include_in_bounds)?;
                 }
                 return Ok(());
             }
@@ -1135,7 +1256,10 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
-                self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts)?;
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 for inst in produced {
                     let mut m = inst.mesh.transform(inst.matrix);
@@ -1155,7 +1279,7 @@ impl<'a> ExpandState<'a> {
                     }
                     let mut warped = Mesh::new(new_verts, m.indices)?.with_split_normals(50.0)?;
                     bake_ao_and_curvature(&mut warped, self.compiler.bake_ao_rays);
-                    self.push_instance(Arc::new(warped), parent, inst.material_id, inst.path)?;
+                    self.push_instance(Arc::new(warped), parent, inst.material_id, inst.path, inst.include_in_bounds)?;
                 }
                 return Ok(());
             }
@@ -1164,7 +1288,10 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
-                self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts)?;
+                self.include_in_bounds = stmt_bounds;
+                let run_res = self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                run_res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 if produced.len() < 2 {
                     return Err(IrError::Compile(format!("{op} requires at least 2 solids")));
@@ -1209,7 +1336,7 @@ impl<'a> ExpandState<'a> {
                     Arc::new(m)
                 };
                 let path = Self::next_path(prefix, counts, op);
-                return self.push_instance(mesh, parent, mat_id, path);
+                return self.push_instance(mesh, parent, mat_id, path, stmt_bounds);
             }
             "drop" => {
                 // `drop [max_dist=5] { ... }`: build child items, then raycast downward onto prior scene geometry!
@@ -1218,7 +1345,10 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
-                self.run_block(&body, &mut child_env, parent, prefix, counts)?;
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, parent, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                res?;
                 if !collider.tris.is_empty() && self.instances.len() > start_idx {
                     let mut group_bounds = Aabb::empty();
                     for inst in &self.instances[start_idx..] {
@@ -1238,7 +1368,7 @@ impl<'a> ExpandState<'a> {
                 return Ok(());
             }
             "drape" => {
-                // `drape M x y z w d [nx=16] [nz=16] [pin=none|top|corners|edges] [steps=45]`
+                // `drape M x y z w d [nx=16] [nz=16] [pin=none|top|corners|edges] [steps=45] [bounds=0|1]`
                 if args.len() < 6 {
                     return Err(IrError::Compile("drape expects: drape M x y z w d [options]".into()));
                 }
@@ -1271,7 +1401,7 @@ impl<'a> ExpandState<'a> {
                 )?;
                 bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
                 let path = Self::next_path(prefix, counts, "drape");
-                return self.push_instance(Arc::new(m), Mat4::IDENTITY, mat_id, path);
+                return self.push_instance(Arc::new(m), Mat4::IDENTITY, mat_id, path, stmt_bounds);
             }
             "scatter" => {
                 // `scatter target_prefix [count=32] [min_dist=0.1] [slope_max=45] [align=normal|up] [smin=0.8] [smax=1.2] [seed=1] { ... }`
@@ -1326,6 +1456,8 @@ impl<'a> ExpandState<'a> {
                 let body = stmt.block_stmts()?.to_vec();
                 let scatter_path = Self::next_path(prefix, counts, "scatter");
                 let mut sub_counts = HashMap::new();
+                self.include_in_bounds = stmt_bounds;
+                let mut run_res = Ok(());
                 for sample in samples {
                     let mut child_env = env.clone();
                     child_env.set("i", Value::Num(sample.index as f64));
@@ -1333,9 +1465,13 @@ impl<'a> ExpandState<'a> {
                     child_env.set("sy_pos", Value::Num(sample.pos.y as f64));
                     child_env.set("sz_pos", Value::Num(sample.pos.z as f64));
                     let m = sample.matrix(align_normal);
-                    self.run_block(&body, &mut child_env, m, &scatter_path, &mut sub_counts)?;
+                    if let Err(e) = self.run_block(&body, &mut child_env, m, &scatter_path, &mut sub_counts) {
+                        run_res = Err(e);
+                        break;
+                    }
                 }
-                return Ok(());
+                self.include_in_bounds = prev_bounds;
+                return run_res;
             }
             _ => {}
         }
@@ -1346,38 +1482,39 @@ impl<'a> ExpandState<'a> {
                 let local = parse_transform_mat(&args, &opts, env)?;
                 let mut overrides = BTreeMap::new();
                 for (k, v) in &opts {
-                    if !matches!(*k, "s" | "sx" | "sy" | "sz" | "rx" | "ry" | "rz") {
+                    if !matches!(*k, "s" | "sx" | "sy" | "sz" | "rx" | "ry" | "rz" | "bounds") {
                         overrides.insert(k.to_string(), eval_expr(&parse_expr(v)?, env)?);
                     }
                 }
                 let path = Self::next_path(prefix, counts, op);
-                return self.expand_def(op, &overrides, parent * local, &path, env);
+                self.include_in_bounds = stmt_bounds;
+                let res = self.expand_def(op, &overrides, parent * local, &path, env);
+                self.include_in_bounds = prev_bounds;
+                return res;
             }
         }
 
         Err(IrError::Compile(format!(
-            "line {}: unknown statement or invalid arguments for '{op}'",
-            stmt.span.line
+            "unknown statement or invalid arguments for '{op}'"
         )))
     }
 
     fn run_for_pairs(
         &mut self,
-        pairs: &[&str],
+        pairs: &[(String, String)],
         body: &[Statement],
         env: &mut EvalContext,
         parent: Mat4,
         prefix: &str,
         counts: &mut HashMap<String, usize>,
     ) -> Result<()> {
-        let var = pairs[0];
-        let spec = pairs[1];
-        let rest = &pairs[2..];
+        let (var, spec) = &pairs[0];
+        let rest = &pairs[1..];
         let seq = eval_for_spec(spec, env)?;
         for val in seq {
             self.spend(1)?;
             let mut child_env = env.clone();
-            child_env.set(var, val);
+            child_env.set(var.as_str(), val);
             if rest.is_empty() {
                 self.run_block(body, &mut child_env, parent, prefix, counts)?;
             } else {
@@ -1758,6 +1895,83 @@ fn split_range_outside_parens(s: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+fn annotate_err(err: IrError, ctx: &str, line: usize) -> IrError {
+    let msg = err.to_string();
+    if msg.contains("in '") && msg.contains("line ") {
+        return err;
+    }
+    let clean = msg.strip_prefix("Compile error: ").unwrap_or(&msg);
+    IrError::Compile(format!("in '{ctx}' line {line}: {clean}"))
+}
+
+fn parse_for_pairs(args: &[&str]) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let var = args[i].to_string();
+        i += 1;
+        if i >= args.len() {
+            return Err(IrError::Compile(format!(
+                "for variable '{var}' is missing an iteration range or list"
+            )));
+        }
+        let mut spec = args[i].to_string();
+        i += 1;
+        while i < args.len() {
+            let trimmed_end = spec.trim_end();
+            let next = args[i];
+            if trimmed_end.ends_with(',') || next.starts_with(',') {
+                spec.push_str(next);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        pairs.push((var, spec));
+    }
+    if pairs.is_empty() {
+        return Err(IrError::Compile("for requires pairs of `var spec`".into()));
+    }
+    Ok(pairs)
+}
+
+fn parse_paint_remaps(args: &[&str]) -> Result<Vec<(String, String)>> {
+    let mut flat: Vec<String> = Vec::new();
+    for &tok in args {
+        if tok == "->" {
+            flat.push("->".to_string());
+        } else if let Some(pos) = tok.find("->") {
+            let lhs = &tok[..pos];
+            let rhs = &tok[pos + 2..];
+            if !lhs.is_empty() {
+                flat.push(lhs.to_string());
+            }
+            flat.push("->".to_string());
+            if !rhs.is_empty() {
+                flat.push(rhs.to_string());
+            }
+        } else {
+            flat.push(tok.to_string());
+        }
+    }
+    if flat.len() % 3 != 0 {
+        return Err(IrError::Compile(
+            "paint remap expects `paint old -> new [old2 -> new2 ...] { ... }`".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(flat.len() / 3);
+    for chunk in flat.chunks_exact(3) {
+        if chunk[1] != "->" {
+            return Err(IrError::Compile(format!(
+                "paint remap expects `old -> new`, got `{} {} {}`",
+                chunk[0], chunk[1], chunk[2]
+            )));
+        }
+        out.push((chunk[0].clone(), chunk[2].clone()));
+    }
+    Ok(out)
+}
+
 fn eval_for_spec(spec: &str, env: &EvalContext) -> Result<Vec<Value>> {
     if let Some(parts) = split_range_outside_parens(spec) {
         if parts.len() == 2 || parts.len() == 3 {
@@ -1790,7 +2004,8 @@ fn eval_for_spec(spec: &str, env: &EvalContext) -> Result<Vec<Value>> {
         let items = split_top_level(spec, b',');
         return Ok(items
             .into_iter()
-            .map(|item| eval_expr(&parse_expr(&item)?, env))
+            .filter(|item| !item.trim().is_empty())
+            .map(|item| eval_expr(&parse_expr(item.trim())?, env))
             .collect::<studio_lang::Result<_>>()?);
     }
     let n = eval_num(spec, env)?.round() as i32;
@@ -1828,6 +2043,27 @@ fn parse_vec3_list(words: &[&str], env: &EvalContext) -> Result<Vec<Vec3>> {
     Ok(out)
 }
 
+fn collect_sdf_for_pairs(
+    pairs: &[(String, String)],
+    body: &[Statement],
+    env: &EvalContext,
+    out: &mut Vec<SdfNode>,
+) -> Result<()> {
+    let (var, spec) = &pairs[0];
+    let rest = &pairs[1..];
+    let seq = eval_for_spec(spec, env)?;
+    for val in seq {
+        let mut child_env = env.clone();
+        child_env.set(var.as_str(), val);
+        if rest.is_empty() {
+            collect_sdf_children(body, &child_env, out)?;
+        } else {
+            collect_sdf_for_pairs(rest, body, &child_env, out)?;
+        }
+    }
+    Ok(())
+}
+
 fn collect_sdf_children(
     stmts: &[Statement],
     env: &EvalContext,
@@ -1846,24 +2082,16 @@ fn collect_sdf_children(
             }
             "for" => {
                 prev_if = None;
-                if args.len() != 2 {
-                    return Err(IrError::Compile("sdf for requires `for var spec { ... }`".into()));
-                }
-                let seq = eval_for_spec(args[1], &local_env)?;
+                let pairs = parse_for_pairs(&args)?;
                 let body = s.block_stmts()?;
-                for val in seq {
-                    let mut child_env = local_env.clone();
-                    child_env.set(args[0], val);
-                    collect_sdf_children(body, &child_env, out)?;
-                }
+                collect_sdf_for_pairs(&pairs, body, &local_env, out)?;
             }
             "if" => {
-                let cond = eval_num(
-                    s.words
-                        .first()
-                        .ok_or_else(|| IrError::Compile("sdf if needs condition".into()))?,
-                    &local_env,
-                )?;
+                if s.words.is_empty() {
+                    return Err(IrError::Compile("sdf if needs condition".into()));
+                }
+                let cond_src = s.words.join(" ");
+                let cond = eval_num(&cond_src, &local_env)?;
                 if cond != 0.0 {
                     collect_sdf_children(s.block_stmts()?, &local_env, out)?;
                     prev_if = Some(true);
@@ -1872,10 +2100,23 @@ fn collect_sdf_children(
                 }
             }
             "else" if prev_if.is_some() => {
-                if prev_if == Some(false) {
-                    collect_sdf_children(s.block_stmts()?, &local_env, out)?;
+                if s.words.is_empty() {
+                    if prev_if == Some(false) {
+                        collect_sdf_children(s.block_stmts()?, &local_env, out)?;
+                    }
+                    prev_if = None;
+                } else if s.words.first().map(|w| w.as_str()) == Some("if") && s.words.len() >= 2 {
+                    if prev_if == Some(false) {
+                        let cond_src = s.words[1..].join(" ");
+                        let cond = eval_num(&cond_src, &local_env)?;
+                        if cond != 0.0 {
+                            collect_sdf_children(s.block_stmts()?, &local_env, out)?;
+                            prev_if = Some(true);
+                        }
+                    }
+                } else {
+                    return Err(IrError::Compile("invalid sdf if/else syntax".into()));
                 }
-                prev_if = None;
             }
             _ => {
                 prev_if = None;

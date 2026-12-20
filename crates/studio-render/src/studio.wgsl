@@ -25,6 +25,7 @@ struct Frame {
     sunColorAmbient: vec4f,// rgb = sun color, w = ambient
     skyFog: vec4f,         // rgb = sky color, w = fog density
     cutLights: vec4f,      // xyz = max cut planes, w = num_lights
+    cutMin: vec4f,         // xyz = min cut planes, w = unused
     lens: vec4f,           // x = near, y = far, z = ortho_span, w = persp_tan_half_fov
     timeParams: vec4f,     // x = time t, y = render_mode (0=lit,1=clay,2=wire,3=albedo,4=rough,5=normal,6=ao,7=curv,8=depth), z = width, w = height
     lights: array<Light, 32>,
@@ -54,6 +55,15 @@ fn smootherstep(lo: f32, hi: f32, x: f32) -> f32 {
 fn remap(x: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
     let den = select(b - a, 1e-6, abs(b - a) < 1e-6);
     return c + (d - c) * ((x - a) / den);
+}
+fn luma3(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+fn hsvToLinearRgb(h: f32, s: f32, v: f32) -> vec3f {
+    let k = vec3f(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    let p = abs(fract(vec3f(h) + k) * 6.0 - 3.0);
+    let srgb = clamp(v, 0.0, 10.0) * mix(vec3f(1.0), clamp(p - 1.0, vec3f(0.0), vec3f(1.0)), clamp(s, 0.0, 1.0));
+    return pow(max(srgb, vec3f(0.0)), vec3f(2.2));
 }
 
 fn hash3(p: vec3f) -> f32 {
@@ -230,7 +240,7 @@ struct ShadowOut {
 }
 
 @fragment fn clipShadow(i: ShadowOut) {
-    if (any(i.world > frame.cutLights.xyz)) { discard; }
+    if (any(i.world > frame.cutLights.xyz) || any(i.world < frame.cutMin.xyz)) { discard; }
 }
 
 // Dual-paraboloid local point light shadow pass (slot passed via frame.timeParams.w in shadow pass or uniform)
@@ -387,7 +397,7 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
 }
 
 @fragment fn fsMain(i: FragIn, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    if (any(i.world > frame.cutLights.xyz)) { discard; }
+    if (any(i.world > frame.cutLights.xyz) || any(i.world < frame.cutMin.xyz)) { discard; }
     var n = normalize(select(-i.normal, i.normal, front));
     let mode = i32(round(frame.timeParams.y));
 

@@ -191,3 +191,230 @@ fn test_expressiveness_upgrades() {
     assert_eq!(w1.stats.tex_cache_hits, 1);
 }
 
+#[test]
+fn test_tier1_compiler_fixes() {
+    // 1. Cross-kind top-level name collision must be rejected cleanly
+    let collision_src = r#"
+def shared_name {
+  box #888 0 0 0 0.2 0.2 0.2
+}
+scene shared_name {
+  box #444 0 0 0 1 0.1 1
+}
+"#;
+    let err = Project::from_source(collision_src).expect_err("expected cross-kind collision error");
+    let msg = err.to_string();
+    assert!(msg.contains("shared_name"), "unexpected error: {msg}");
+
+    // Same-kind replacement via upsert must still succeed
+    let mut proj = Project::from_source("def gadget { box #888 0 0 0 0.2 0.2 0.2 }\nscene s { gadget }")
+        .expect("parse valid");
+    proj.apply_build("def gadget { ball #999 0 0.1 0 0.1 }")
+        .expect("same-kind replace should succeed");
+
+    // 2. Line-numbered error annotation inside def/scene/mat
+    let bad_src = r#"
+scene broken {
+  box #888 0 0 0 0.2 0.2 0.2
+  box #888 0 0 0 unknown_ident 0.2 0.2
+}
+"#;
+    let bad_proj = Project::from_source(bad_src).expect("parse syntax ok");
+    let mut compiler = SceneCompiler::new();
+    let cerr = compiler
+        .compile(&bad_proj, "broken", 0.0)
+        .expect_err("expected compile error on unknown_ident");
+    let cmsg = cerr.to_string();
+    assert!(
+        cmsg.contains("broken") && cmsg.contains("line"),
+        "expected annotated line/def error, got: {cmsg}"
+    );
+
+    // 3. Block mat `ior`, WGSL vector/color/trig helpers, general field swizzle,
+    //    whitespace-safe `if / else if / else` and comma-list `for` in 3D, SDF, and tex.
+    let tier1_src = r#"
+tex strip 64 {
+  clear #102030
+  for x 0.2, 0.5, 0.8 {
+    if (x < 0.3) {
+      circle #ff3333 x 0.5 0.08
+    } else if (x < 0.6) {
+      circle #33ff33 x 0.5 0.08
+    } else {
+      circle #3333ff x 0.5 0.08
+    }
+  }
+}
+
+mat crystal_shader {
+  let nrm = normalize(vec3(nx, ny, nz))
+  let tex_col = sample(strip, u, v)
+  let c = hsv(fract(u + luma(tex_col)), 0.65, saturate(dot(nrm, vec3(0, 1, 0)) + 0.35))
+  let k = length(cross(nrm, vec3(1, 0, 0)))
+  color = mix(c, vec3(tex_col.r, tex_col.g, tex_col.b), 0.25)
+  rough = saturate(0.08 + 0.1 * k * sind(30) + 0.05 * cosr(0.5))
+  trans = 0.85
+  ior = 1.52
+}
+
+scene tier1_scene {
+  for x -0.4, 0.0, 0.4 {
+    if (x < -0.1) {
+      box crystal_shader x (0.1 + sind(30) * 0.1) 0 0.12 0.12 0.12
+    } else if (x > 0.1) {
+      cyl crystal_shader x (0.1 + sinr(pi / 6) * 0.1) 0 0.06 0.12
+    } else {
+      sdf crystal_shader res=18 x 0.15 0 {
+        smin 0.02 {
+          for dx -0.05, 0.05 {
+            if (dx < 0) {
+              ball dx 0 0 0.06
+            } else {
+              ball dx 0 0 0.05
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+    let p = Project::from_source(tier1_src).expect("parse tier1_scene");
+    let mut comp = SceneCompiler::new();
+    comp.bake_ao_rays = 4;
+    let w = comp.compile(&p, "tier1_scene", 0.0).expect("compile tier1_scene");
+    assert_eq!(w.instances.len(), 3);
+    let crystal = w
+        .materials
+        .iter()
+        .find(|m| m.name == "crystal_shader")
+        .expect("crystal_shader material");
+    assert!(
+        crystal.wgsl_body.contains("out.ior = clamp("),
+        "expected emitted out.ior in WGSL:\n{}",
+        crystal.wgsl_body
+    );
+    assert!(crystal.wgsl_body.contains("hsvToLinearRgb("));
+    assert!(crystal.wgsl_body.contains("luma3("));
+    assert!(crystal.wgsl_body.contains("dot("));
+    assert!(crystal.wgsl_body.contains("cross("));
+    assert!(crystal.wgsl_body.contains("normalize("));
+    assert!(crystal.wgsl_body.contains("length("));
+    assert!(crystal.wgsl_body.contains("clamp("));
+}
+
+#[test]
+fn test_tier2_ergonomics_canvas_cuts_and_queries() {
+    use glam::Vec3;
+    use studio_ir::View;
+
+    let tier2_src = r#"
+tex panel_hud 256x128 {
+  rgrad #1b2c44 #090e18 0.5 0.5 0.6
+  clip_circle 0.25 0.5 0.36 {
+    ring #45d1ff 0.25 0.5 0.32 0.03
+    arc_text #f4ecd8 0.25 0.5 0.22 -140 -40 0.09 "DEPTH"
+  }
+  clip_rect 0.52 0.15 0.44 0.70 {
+    rect #132236 0.50 0.10 0.50 0.80
+    text #ffd166 0.74 0.50 0.18 "WIDE LABEL TEXT" align=center rot=12 max_w=0.38
+  }
+}
+
+mat hud_mat {
+  color = sample(panel_hud, u, v)
+  rough = 0.35
+}
+mat brass #c99a44 rough=0.25 metal=0.9
+mat steel #8a95a5 rough=0.35 metal=0.88
+mat copper #b8673a rough=0.30 metal=0.9
+
+def twin_part {
+  group left { box brass -0.1 0.1 0 0.1 0.1 0.1 }
+  group right { box steel 0.1 0.1 0 0.1 0.1 0.1 }
+}
+
+scene tier2_scene {
+  camera 0 0.5 2.0 0 0.2 0 40
+  // Huge ocean floor excluded from bounds
+  box #223344 0 -1.0 0 80 0.1 80 bounds=0
+
+  // Targeted paint: remap only brass -> copper, leave steel intact
+  group remapped {
+    paint brass -> copper {
+      twin_part
+    }
+  }
+
+  // joint with local=1 places child directly at pivot (0.5, 0.2, 0.0)
+  joint arm_local 0.5 0.2 0.0 0 1 0 90 local=1 {
+    group tip { box brass 0 0 0 0.1 0.1 0.1 }
+  }
+  // Prefix-collision check: "arm_local_extra" must not be sliced when querying "arm_local"
+  group arm_local_extra {
+    box steel -0.6 0.2 0.0 0.1 0.1 0.1
+  }
+
+  decal hud_mat 0 0.35 0.4 0.4 0.2
+}
+"#;
+    let p = Project::from_source(tier2_src).expect("parse tier2_scene");
+    let mut comp = SceneCompiler::new();
+    comp.bake_ao_rays = 4;
+    let w = comp.compile(&p, "tier2_scene", 0.0).expect("compile tier2_scene");
+
+    // 1. Rectangular texture dimensions & non-empty RGBA
+    assert_eq!(w.textures.len(), 1);
+    assert_eq!(w.textures[0].width, 256);
+    assert_eq!(w.textures[0].height, 128);
+    assert_eq!(w.textures[0].rgba.len(), 256 * 128 * 4);
+
+    // 2. bounds=0 keeps world.bounds tight (< 5m span, NOT 80m)
+    let span = w.bounds.max - w.bounds.min;
+    assert!(span.x < 5.0 && span.z < 5.0, "bounds=0 was not excluded: span={span:?}");
+
+    // 3. Targeted paint: remapped/left uses copper, remapped/right stays steel
+    let copper_id = w.materials.iter().position(|m| m.name == "copper").expect("copper mat") as u32;
+    let steel_id = w.materials.iter().position(|m| m.name == "steel").expect("steel mat") as u32;
+    let left_inst = w.instances.iter().find(|i| i.path.contains("remapped") && i.path.contains("left")).expect("left");
+    let right_inst = w.instances.iter().find(|i| i.path.contains("remapped") && i.path.contains("right")).expect("right");
+    assert_eq!(left_inst.material_id, copper_id, "brass should have been remapped to copper");
+    assert_eq!(right_inst.material_id, steel_id, "steel should remain untouched");
+
+    // 4. joint local=1 puts child center at (0.5, 0.2, 0.0)
+    let tip_inst = w.instances.iter().find(|i| i.path.contains("tip")).expect("tip");
+    let tip_center = (tip_inst.world_bounds.min + tip_inst.world_bounds.max) * 0.5;
+    assert!(
+        (tip_center - Vec3::new(0.5, 0.2, 0.0)).length() < 0.02,
+        "joint local=1 center mismatch: {tip_center:?}"
+    );
+
+    // 5. Glob and bare-segment locate + prefix boundary guard
+    let space = w.build_space();
+    assert!(!space.locate("tip").expect("bare locate").1.is_empty(), "bare segment match failed");
+    assert!(!space.locate("**/tip").expect("recursive glob").1.is_empty(), "recursive glob failed");
+    assert!(!space.locate("remapped/*").expect("single-star glob").1.is_empty(), "single-star glob failed");
+    let m_report = space.measure("arm_local").expect("measure arm_local");
+    assert!(m_report.contains("arm_local"));
+
+    // 6. Bidirectional cuts in BVH pick: camera aimed straight at tip (0.5, 0.2, 0.0)
+    let view = View {
+        eye: Vec3::new(0.5, 0.2, 1.5),
+        target: Vec3::new(0.5, 0.2, 0.0),
+        near: 0.05,
+        far: 20.0,
+        span: 0.0,
+        fov: 40.0,
+    };
+    let hit_uncut = space
+        .pick(view, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), 50.0, 50.0, 100, 100)
+        .expect("pick uncut");
+    assert!(hit_uncut.starts_with("Hit "), "expected uncut hit on tip, got: {hit_uncut}");
+    // Clip x < 0.6 -> tip at x=0.5 is clipped away!
+    let hit_cut_min = space
+        .pick(view, (Vec3::new(0.6, -1.0e6, -1.0e6), Vec3::splat(1.0e6)), 50.0, 50.0, 100, 100)
+        .expect("pick cut min");
+    assert_eq!(hit_cut_min, "No hit.", "expected tip at x=0.5 to be clipped by cut_min.x=0.6");
+}
+
+

@@ -39,7 +39,7 @@ pub fn build_glb(world: &CompiledWorld) -> Result<Vec<u8>> {
 
     // 1. Embed 2D canvas textures as PNG bufferViews
     for tex in &world.textures {
-        let img = RgbaImage::from_raw(tex.size, tex.size, tex.rgba.clone())
+        let img = RgbaImage::from_raw(tex.width, tex.height, tex.rgba.clone())
             .ok_or_else(|| ExportError::Export("invalid RGBA texture buffer".into()))?;
         let mut png_bytes = Vec::new();
         img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)

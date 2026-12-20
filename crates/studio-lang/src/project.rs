@@ -39,8 +39,8 @@ impl Project {
             .join("\n\n")
     }
 
-    /// `build(code)`: define or replace one or more top-level `tex`, `mat`, `def`, or `scene` blocks.
-    /// Selects the last supplied entry as `screen`.
+    /// `build(code)`: define or replace one or more top-level `const`, `fn`, `tex`, `mat`, `def`, or `scene` blocks.
+    /// Selects the last supplied renderable entry as `screen`.
     pub fn apply_build(&mut self, code: &str) -> Result<Vec<String>> {
         if code.len() > 131_072 {
             return Err(LangError::Edit("build payload exceeds 128 KiB limit".into()));
@@ -51,15 +51,31 @@ impl Project {
         }
         let mut touched = Vec::new();
         for entry in entries {
-            self.upsert(entry);
-            touched.push(self.screen.clone());
+            let ename = entry.name.clone();
+            self.upsert(entry)?;
+            touched.push(ename);
         }
         self.check_limits()?;
         Ok(touched)
     }
 
-    fn upsert(&mut self, entry: TopLevel) {
-        if !self.sources.contains_key(&entry.name) {
+    fn normalize_kind(op: &str) -> &str {
+        if op == "let" { "const" } else { op }
+    }
+
+    fn upsert(&mut self, entry: TopLevel) -> Result<()> {
+        if let Some(existing) = self.sources.get(&entry.name) {
+            if let Some(first) = existing.split_whitespace().next() {
+                let existing_kind = Self::normalize_kind(first);
+                let new_kind = Self::normalize_kind(&entry.kind);
+                if existing_kind != new_kind {
+                    return Err(LangError::Edit(format!(
+                        "name collision: '{}' is already defined as '{}'; cannot redefine as '{}'",
+                        entry.name, existing_kind, new_kind
+                    )));
+                }
+            }
+        } else {
             self.order.push(entry.name.clone());
         }
         self.sources.insert(entry.name.clone(), entry.source);
@@ -67,6 +83,7 @@ impl Project {
             self.screen = entry.name;
         }
         self.inspection.clear();
+        Ok(())
     }
 
     /// `add(name, code)`: append statements inside an existing block definition (`def`, `scene`, `mat`, `tex`).
