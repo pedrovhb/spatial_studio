@@ -61,10 +61,13 @@ cargo build --release -p studio-cli
 
 ### 2. Install Python Extension & Web IDE Dependencies
 
+Use a virtual environment with Python 3.11 or newer.
+The editable install builds the Rust extension with Maturin.
+On NixOS, include the `lib` directory of `vulkan-loader` in `LD_LIBRARY_PATH` when running the renderer or its tests.
+
 ```bash
-pip install -e ".[web,dev]"
-maturin develop --release
-pytest tests/
+python -m pip install -e ".[web,dev]"
+python -m pytest tests/
 ```
 
 ### 3. Launch the Hybrid Web Studio IDE & Live Agent Watch Server

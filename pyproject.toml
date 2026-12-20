@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.9.4,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -35,4 +35,3 @@ spatial-studio = "spatial_studio.cli:main"
 manifest-path = "crates/studio-py/Cargo.toml"
 python-source = "python"
 module-name = "spatial_studio._core"
-features = ["pyo3/extension-module"]
