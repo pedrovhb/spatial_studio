@@ -7,13 +7,13 @@ use studio_canvas2d::{render_texture_with_ctx, Texture2d};
 use studio_geom::bvh::{Aabb, Bvh, BvhTri};
 use studio_geom::mesh::{bake_ao_and_curvature, Mesh, Vertex};
 use studio_geom::primitives::{
-    catmull_rom_path, circle_profile, endpoint_frame, make_ball, make_box, make_branch_tree,
-    make_catenary, make_convex_hull, make_cyl, make_extrude, make_lathe, make_ring, make_shell,
-    sweep_profile_along_path,
+    catmull_rom_path, catmull_rom_path_with_radii, circle_profile, endpoint_frame, make_ball,
+    make_band, make_box, make_branch_tree, make_catenary, make_convex_hull, make_cyl, make_disc,
+    make_extrude, make_lathe, make_ring, make_shell, make_shell_split, sweep_profile_along_path,
 };
 use studio_geom::scatter::{drape_cloth, scatter_on_mesh};
 use studio_geom::sdf::{polygonize_sdf, NoiseKind, SdfNode};
-use studio_geom::subd::{subdivide_catmull_clark, ControlCage};
+use studio_geom::subd::{build_subd_loft_cage, mirror_cage, subdivide_catmull_clark, ControlCage};
 use studio_lang::wgsl::{emit_wgsl_expr, hex_to_linear_rgb, WgslEmitCtx, WgslType};
 use studio_lang::{
     eval_expr, parse_expr, parse_fn_decl, parse_program, EvalContext, Project, Statement, Value,
@@ -1166,8 +1166,9 @@ impl<'a> ExpandState<'a> {
                 return Ok(());
             }
             // ---- Primitive & Advanced Shapes ----
-            "box" | "ball" | "cyl" | "ring" | "rod" | "beam" | "lathe" | "extrude" | "tube"
-            | "sweep" | "loft" | "sweep_profile" | "surface" | "catenary" | "branch" | "decal" => {
+            "box" | "ball" | "cyl" | "ring" | "disc" | "band" | "rod" | "beam" | "lathe"
+            | "extrude" | "tube" | "sweep" | "loft" | "sweep_profile" | "catenary" | "branch"
+            | "decal" => {
                 if args.is_empty() {
                     return Err(IrError::Compile(format!("{op} requires a material and geometry args")));
                 }
@@ -1175,6 +1176,88 @@ impl<'a> ExpandState<'a> {
                 let (mesh, local_pose) = self.build_shape(op, &args[1..], &opts, env)?;
                 let path = Self::next_path(prefix, counts, op);
                 return self.push_instance(mesh, parent * local_pose, mat_id, path, stmt_bounds);
+            }
+            "surface" => {
+                // `surface M nu nv x_expr y_expr z_expr [thickness=0] [back_mat=M2] [sharp=85]`
+                if args.len() != 6 {
+                    return Err(IrError::Compile(
+                        "surface requires: surface M nu nv x_expr y_expr z_expr".into(),
+                    ));
+                }
+                let mat_id = self.resolve_mat(args[0], env)?;
+                let thickness = opt_num(&opts, "thickness", 0.0, env)?;
+                let sharp = opt_num(&opts, "sharp", 85.0, env)?;
+                let back_mat_name = opts
+                    .iter()
+                    .find(|(k, _)| *k == "back_mat")
+                    .map(|(_, v)| *v);
+                let (base_mesh, local_pose) = self.build_shape("surface", &args[1..], &opts, env)?;
+                let path = Self::next_path(prefix, counts, "surface");
+                let xform = parent * local_pose;
+
+                let base_hash = if back_mat_name.is_some() || thickness.abs() > 1e-6 {
+                    let mut h = blake3::Hasher::new();
+                    for v in &base_mesh.vertices {
+                        for f in v.pos {
+                            h.update(&f.to_le_bytes());
+                        }
+                    }
+                    h.finalize().to_hex().to_string()
+                } else {
+                    String::new()
+                };
+
+                if let Some(bm_name) = back_mat_name {
+                    let back_mat_id = self.resolve_mat(bm_name, env)?;
+                    let t = if thickness.abs() < 1e-6 { 0.004 } else { thickness };
+                    let pair_hash = blake3::hash(
+                        format!("surf_split:{base_hash}:{t:.5}:{sharp:.1}").as_bytes(),
+                    )
+                    .to_hex()
+                    .to_string();
+                    let front_key = format!("{pair_hash}:front");
+                    let back_key = format!("{pair_hash}:back");
+                    let need_front = !self.compiler.mesh_cache.contains_key(&front_key);
+                    let need_back = !self.compiler.mesh_cache.contains_key(&back_key);
+                    let (front_mesh, back_mesh) = if need_front || need_back {
+                        let (fm, bm) = make_shell_split(&base_mesh, t, sharp)?;
+                        let f_arc = self
+                            .compiler
+                            .get_or_build_mesh(&front_key, self.stats, || Ok(fm))?;
+                        let b_arc = self
+                            .compiler
+                            .get_or_build_mesh(&back_key, self.stats, || Ok(bm))?;
+                        (f_arc, b_arc)
+                    } else {
+                        let f_arc = self
+                            .compiler
+                            .get_or_build_mesh(&front_key, self.stats, || unreachable!())?;
+                        let b_arc = self
+                            .compiler
+                            .get_or_build_mesh(&back_key, self.stats, || unreachable!())?;
+                        (f_arc, b_arc)
+                    };
+                    self.push_instance(front_mesh, xform, mat_id, path.clone(), stmt_bounds)?;
+                    return self.push_instance(
+                        back_mesh,
+                        xform,
+                        back_mat_id,
+                        format!("{path}_back"),
+                        stmt_bounds,
+                    );
+                } else if thickness.abs() > 1e-6 {
+                    let key = blake3::hash(
+                        format!("surf_shell:{base_hash}:{thickness:.5}:{sharp:.1}").as_bytes(),
+                    )
+                    .to_hex()
+                    .to_string();
+                    let solid = self
+                        .compiler
+                        .get_or_build_mesh(&key, self.stats, || make_shell(&base_mesh, thickness, sharp))?;
+                    return self.push_instance(solid, xform, mat_id, path, stmt_bounds);
+                } else {
+                    return self.push_instance(base_mesh, xform, mat_id, path, stmt_bounds);
+                }
             }
             "sdf" => {
                 // `sdf M [res=44] [tx ty tz] [rot/scale] [bounds=0|1] { ... }`
@@ -1196,15 +1279,19 @@ impl<'a> ExpandState<'a> {
                 return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
             }
             "subd" => {
-                // `subd M [levels=2] [sharp=70] [bounds=0|1] { v x y z; ...; f i0 i1 i2 i3; ...; crease a b s; }`
+                // `subd M [levels=2] [sharp=70] [mirror=x|y|z] [bounds=0|1] { v x y z; ...; f i0 i1 i2 i3; ...; crease a b s; }`
                 if args.is_empty() {
                     return Err(IrError::Compile("subd requires a material".into()));
                 }
                 let mat_id = self.resolve_mat(args[0], env)?;
                 let levels = opt_num(&opts, "levels", 2.0, env)?.round() as usize;
                 let sharp = opt_num(&opts, "sharp", 70.0, env)?;
+                let mirror_axis = parse_mirror_axis(&opts)?;
                 let local = parse_transform_mat(&args[1..], &opts, env)?;
-                let cage = parse_subd_block(stmt.block_stmts()?, env)?;
+                let mut cage = parse_subd_block(stmt.block_stmts()?, env)?;
+                if let Some(ax) = mirror_axis {
+                    cage = mirror_cage(&cage, ax, 1e-4);
+                }
                 let cache_key = blake3::hash(format!("subd:{levels}:{sharp:.1}:{cage:?}").as_bytes())
                     .to_hex()
                     .to_string();
@@ -1212,6 +1299,34 @@ impl<'a> ExpandState<'a> {
                     subdivide_catmull_clark(&cage, levels, sharp)
                 })?;
                 let path = Self::next_path(prefix, counts, "subd");
+                return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
+            }
+            "subd_loft" => {
+                // `subd_loft M [levels=2] [sharp=70] [cap=1] [closed=0] [mirror=x|y|z] [tx ty tz] [rot/scale] { ring [z=...] [crease=...] x0,y0 ...; ... }`
+                if args.is_empty() {
+                    return Err(IrError::Compile("subd_loft requires a material".into()));
+                }
+                let mat_id = self.resolve_mat(args[0], env)?;
+                let levels = opt_num(&opts, "levels", 2.0, env)?.round() as usize;
+                let sharp = opt_num(&opts, "sharp", 70.0, env)?;
+                let cap = opt_num(&opts, "cap", 1.0, env)? > 0.5;
+                let closed = opt_num(&opts, "closed", 0.0, env)? > 0.5;
+                let mirror_axis = parse_mirror_axis(&opts)?;
+                let local = parse_transform_mat(&args[1..], &opts, env)?;
+                let mut rings = Vec::new();
+                let mut ring_creases = Vec::new();
+                let mut loft_env = env.clone();
+                collect_subd_loft_rings(stmt.block_stmts()?, &mut loft_env, &mut rings, &mut ring_creases)?;
+                let cage = build_subd_loft_cage(&rings, &ring_creases, cap, closed, mirror_axis)?;
+                let cache_key = blake3::hash(
+                    format!("subd_loft:{levels}:{sharp:.1}:{cage:?}").as_bytes(),
+                )
+                .to_hex()
+                .to_string();
+                let mesh = self.compiler.get_or_build_mesh(&cache_key, self.stats, || {
+                    subdivide_catmull_clark(&cage, levels, sharp)
+                })?;
+                let path = Self::next_path(prefix, counts, "subd_loft");
                 return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
             }
             "shell" => {
@@ -1404,7 +1519,7 @@ impl<'a> ExpandState<'a> {
                 return self.push_instance(Arc::new(m), Mat4::IDENTITY, mat_id, path, stmt_bounds);
             }
             "scatter" => {
-                // `scatter target_prefix [count=32] [min_dist=0.1] [slope_max=45] [align=normal|up] [smin=0.8] [smax=1.2] [seed=1] { ... }`
+                // `scatter target_prefix [count=32] [min_dist=0.1] [slope_max=45] [align=normal|up] [smin=0.8] [smax=1.2] [seed=1] [exclude=a,b] [exclude_pad=0.02] [avoid_occluded=0|1] { ... }`
                 let target_prefix = args
                     .first()
                     .ok_or_else(|| IrError::Compile("scatter requires target part name/prefix".into()))?;
@@ -1419,19 +1534,44 @@ impl<'a> ExpandState<'a> {
                     .find(|(k, _)| *k == "align")
                     .map(|(_, v)| *v == "normal")
                     .unwrap_or(false);
+                let exclude_pad = opt_num(&opts, "exclude_pad", 0.02, env)?.max(0.0);
+                let avoid_occluded = opt_num(&opts, "avoid_occluded", 0.0, env)? > 0.5;
+                let exclude_patterns: Vec<String> = opts
+                    .iter()
+                    .find(|(k, _)| *k == "exclude")
+                    .map(|(_, v)| {
+                        v.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let path_matches_tag = |path: &str, pat: &str| -> bool {
+                    if path == pat
+                        || path.starts_with(&format!("{pat}:"))
+                        || path.starts_with(&format!("{pat}/"))
+                        || path.contains(&format!("/{pat}:"))
+                        || path.contains(&format!("/{pat}/"))
+                        || path.ends_with(&format!("/{pat}"))
+                    {
+                        return true;
+                    }
+                    path.split('/').any(|seg| {
+                        let base = seg.split(':').next().unwrap_or(seg);
+                        base == pat
+                    })
+                };
 
                 // Collect matching target instances placed earlier in this scope/scene
-                let matching: Vec<(Arc<Mesh>, Mat4)> = self
-                    .instances
-                    .iter()
-                    .filter(|inst| {
-                        inst.path == *target_prefix
-                            || inst.path.starts_with(&format!("{target_prefix}:"))
-                            || inst.path.starts_with(&format!("{target_prefix}/"))
-                            || inst.path.contains(&format!("/{target_prefix}:"))
-                    })
-                    .map(|inst| (Arc::clone(&inst.mesh), inst.matrix))
-                    .collect();
+                let mut target_indices = Vec::new();
+                let mut matching: Vec<(Arc<Mesh>, Mat4)> = Vec::new();
+                for (idx, inst) in self.instances.iter().enumerate() {
+                    if path_matches_tag(&inst.path, target_prefix) {
+                        target_indices.push(idx);
+                        matching.push((Arc::clone(&inst.mesh), inst.matrix));
+                    }
+                }
                 if matching.is_empty() {
                     return Err(IrError::Compile(format!(
                         "scatter target '{target_prefix}' matched no previously placed geometry"
@@ -1443,16 +1583,83 @@ impl<'a> ExpandState<'a> {
                     let parts: Vec<Mesh> = matching.iter().map(|(m, mat)| m.transform(*mat)).collect();
                     Mesh::merge(&parts)?
                 };
-                let samples = scatter_on_mesh(
+
+                // Build exclusion AABBs (expanded by exclude_pad) and optional occlusion BVH
+                let exclude_boxes: Vec<Aabb> = if exclude_patterns.is_empty() {
+                    Vec::new()
+                } else {
+                    self.instances
+                        .iter()
+                        .filter(|inst| {
+                            exclude_patterns
+                                .iter()
+                                .any(|pat| path_matches_tag(&inst.path, pat))
+                        })
+                        .map(|inst| {
+                            let pad = Vec3::splat(exclude_pad);
+                            Aabb::from_min_max(inst.world_bounds.min - pad, inst.world_bounds.max + pad)
+                        })
+                        .collect()
+                };
+                let occluder_bvh: Option<Bvh> = if avoid_occluded {
+                    let non_target: Vec<InstanceIr> = self
+                        .instances
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !target_indices.contains(idx))
+                        .map(|(_, inst)| inst.clone())
+                        .collect();
+                    if non_target.is_empty() {
+                        None
+                    } else {
+                        Some(build_scene_bvh(&non_target))
+                    }
+                } else {
+                    None
+                };
+
+                let needs_filter = !exclude_boxes.is_empty() || occluder_bvh.is_some();
+                let raw_count = if needs_filter {
+                    (count * 5).clamp(count, 4000)
+                } else {
+                    count
+                };
+                let raw_samples = scatter_on_mesh(
                     &merged_target,
                     Mat4::IDENTITY,
-                    count,
+                    raw_count,
                     min_dist,
                     slope_max,
                     smin,
                     smax,
                     seed,
                 );
+                let mut samples = Vec::with_capacity(count);
+                for mut s in raw_samples {
+                    let p = s.pos;
+                    if exclude_boxes.iter().any(|b| {
+                        p.x >= b.min.x
+                            && p.x <= b.max.x
+                            && p.y >= b.min.y
+                            && p.y <= b.max.y
+                            && p.z >= b.min.z
+                            && p.z <= b.max.z
+                    }) {
+                        continue;
+                    }
+                    if let Some(ref bvh) = occluder_bvh {
+                        let ray_o = p + Vec3::Y * 0.02;
+                        if bvh.intersect_ray(ray_o, Vec3::Y, 100.0).is_some() {
+                            continue;
+                        }
+                    }
+                    s.index = samples.len();
+                    samples.push(s);
+                    if samples.len() >= count {
+                        break;
+                    }
+                }
+
                 let body = stmt.block_stmts()?.to_vec();
                 let scatter_path = Self::next_path(prefix, counts, "scatter");
                 let mut sub_counts = HashMap::new();
@@ -1537,9 +1744,10 @@ impl<'a> ExpandState<'a> {
             "tube" | "sweep" | "catenary" => 12.0,
             "rod" => 16.0,
             "lathe" | "ring" => 36.0,
+            "disc" | "band" => 48.0,
             _ => 24.0,
         };
-        let n = opt_num(opts, "n", default_n, env)?.round().clamp(3.0, 96.0) as usize;
+        let n = opt_num(opts, "n", default_n, env)?.round().clamp(3.0, 192.0) as usize;
         let bevel = opt_num(opts, "bevel", 0.0, env)?.max(0.0);
 
         match op {
@@ -1651,20 +1859,89 @@ impl<'a> ExpandState<'a> {
                 })?;
                 Ok((mesh, rot_scale))
             }
-            "tube" if args.len() >= 3 => {
-                let radius = eval_num(args[0], env)?;
-                let ctrl = parse_vec3_list(&args[1..], env)?;
-                let key = blake3::hash(format!("tube:{radius:.5}:{n}:{sharp:.1}:{ctrl:?}").as_bytes())
-                    .to_hex()
-                    .to_string();
+            "disc" if args.len() == 4 => {
+                // `disc M x y z r [inner_r=0] [h=0.004] [n=48] [sharp=50]`
+                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                let r = eval_num(args[3], env)?;
+                let inner_r = opt_num(opts, "inner_r", 0.0, env)?.max(0.0);
+                let h = opt_num(opts, "h", 0.004, env)?.max(1e-4);
+                let key = format!("disc:{r:.5}:{inner_r:.5}:{h:.5}:{n}:{sharp:.1}");
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
-                    let path = catmull_rom_path(&ctrl, 6)?;
-                    let prof = circle_profile(radius, n);
-                    let scales = vec![1.0; path.len()];
-                    let twists = vec![0.0; path.len()];
-                    sweep_profile_along_path(&path, &prof, &scales, &twists, true, sharp)
+                    make_disc(r, inner_r, h, n, sharp)
                 })?;
-                Ok((mesh, rot_scale))
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            "band" if args.len() == 5 => {
+                // `band M x y z r h [thickness=0.01] [n=48] [start=0] [span=360] [sharp=50]`
+                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                let r = eval_num(args[3], env)?;
+                let h = eval_num(args[4], env)?;
+                let thickness = opt_num(opts, "thickness", 0.01, env)?;
+                let start_deg = opt_num(opts, "start", 0.0, env)?;
+                let span_deg = opt_num(opts, "span", 360.0, env)?;
+                let key = format!(
+                    "band:{r:.5}:{h:.5}:{thickness:.5}:{n}:{start_deg:.2}:{span_deg:.2}:{sharp:.1}"
+                );
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    make_band(r, h, thickness, n, start_deg, span_deg, sharp)
+                })?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            "tube" if args.len() >= 3 => {
+                let default_r = eval_num(args[0], env)?;
+                let mut ctrl_pts = Vec::with_capacity(args.len() - 1);
+                let mut ctrl_radii = Vec::with_capacity(args.len() - 1);
+                let mut has_custom_r = false;
+                for tok in &args[1..] {
+                    let colon_parts = split_top_level(tok, b':');
+                    let (xyz_part, r_val) = if colon_parts.len() == 2 {
+                        has_custom_r = true;
+                        (colon_parts[0].as_str(), eval_num(colon_parts[1].trim(), env)?)
+                    } else if colon_parts.len() == 1 {
+                        (*tok, default_r)
+                    } else {
+                        return Err(IrError::Compile(format!(
+                            "tube point expects `x,y,z` or `x,y,z:r`; got '{tok}'"
+                        )));
+                    };
+                    let parts = split_top_level(xyz_part, b',');
+                    if parts.len() != 3 {
+                        return Err(IrError::Compile(format!(
+                            "tube point expects 3 coordinates `x,y,z`; got '{tok}'"
+                        )));
+                    }
+                    ctrl_pts.push(Vec3::new(
+                        eval_num(parts[0].trim(), env)?,
+                        eval_num(parts[1].trim(), env)?,
+                        eval_num(parts[2].trim(), env)?,
+                    ));
+                    ctrl_radii.push(r_val);
+                }
+                if !has_custom_r {
+                    let key = blake3::hash(format!("tube:{default_r:.5}:{n}:{sharp:.1}:{ctrl_pts:?}").as_bytes())
+                        .to_hex()
+                        .to_string();
+                    let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                        let path = catmull_rom_path(&ctrl_pts, 6)?;
+                        let prof = circle_profile(default_r, n);
+                        let scales = vec![1.0; path.len()];
+                        let twists = vec![0.0; path.len()];
+                        sweep_profile_along_path(&path, &prof, &scales, &twists, true, sharp)
+                    })?;
+                    Ok((mesh, rot_scale))
+                } else {
+                    let ctrl_pairs: Vec<(Vec3, f32)> = ctrl_pts.into_iter().zip(ctrl_radii).collect();
+                    let key = blake3::hash(format!("tube_taper:{n}:{sharp:.1}:{ctrl_pairs:?}").as_bytes())
+                        .to_hex()
+                        .to_string();
+                    let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                        let (path, scales) = catmull_rom_path_with_radii(&ctrl_pairs, 6)?;
+                        let prof = circle_profile(1.0, n);
+                        let twists = vec![0.0; path.len()];
+                        sweep_profile_along_path(&path, &prof, &scales, &twists, true, sharp)
+                    })?;
+                    Ok((mesh, rot_scale))
+                }
             }
             "sweep" if args.len() == 5 => {
                 let count = eval_num(args[0], env)?.round().clamp(2.0, 256.0) as usize;
@@ -2266,10 +2543,10 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
             }
         }
         "displace" => {
-            // `displace fbm|ridged|voronoi|noise freq amp { ... }`
+            // `displace fbm|ridged|voronoi|noise freq amp [seed=0] { ... }`
             if args.len() != 3 {
                 return Err(IrError::Compile(
-                    "sdf displace expects: displace fbm|ridged|voronoi|noise freq amp { ... }".into(),
+                    "sdf displace expects: displace fbm|ridged|voronoi|noise freq amp [seed=0] { ... }".into(),
                 ));
             }
             let kind = match args[0] {
@@ -2279,10 +2556,22 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
                 "noise" => NoiseKind::Noise,
                 other => return Err(IrError::Compile(format!("unknown displace noise '{other}'"))),
             };
+            let seed_val = opt_num(&opts, "seed", 0.0, env)?;
+            let seed_vec = if seed_val.abs() < 1e-9 {
+                Vec3::ZERO
+            } else {
+                let h = blake3::hash(&seed_val.to_bits().to_le_bytes());
+                let b = h.as_bytes();
+                let u0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / u32::MAX as f32;
+                let u1 = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as f32 / u32::MAX as f32;
+                let u2 = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as f32 / u32::MAX as f32;
+                Vec3::new((u0 - 0.5) * 200.0, (u1 - 0.5) * 200.0, (u2 - 0.5) * 200.0)
+            };
             SdfNode::Displace {
                 kind,
                 freq: eval_num(args[1], env)?,
                 amp: eval_num(args[2], env)?,
+                seed: seed_vec,
                 child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
             }
         }
@@ -2350,6 +2639,157 @@ fn parse_subd_block(stmts: &[Statement], env: &EvalContext) -> Result<ControlCag
         faces,
         creases,
     })
+}
+
+fn parse_mirror_axis(opts: &[(&str, &str)]) -> Result<Option<usize>> {
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "mirror") {
+        let low = v.to_lowercase();
+        match low.as_str() {
+            "x" => Ok(Some(0)),
+            "y" => Ok(Some(1)),
+            "z" => Ok(Some(2)),
+            "none" | "0" => Ok(None),
+            other => Err(IrError::Compile(format!(
+                "mirror= expects x, y, or z; got '{other}'"
+            ))),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+fn collect_subd_loft_for_pairs(
+    pairs: &[(String, String)],
+    body: &[Statement],
+    env: &EvalContext,
+    rings: &mut Vec<Vec<Vec3>>,
+    ring_creases: &mut Vec<f32>,
+) -> Result<()> {
+    let Some(((var, spec), rest)) = pairs.split_first() else {
+        let mut child_env = env.clone();
+        return collect_subd_loft_rings(body, &mut child_env, rings, ring_creases);
+    };
+    let seq = eval_for_spec(spec, env)?;
+    for val in seq {
+        let mut child_env = env.clone();
+        child_env.set(var.as_str(), val);
+        if rest.is_empty() {
+            collect_subd_loft_rings(body, &mut child_env, rings, ring_creases)?;
+        } else {
+            collect_subd_loft_for_pairs(rest, body, &child_env, rings, ring_creases)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_subd_loft_rings(
+    stmts: &[Statement],
+    env: &mut EvalContext,
+    rings: &mut Vec<Vec<Vec3>>,
+    ring_creases: &mut Vec<f32>,
+) -> Result<()> {
+    let mut prev_if: Option<bool> = None;
+    for s in stmts {
+        let (args, opts) = s.split_fields();
+        match s.op.as_str() {
+            "let" => {
+                prev_if = None;
+                let (name, expr_src) = parse_let_or_assign_rhs(&s.words)?;
+                let val = eval_expr(&parse_expr(&expr_src)?, env)?;
+                env.set(name, val);
+            }
+            "for" => {
+                prev_if = None;
+                let pairs = parse_for_pairs(&args)?;
+                let body = s.block_stmts()?;
+                collect_subd_loft_for_pairs(&pairs, body, env, rings, ring_creases)?;
+            }
+            "if" => {
+                if s.words.is_empty() {
+                    return Err(IrError::Compile("subd_loft if needs condition".into()));
+                }
+                let cond_src = s.words.join(" ");
+                let cond = eval_num(&cond_src, env)?;
+                if cond != 0.0 {
+                    let mut child_env = env.clone();
+                    collect_subd_loft_rings(s.block_stmts()?, &mut child_env, rings, ring_creases)?;
+                    prev_if = Some(true);
+                } else {
+                    prev_if = Some(false);
+                }
+            }
+            "else" if prev_if.is_some() => {
+                if s.words.is_empty() {
+                    if prev_if == Some(false) {
+                        let mut child_env = env.clone();
+                        collect_subd_loft_rings(s.block_stmts()?, &mut child_env, rings, ring_creases)?;
+                    }
+                    prev_if = None;
+                } else if s.words.first().map(|w| w.as_str()) == Some("if") && s.words.len() >= 2 {
+                    if prev_if == Some(false) {
+                        let cond_src = s.words[1..].join(" ");
+                        let cond = eval_num(&cond_src, env)?;
+                        if cond != 0.0 {
+                            let mut child_env = env.clone();
+                            collect_subd_loft_rings(s.block_stmts()?, &mut child_env, rings, ring_creases)?;
+                            prev_if = Some(true);
+                        }
+                    }
+                } else {
+                    return Err(IrError::Compile("invalid subd_loft if/else syntax".into()));
+                }
+            }
+            "ring" => {
+                prev_if = None;
+                let crease = opt_num(&opts, "crease", 0.0, env)?;
+                let opt_z = opts.iter().find(|(k, _)| *k == "z").map(|(_, v)| eval_num(v, env)).transpose()?;
+                let opt_y = opts.iter().find(|(k, _)| *k == "y").map(|(_, v)| eval_num(v, env)).transpose()?;
+                let opt_x = opts.iter().find(|(k, _)| *k == "x").map(|(_, v)| eval_num(v, env)).transpose()?;
+                if args.len() < 2 {
+                    return Err(IrError::Compile(
+                        "subd_loft ring requires at least 2 points".into(),
+                    ));
+                }
+                let mut pts = Vec::with_capacity(args.len());
+                for tok in &args {
+                    let parts = split_top_level(tok, b',');
+                    if parts.len() == 3 {
+                        pts.push(Vec3::new(
+                            eval_num(parts[0].trim(), env)?,
+                            eval_num(parts[1].trim(), env)?,
+                            eval_num(parts[2].trim(), env)?,
+                        ));
+                    } else if parts.len() == 2 {
+                        let a = eval_num(parts[0].trim(), env)?;
+                        let b = eval_num(parts[1].trim(), env)?;
+                        if let Some(z) = opt_z {
+                            pts.push(Vec3::new(a, b, z));
+                        } else if let Some(y) = opt_y {
+                            pts.push(Vec3::new(a, y, b));
+                        } else if let Some(x) = opt_x {
+                            pts.push(Vec3::new(x, a, b));
+                        } else {
+                            return Err(IrError::Compile(
+                                "2D subd_loft ring points `a,b` require z=..., y=..., or x=... plane coordinate".into(),
+                            ));
+                        }
+                    } else {
+                        return Err(IrError::Compile(format!(
+                            "subd_loft ring point expects `x,y,z` or `a,b` with z=/y=/x=; got '{tok}'"
+                        )));
+                    }
+                }
+                rings.push(pts);
+                ring_creases.push(crease);
+            }
+            other => {
+                return Err(IrError::Compile(format!(
+                    "subd_loft expects `ring`, `let`, `for`, or `if`; got '{other}'"
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn transform_aabb(aabb: Aabb, mat: Mat4) -> Aabb {

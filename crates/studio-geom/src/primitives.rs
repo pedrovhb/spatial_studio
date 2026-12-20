@@ -481,6 +481,52 @@ pub fn catmull_rom_path(control: &[Vec3], substeps: usize) -> Result<Vec<Vec3>> 
     Ok(out)
 }
 
+/// Catmull-Rom curve interpolation through 3D control points with per-point radii.
+pub fn catmull_rom_path_with_radii(
+    control: &[(Vec3, f32)],
+    substeps: usize,
+) -> Result<(Vec<Vec3>, Vec<f32>)> {
+    if control.len() < 2 {
+        return Err(GeomError::Invalid("path requires at least 2 control points".into()));
+    }
+    let mut padded = Vec::with_capacity(control.len() + 2);
+    padded.push(control[0]);
+    padded.extend_from_slice(control);
+    padded.push(*control.last().unwrap());
+
+    let n_out = (control.len() - 1) * substeps + 1;
+    let mut pts = Vec::with_capacity(n_out);
+    let mut radii = Vec::with_capacity(n_out);
+    for seg in 0..(control.len() - 1) {
+        let (a, ra) = padded[seg];
+        let (b, rb) = padded[seg + 1];
+        let (c, rc) = padded[seg + 2];
+        let (d, rd) = padded[seg + 3];
+        let r_floor = (rb.min(rc) * 0.25).max(1e-4);
+        for s in 0..substeps {
+            let t = s as f32 / substeps as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let p = 0.5
+                * (2.0 * b
+                    + (-a + c) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                    + (-a + 3.0 * b - 3.0 * c + d) * t3);
+            let r = 0.5
+                * (2.0 * rb
+                    + (-ra + rc) * t
+                    + (2.0 * ra - 5.0 * rb + 4.0 * rc - rd) * t2
+                    + (-ra + 3.0 * rb - 3.0 * rc + rd) * t3);
+            pts.push(p);
+            radii.push(r.max(r_floor));
+        }
+    }
+    let last = *control.last().unwrap();
+    pts.push(last.0);
+    radii.push(last.1.max(1e-4));
+    Ok((pts, radii))
+}
+
 /// Sweep an arbitrary 2D cross-section polygon along a 3D path with per-station scale & twist.
 /// This powers `tube`, `sweep`, `loft`/`sweep_profile`, `catenary`, and `branch`!
 pub fn sweep_profile_along_path(
@@ -662,6 +708,324 @@ pub fn make_shell(mesh: &Mesh, thickness: f32, sharp_deg: f32) -> Result<Mesh> {
             }
         }
     }
+    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+}
+
+/// Solidify an open surface into two separate meshes: `(front_plus_rim, underside_back)` so distinct
+/// materials can be assigned to the top/rim vs. soffit/underside (`surface ... thickness= back_mat=`).
+pub fn make_shell_split(mesh: &Mesh, thickness: f32, sharp_deg: f32) -> Result<(Mesh, Mesh)> {
+    let t = if thickness.abs() < 1e-6 { 0.002 } else { thickness };
+    let n = mesh.vertices.len();
+    let mut back_verts = Vec::with_capacity(n);
+    for v in &mesh.vertices {
+        let p = Vec3::from(v.pos) - Vec3::from(v.normal) * t;
+        let mut inner = *v;
+        inner.pos = p.to_array();
+        inner.normal = (-Vec3::from(v.normal)).to_array();
+        back_verts.push(inner);
+    }
+    let mut back_indices = Vec::with_capacity(mesh.indices.len());
+    for tri in mesh.indices.chunks_exact(3) {
+        back_indices.extend_from_slice(&[tri[0], tri[2], tri[1]]);
+    }
+    let back_mesh = Mesh::new(back_verts.clone(), back_indices)?.with_split_normals(sharp_deg)?;
+
+    // Front surface + rim walls bridging boundary edges
+    let mut front_verts = Vec::with_capacity(n * 2);
+    front_verts.extend_from_slice(&mesh.vertices);
+    front_verts.extend_from_slice(&back_verts);
+    let mut front_indices = mesh.indices.clone();
+    let offset = n as u32;
+    let mut edge_counts: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        for k in 0..3 {
+            let a = tri[k];
+            let b = tri[(k + 1) % 3];
+            let key = if a < b { (a, b) } else { (b, a) };
+            *edge_counts.entry(key).or_default() += 1;
+        }
+    }
+    for tri in mesh.indices.chunks_exact(3) {
+        for k in 0..3 {
+            let a = tri[k];
+            let b = tri[(k + 1) % 3];
+            let key = if a < b { (a, b) } else { (b, a) };
+            if edge_counts[&key] == 1 {
+                let ia = a + offset;
+                let ib = b + offset;
+                front_indices.extend_from_slice(&[a, ib, b, a, ia, ib]);
+            }
+        }
+    }
+    let front_mesh = Mesh::new(front_verts, front_indices)?.with_split_normals(sharp_deg)?;
+    Ok((front_mesh, back_mesh))
+}
+
+/// Solid flat circular disc or flat annulus (washer/dial) centered at origin with planar radial UVs.
+pub fn make_disc(
+    outer_r: f32,
+    inner_r: f32,
+    height: f32,
+    segs: usize,
+    sharp_deg: f32,
+) -> Result<Mesh> {
+    if outer_r <= 1e-5 || height <= 1e-5 {
+        return Err(GeomError::Invalid("disc outer_r and height must be positive".into()));
+    }
+    let segs = segs.clamp(8, 192);
+    let hh = height * 0.5;
+    let ir = inner_r.clamp(0.0, outer_r - 1e-4);
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+
+    if ir <= 1e-5 {
+        // Solid disc with planar top/bottom radial UVs (0..1) and cylindrical rim
+        let top_c = verts.len() as u32;
+        verts.push(Vertex::new(Vec3::new(0.0, hh, 0.0), Vec3::Y, Vec2::new(0.5, 0.5)));
+        let top_ring = verts.len() as u32;
+        for i in 0..segs {
+            let a = i as f32 * TAU / segs as f32;
+            let (s, c) = a.sin_cos();
+            verts.push(Vertex::new(
+                Vec3::new(outer_r * c, hh, outer_r * s),
+                Vec3::Y,
+                Vec2::new(0.5 + 0.5 * c, 0.5 + 0.5 * s),
+            ));
+        }
+        for i in 0..segs as u32 {
+            let next = (i + 1) % segs as u32;
+            indices.extend_from_slice(&[top_c, top_ring + next, top_ring + i]);
+        }
+
+        let bot_c = verts.len() as u32;
+        verts.push(Vertex::new(Vec3::new(0.0, -hh, 0.0), -Vec3::Y, Vec2::new(0.5, 0.5)));
+        let bot_ring = verts.len() as u32;
+        for i in 0..segs {
+            let a = i as f32 * TAU / segs as f32;
+            let (s, c) = a.sin_cos();
+            verts.push(Vertex::new(
+                Vec3::new(outer_r * c, -hh, outer_r * s),
+                -Vec3::Y,
+                Vec2::new(0.5 + 0.5 * c, 0.5 + 0.5 * s),
+            ));
+        }
+        for i in 0..segs as u32 {
+            let next = (i + 1) % segs as u32;
+            indices.extend_from_slice(&[bot_c, bot_ring + i, bot_ring + next]);
+        }
+
+        // Outer rim
+        let side_base = verts.len() as u32;
+        for i in 0..=segs {
+            let u = i as f32 / segs as f32;
+            let a = u * TAU;
+            let (s, c) = a.sin_cos();
+            let n = Vec3::new(c, 0.0, s);
+            verts.push(Vertex::new(Vec3::new(outer_r * c, -hh, outer_r * s), n, Vec2::new(u, 0.0)));
+            verts.push(Vertex::new(Vec3::new(outer_r * c, hh, outer_r * s), n, Vec2::new(u, 1.0)));
+        }
+        for i in 0..segs as u32 {
+            let a = side_base + i * 2;
+            indices.extend_from_slice(&[a, a + 1, a + 2, a + 2, a + 1, a + 3]);
+        }
+    } else {
+        // Annular disc (top annulus, bottom annulus, outer wall, inner wall)
+        let ratio = ir / outer_r;
+        // Top annulus
+        let top_base = verts.len() as u32;
+        for i in 0..=segs {
+            let a = i as f32 * TAU / segs as f32;
+            let (s, c) = a.sin_cos();
+            verts.push(Vertex::new(
+                Vec3::new(ir * c, hh, ir * s),
+                Vec3::Y,
+                Vec2::new(0.5 + 0.5 * ratio * c, 0.5 + 0.5 * ratio * s),
+            ));
+            verts.push(Vertex::new(
+                Vec3::new(outer_r * c, hh, outer_r * s),
+                Vec3::Y,
+                Vec2::new(0.5 + 0.5 * c, 0.5 + 0.5 * s),
+            ));
+        }
+        for i in 0..segs as u32 {
+            let a = top_base + i * 2;
+            indices.extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+        }
+
+        // Bottom annulus
+        let bot_base = verts.len() as u32;
+        for i in 0..=segs {
+            let a = i as f32 * TAU / segs as f32;
+            let (s, c) = a.sin_cos();
+            verts.push(Vertex::new(
+                Vec3::new(ir * c, -hh, ir * s),
+                -Vec3::Y,
+                Vec2::new(0.5 + 0.5 * ratio * c, 0.5 + 0.5 * ratio * s),
+            ));
+            verts.push(Vertex::new(
+                Vec3::new(outer_r * c, -hh, outer_r * s),
+                -Vec3::Y,
+                Vec2::new(0.5 + 0.5 * c, 0.5 + 0.5 * s),
+            ));
+        }
+        for i in 0..segs as u32 {
+            let a = bot_base + i * 2;
+            indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+        }
+
+        // Outer cylindrical wall
+        let out_base = verts.len() as u32;
+        for i in 0..=segs {
+            let u = i as f32 / segs as f32;
+            let a = u * TAU;
+            let (s, c) = a.sin_cos();
+            let n = Vec3::new(c, 0.0, s);
+            verts.push(Vertex::new(Vec3::new(outer_r * c, -hh, outer_r * s), n, Vec2::new(u, 0.0)));
+            verts.push(Vertex::new(Vec3::new(outer_r * c, hh, outer_r * s), n, Vec2::new(u, 1.0)));
+        }
+        for i in 0..segs as u32 {
+            let a = out_base + i * 2;
+            indices.extend_from_slice(&[a, a + 1, a + 2, a + 2, a + 1, a + 3]);
+        }
+
+        // Inner cylindrical wall (inward-facing normals)
+        let in_base = verts.len() as u32;
+        for i in 0..=segs {
+            let u = i as f32 / segs as f32;
+            let a = u * TAU;
+            let (s, c) = a.sin_cos();
+            let n = Vec3::new(-c, 0.0, -s);
+            verts.push(Vertex::new(Vec3::new(ir * c, -hh, ir * s), n, Vec2::new(u, 0.0)));
+            verts.push(Vertex::new(Vec3::new(ir * c, hh, ir * s), n, Vec2::new(u, 1.0)));
+        }
+        for i in 0..segs as u32 {
+            let a = in_base + i * 2;
+            indices.extend_from_slice(&[a, a + 2, a + 1, a + 2, a + 3, a + 1]);
+        }
+    }
+
+    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+}
+
+/// Hollow cylindrical band, collar, or partial arc-wall centered at origin.
+pub fn make_band(
+    radius: f32,
+    height: f32,
+    thickness: f32,
+    segs: usize,
+    start_deg: f32,
+    span_deg: f32,
+    sharp_deg: f32,
+) -> Result<Mesh> {
+    if radius <= 1e-5 || height <= 1e-5 {
+        return Err(GeomError::Invalid("band radius and height must be positive".into()));
+    }
+    let thick = thickness.abs().max(1e-4);
+    let ro = radius + thick * 0.5;
+    let ri = (radius - thick * 0.5).max(1e-4);
+    if ro <= ri + 1e-5 {
+        return Err(GeomError::Invalid("band thickness produces degenerate inner radius".into()));
+    }
+    let span = span_deg.clamp(-360.0, 360.0);
+    if span.abs() < 1e-3 {
+        return Err(GeomError::Invalid("band span must be non-zero".into()));
+    }
+    let closed = span.abs() >= 359.9;
+    let segs = segs.clamp(4, 192);
+    let hh = height * 0.5;
+    let a0 = start_deg.to_radians();
+    let da = if closed {
+        TAU * span.signum()
+    } else {
+        span.to_radians()
+    };
+    let sign_flip = da < 0.0;
+
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    let push_quad = |idx: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32, flip: bool| {
+        if flip {
+            idx.extend_from_slice(&[a, c, b, b, c, d]);
+        } else {
+            idx.extend_from_slice(&[a, b, c, b, d, c]);
+        }
+    };
+
+    // 1. Outer cylindrical surface
+    let out_base = verts.len() as u32;
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let a = a0 + da * u;
+        let (s, c) = a.sin_cos();
+        let n = Vec3::new(c, 0.0, s);
+        verts.push(Vertex::new(Vec3::new(ro * c, -hh, ro * s), n, Vec2::new(u, 0.0)));
+        verts.push(Vertex::new(Vec3::new(ro * c, hh, ro * s), n, Vec2::new(u, 1.0)));
+    }
+    for i in 0..segs as u32 {
+        let a = out_base + i * 2;
+        push_quad(&mut indices, a, a + 1, a + 2, a + 3, sign_flip);
+    }
+
+    // 2. Inner cylindrical surface
+    let in_base = verts.len() as u32;
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let a = a0 + da * u;
+        let (s, c) = a.sin_cos();
+        let n = Vec3::new(-c, 0.0, -s);
+        verts.push(Vertex::new(Vec3::new(ri * c, -hh, ri * s), n, Vec2::new(u, 0.0)));
+        verts.push(Vertex::new(Vec3::new(ri * c, hh, ri * s), n, Vec2::new(u, 1.0)));
+    }
+    for i in 0..segs as u32 {
+        let a = in_base + i * 2;
+        push_quad(&mut indices, a, a + 2, a + 1, a + 3, sign_flip);
+    }
+
+    // 3. Top rim
+    let top_base = verts.len() as u32;
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let a = a0 + da * u;
+        let (s, c) = a.sin_cos();
+        verts.push(Vertex::new(Vec3::new(ri * c, hh, ri * s), Vec3::Y, Vec2::new(u, 0.0)));
+        verts.push(Vertex::new(Vec3::new(ro * c, hh, ro * s), Vec3::Y, Vec2::new(u, 1.0)));
+    }
+    for i in 0..segs as u32 {
+        let a = top_base + i * 2;
+        push_quad(&mut indices, a, a + 2, a + 1, a + 3, sign_flip);
+    }
+
+    // 4. Bottom rim
+    let bot_base = verts.len() as u32;
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let a = a0 + da * u;
+        let (s, c) = a.sin_cos();
+        verts.push(Vertex::new(Vec3::new(ri * c, -hh, ri * s), -Vec3::Y, Vec2::new(u, 0.0)));
+        verts.push(Vertex::new(Vec3::new(ro * c, -hh, ro * s), -Vec3::Y, Vec2::new(u, 1.0)));
+    }
+    for i in 0..segs as u32 {
+        let a = bot_base + i * 2;
+        push_quad(&mut indices, a, a + 1, a + 2, a + 3, sign_flip);
+    }
+
+    // 5. End caps when partial arc
+    if !closed {
+        let add_cap = |verts: &mut Vec<Vertex>, indices: &mut Vec<u32>, ang: f32, flip: bool| {
+            let (s, c) = ang.sin_cos();
+            let tangent = Vec3::new(-s, 0.0, c);
+            let nrm = if flip { tangent } else { -tangent };
+            let base = verts.len() as u32;
+            verts.push(Vertex::new(Vec3::new(ri * c, -hh, ri * s), nrm, Vec2::new(0.0, 0.0)));
+            verts.push(Vertex::new(Vec3::new(ro * c, -hh, ro * s), nrm, Vec2::new(1.0, 0.0)));
+            verts.push(Vertex::new(Vec3::new(ri * c, hh, ri * s), nrm, Vec2::new(0.0, 1.0)));
+            verts.push(Vertex::new(Vec3::new(ro * c, hh, ro * s), nrm, Vec2::new(1.0, 1.0)));
+            push_quad(indices, base, base + 1, base + 2, base + 3, flip);
+        };
+        add_cap(&mut verts, &mut indices, a0, sign_flip);
+        add_cap(&mut verts, &mut indices, a0 + da, !sign_flip);
+    }
+
     Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
 }
 

@@ -67,6 +67,7 @@ pub enum SdfNode {
         kind: NoiseKind,
         freq: f32,
         amp: f32,
+        seed: Vec3,
         child: Box<SdfNode>,
     },
     Union(Vec<SdfNode>),
@@ -259,9 +260,9 @@ impl SdfNode {
             }
             SdfNode::Round { radius, child } => child.eval(p) - *radius,
             SdfNode::Onion { thickness, child } => child.eval(p).abs() - *thickness,
-            SdfNode::Displace { kind, freq, amp, child } => {
+            SdfNode::Displace { kind, freq, amp, seed, child } => {
                 let base = child.eval(p);
-                let q = p * *freq;
+                let q = p * *freq + *seed;
                 let n = match kind {
                     NoiseKind::Fbm => fbm3(q.x as f64, q.y as f64, q.z as f64) as f32 * 2.0 - 1.0,
                     NoiseKind::Ridged => ridged3(q.x as f64, q.y as f64, q.z as f64) as f32 * 2.0 - 1.0,

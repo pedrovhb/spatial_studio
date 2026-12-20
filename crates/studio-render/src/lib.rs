@@ -53,6 +53,20 @@ impl RenderMode {
             _ => None,
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lit => "lit",
+            Self::Clay => "clay",
+            Self::Wire => "wire",
+            Self::GbufAlbedo => "albedo",
+            Self::GbufRough => "rough",
+            Self::GbufNormal => "normal",
+            Self::GbufAo => "ao",
+            Self::GbufCurv => "curv",
+            Self::GbufDepth => "depth",
+        }
+    }
 }
 
 #[repr(C)]

@@ -202,3 +202,238 @@ fn smooth_vertex(
         (f + 2.0 * r + (n - 3.0) * p) / n
     }
 }
+
+/// Mirror a subdivision control cage across plane `p[axis] == 0` (0=X, 1=Y, 2=Z),
+/// welding vertices within `weld_eps` of the symmetry plane and reversing face winding.
+pub fn mirror_cage(cage: &ControlCage, axis: usize, weld_eps: f32) -> ControlCage {
+    let mut positions = cage.positions.clone();
+    let mut mirror_map: Vec<usize> = Vec::with_capacity(cage.positions.len());
+
+    for (i, p) in positions.iter_mut().enumerate() {
+        let coord = match axis {
+            0 => p.x,
+            1 => p.y,
+            _ => p.z,
+        };
+        if coord.abs() <= weld_eps {
+            match axis {
+                0 => p.x = 0.0,
+                1 => p.y = 0.0,
+                _ => p.z = 0.0,
+            }
+            mirror_map.push(i);
+        } else {
+            let mut mp = *p;
+            match axis {
+                0 => mp.x = -mp.x,
+                1 => mp.y = -mp.y,
+                _ => mp.z = -mp.z,
+            }
+            mirror_map.push(usize::MAX); // assigned below
+            let _ = mp;
+        }
+    }
+    let orig_len = positions.len();
+    for i in 0..orig_len {
+        if mirror_map[i] == usize::MAX {
+            let mut mp = positions[i];
+            match axis {
+                0 => mp.x = -mp.x,
+                1 => mp.y = -mp.y,
+                _ => mp.z = -mp.z,
+            }
+            let idx = positions.len();
+            positions.push(mp);
+            mirror_map[i] = idx;
+        }
+    }
+
+    let mut faces = Vec::with_capacity(cage.faces.len() * 2);
+    for face in &cage.faces {
+        // Drop internal faces lying entirely on the symmetry plane
+        let all_on_plane = face.iter().all(|&vi| mirror_map[vi] == vi);
+        if all_on_plane {
+            continue;
+        }
+        faces.push(face.clone());
+        let mut mf: Vec<usize> = face.iter().rev().map(|&vi| mirror_map[vi]).collect();
+        // Remove consecutive duplicate vertices if any
+        mf.dedup();
+        if mf.len() >= 3 {
+            faces.push(mf);
+        }
+    }
+
+    let mut creases = cage.creases.clone();
+    for (&(a, b), &sh) in &cage.creases {
+        let ma = mirror_map[a];
+        let mb = mirror_map[b];
+        if ma != mb {
+            creases.insert(edge_key(ma, mb), sh);
+        }
+    }
+
+    ControlCage {
+        positions,
+        faces,
+        creases,
+    }
+}
+
+/// Build a Catmull-Clark control cage by lofting ordered cross-section rings (`rings.len() >= 2`),
+/// with optional per-ring crease sharpness, end caps, longitudinal closure, and symmetry mirroring.
+pub fn build_subd_loft_cage(
+    rings: &[Vec<Vec3>],
+    ring_creases: &[f32],
+    cap: bool,
+    closed_v: bool,
+    mirror_axis: Option<usize>,
+) -> Result<ControlCage> {
+    if rings.len() < 2 {
+        return Err(GeomError::Invalid("subd_loft requires at least 2 rings".into()));
+    }
+    let k = rings[0].len();
+    if k < 2 {
+        return Err(GeomError::Invalid("subd_loft rings require at least 2 points".into()));
+    }
+    for (ri, r) in rings.iter().enumerate() {
+        if r.len() != k {
+            return Err(GeomError::Invalid(format!(
+                "subd_loft ring {ri} has {} points, expected {k}",
+                r.len()
+            )));
+        }
+    }
+
+    // If mirroring across an axis, expand each open half-ring into a full closed ring cleanly
+    // (welding endpoints that lie within eps of the symmetry plane so there is zero seam).
+    let weld_eps = 1e-4_f32;
+    let full_rings: Vec<Vec<Vec3>> = if let Some(ax) = mirror_axis {
+        let coord = |p: Vec3| match ax {
+            0 => p.x,
+            1 => p.y,
+            _ => p.z,
+        };
+        let snap = |mut p: Vec3| {
+            if coord(p).abs() <= weld_eps {
+                match ax {
+                    0 => p.x = 0.0,
+                    1 => p.y = 0.0,
+                    _ => p.z = 0.0,
+                }
+            }
+            p
+        };
+        let reflect = |mut p: Vec3| {
+            match ax {
+                0 => p.x = -p.x,
+                1 => p.y = -p.y,
+                _ => p.z = -p.z,
+            }
+            p
+        };
+        let mut out = Vec::with_capacity(rings.len());
+        for r in rings {
+            let mut full = Vec::with_capacity(k * 2);
+            for &p in r {
+                full.push(snap(p));
+            }
+            // Append reflected points in reverse order, skipping endpoints on the symmetry plane
+            for &p in r.iter().rev() {
+                if coord(p).abs() <= weld_eps {
+                    continue;
+                }
+                full.push(reflect(p));
+            }
+            if full.len() < 3 {
+                return Err(GeomError::Invalid(
+                    "subd_loft mirrored ring produced fewer than 3 vertices".into(),
+                ));
+            }
+            out.push(full);
+        }
+        out
+    } else {
+        if k < 3 {
+            return Err(GeomError::Invalid(
+                "subd_loft without mirror requires at least 3 points per ring".into(),
+            ));
+        }
+        rings.to_vec()
+    };
+
+    let m = full_rings.len();
+    let ring_n = full_rings[0].len();
+    for (ri, r) in full_rings.iter().enumerate() {
+        if r.len() != ring_n {
+            return Err(GeomError::Invalid(format!(
+                "subd_loft mirrored ring {ri} vertex count mismatch ({} vs {ring_n}); keep symmetry-plane endpoints consistent across rings",
+                r.len()
+            )));
+        }
+    }
+
+    // Ensure consistent outward winding by checking signed volume / radial normal on ring 0 -> 1
+    let mut positions = Vec::with_capacity(m * ring_n);
+    for r in &full_rings {
+        positions.extend_from_slice(r);
+    }
+
+    let mut faces: Vec<Vec<usize>> = Vec::new();
+    let mut creases: BTreeMap<(usize, usize), f32> = BTreeMap::new();
+
+    let n_strips = if closed_v { m } else { m - 1 };
+    for ri in 0..n_strips {
+        let r0 = ri * ring_n;
+        let r1 = ((ri + 1) % m) * ring_n;
+        for j in 0..ring_n {
+            let jn = (j + 1) % ring_n;
+            faces.push(vec![r0 + j, r0 + jn, r1 + jn, r1 + j]);
+        }
+    }
+
+    // Apply per-ring creases
+    for (ri, &sh) in ring_creases.iter().enumerate().take(m) {
+        if sh > 0.0 {
+            let base = ri * ring_n;
+            for j in 0..ring_n {
+                let jn = (j + 1) % ring_n;
+                creases.insert(edge_key(base + j, base + jn), sh);
+            }
+        }
+    }
+
+    if cap && !closed_v {
+        // Start cap (reversed ring 0) and end cap (forward last ring)
+        let start_cap: Vec<usize> = (0..ring_n).rev().collect();
+        let last_base = (m - 1) * ring_n;
+        let end_cap: Vec<usize> = (0..ring_n).map(|j| last_base + j).collect();
+        faces.push(start_cap);
+        faces.push(end_cap);
+    }
+
+    // Check signed volume of the closed cage; if inverted, flip every face winding so normals face outward!
+    let mut vol6 = 0.0_f32;
+    for f in &faces {
+        if f.len() >= 3 {
+            let p0 = positions[f[0]];
+            for i in 1..(f.len() - 1) {
+                let p1 = positions[f[i]];
+                let p2 = positions[f[i + 1]];
+                vol6 += p0.dot(p1.cross(p2));
+            }
+        }
+    }
+    if vol6 < 0.0 {
+        for f in &mut faces {
+            f.reverse();
+        }
+    }
+
+    Ok(ControlCage {
+        positions,
+        faces,
+        creases,
+    })
+}
+

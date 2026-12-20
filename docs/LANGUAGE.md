@@ -107,24 +107,27 @@ mat weathered_bronze {
 All geometry statements accept an optional `bounds=0` flag to exclude backdrop/sky/ocean geometry from auto-framing and `world.bounds`.
 - `box M x y z w h d [bevel=0.01 bevel_segs=3 rx= ry= rz= s= bounds=0]`
 - `cyl M x y z r h [top_r] [bevel=0.005 n=24]`
+- `disc M x y z r [inner_r=0] [h=0.004] [n=48]` — Solid circular disc or flat annulus (washer/dial face) with clean radial `[0,1]` planar UVs for circular `tex` decals.
+- `band M x y z r h [thickness=0.01] [n=48] [start=0] [span=360]` — Hollow cylindrical collar, rim, or partial arc wall (`start`/`span` in degrees).
 - `ball M x y z r` or `ball M x y z rx ry rz [n=24]`
 - `ring M x y z major minor [n=36]`
 - `rod M ax ay az bx by bz r [r2]` / `beam M ax ay az bx by bz w [d]`
 - `lathe M r0,y0 r1,y1 ... [n=36 sharp=50]`
 - `extrude M depth x0,y0 x1,y1 ... [bevel=0 twist=0 top=1]`
-- `tube M r x0,y0,z0 x1,y1,z1 ... [n=12]`
+- `tube M r x0,y0,z0[:r0] x1,y1,z1[:r1] ... [n=12]` — Smooth Catmull-Rom tubular spline; optional per-point `:r_i` suffix smoothly tapers radius along the spline.
 - `sweep M count r_expr x_expr y_expr z_expr [n=12]` (parameter `u` in `0..1`)
 - `loft M px0,py0 ... : x0,y0,z0 ... [twist=0 top=1]`
-- `surface M nu nv x_expr y_expr z_expr` (parameters `u, v` in `0..1`)
+- `surface M nu nv x_expr y_expr z_expr [thickness=0] [back_mat=M2]` (parameters `u, v` in `0..1`; `thickness > 0` creates a watertight solid shell, and optional `back_mat` assigns a second material to the offset underside surface)
 - `catenary M r ax ay az bx by bz sag [segs=20]`
 - `branch M height base_r [x y z] [depth=4 spread=36 seed=1]`
 - `decal M x y z w h [rx= ry= rz=]`
 
 ### Organic Sculpting, Subdivision & Booleans
 - **SDF Smooth CSG + Surface Nets (supports `let`, `for`, `if`/`else if`/`else` inside blocks):**
-  `sdf M [res=44] [tx ty tz] { smin 0.08 { ball ...; capsule ... }; sdiff 0.02 { cyl ...; for a 0..330..30 { ... } }; mirror x { ... }; displace fbm 4 0.02 { ... }; round 0.02 { ... }; onion 0.01 { ... } }`
-- **Catmull-Clark Subdivision Surfaces:**
-  `subd M [levels=2 sharp=70] { v x y z; ...; f i0 i1 i2 i3; ...; crease a b 2.5 }`
+  `sdf M [res=44] [tx ty tz] { smin 0.08 { ball ...; capsule ... }; sdiff 0.02 { cyl ...; for a 0..330..30 { ... } }; mirror x { ... }; displace fbm 4 0.02 [seed=7] { ... }; round 0.02 { ... }; onion 0.01 { ... } }`
+- **Catmull-Clark Subdivision Surfaces & Lofted Cages:**
+  - `subd M [levels=2 sharp=70 mirror=x|y|z] { v x y z; ...; f i0 i1 i2 i3; ...; crease a b 2.5 }` — Optional `mirror=x|y|z` mirrors a half-cage and welds symmetry-plane vertices cleanly before subdivision.
+  - `subd_loft M [levels=2 sharp=70 closed=0 cap=1 mirror=x|y|z] { ring [z=...] [y=...] [x=...] [crease=...] x0,y0 x1,y1 ...; ... }` — Connects consecutive cross-section rings (2D plane coordinates with `z=`/`y=`/`x=` or full 3D `x,y,z` tuples; supports `let`/`for`/`if` inside the block) into a quad cage with optional end caps, ring creases, and seam-free `mirror=x|y|z` symmetry before Catmull-Clark subdivision.
 - **Mesh Operators:**
   `shell thickness { ... }`, `warp X Y Z [n=3] { ... }`, `union { ... }`, `diff { ... }`, `intersect { ... }`, `hull { ... }`.
 
@@ -141,7 +144,7 @@ All geometry statements accept an optional `bounds=0` flag to exclude backdrop/s
 - **Recursive `def`:** A `def` may invoke itself (with a termination `if depth > 0 { ... }`) up to depth 16 for branching trees, spirals, and fractals.
 - `drop [max_dist=5] { ... }` — Raycasts child group onto underlying scene geometry so objects rest without floating.
 - `drape M x y z w d [nx=18 nz=18 pin=none|top|corners|edges steps=50]` — Deterministic XPBD cloth simulation colliding against scene BVH.
-- `scatter target_prefix [count=32 min_dist=0.1 slope_max=45 align=normal|up smin=0.8 smax=1.2 seed=1] { ... }` — Poisson-disk scattering on prior surfaces.
+- `scatter target_prefix [count=32 min_dist=0.1 slope_max=45 align=normal|up smin=0.8 smax=1.2 seed=1 exclude=p1,p2 exclude_pad=0.05 avoid_occluded=1] { ... }` — Poisson-disk scattering on prior surfaces with optional path/glob AABB exclusion (`exclude=` + `exclude_pad=`) and upward sky-visibility occlusion rejection (`avoid_occluded=1`).
 - `joint name px py pz ax ay az angle_expr [local=1] { ... }` — Hierarchical kinematic pivot driven by time `t`. Default (`local=0`) rotates world-authored children around `(px, py, pz)` (`T(p) * R * T(-p)`); `local=1` places local-origin children directly at `(px, py, pz)` and rotates them there (`T(p) * R`).
 - `timeline duration=6 fps=24 loop=1`
 - `sky #hex [ambient] [fog] [studio=1]`, `sun #hex strength dx dy dz`, `light #hex x y z radius [power] [shadow=1]`, `camera ex ey ez tx ty tz [fov]`.

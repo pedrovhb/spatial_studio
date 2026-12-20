@@ -417,4 +417,139 @@ scene tier2_scene {
     assert_eq!(hit_cut_min, "No hit.", "expected tip at x=0.5 to be clipped by cut_min.x=0.6");
 }
 
+#[test]
+fn test_tier3_geometry_upgrades() {
+    let tier3_src = r#"
+mat bark #5b3c24 rough=0.75
+mat tile #3a424e rough=0.45
+mat cedar #8d5c34 rough=0.65
+mat brass #c99a44 rough=0.25 metal=0.92
+mat stone #7a7e82 rough=0.80
+mat leaf #9e3223 rough=0.55
+
+scene tier3_scene {
+  // 1. Tapered per-point tube spline
+  group trunk {
+    tube bark 0.05 0,0,0:0.08 0.05,0.4,0.02:0.055 0.14,0.8,0.06:0.02 n=16
+  }
+
+  // 2. Seeded SDF displace (seed=1 vs seed=2 must produce distinct meshes; repeated seed=1 hits cache)
+  group rock_a {
+    sdf stone res=18 -0.6 0.15 0 {
+      displace fbm 4.0 0.03 seed=1 { ball 0 0 0 0.14 }
+    }
+  }
+  group rock_b {
+    sdf stone res=18 -0.2 0.15 0 {
+      displace fbm 4.0 0.03 seed=2 { ball 0 0 0 0.14 }
+    }
+  }
+  group rock_a_dup {
+    sdf stone res=18 0.2 0.15 0 {
+      displace fbm 4.0 0.03 seed=1 { ball 0 0 0 0.14 }
+    }
+  }
+
+  // 3. Solid surface shell with thickness= and dual back_mat=
+  group canopy {
+    surface tile 8 8 (u - 0.5) (0.8 + 0.12 * sin(u * 180)) (v - 0.5) thickness=0.04 back_mat=cedar
+  }
+  group thin_shell {
+    surface tile 6 6 (u + 1.0) 0.5 (v - 0.5) thickness=0.03
+  }
+
+  // 4. Native disc (solid & annular) and band (full & partial arc)
+  group dial_disc { disc brass 1.0 0.05 0.0 0.22 h=0.01 n=32 }
+  group washer_disc { disc brass 1.5 0.05 0.0 0.22 inner_r=0.10 h=0.01 n=32 }
+  group full_band { band brass 1.0 0.15 0.6 0.20 0.08 thickness=0.015 n=32 }
+  group arc_band { band brass 1.5 0.15 0.6 0.20 0.08 thickness=0.015 start=0 span=120 n=24 }
+
+  // 5. Exclusion-aware + occlusion-aware scatter on ground plane
+  group ground {
+    box stone 0 -0.02 0 4.0 0.04 4.0
+  }
+  group pond {
+    box #224466 -1.2 0.01 1.0 1.2 0.08 1.2
+  }
+  group shelter_roof {
+    box tile 1.2 0.60 1.0 1.2 0.06 1.2
+  }
+  scatter ground count=40 min_dist=0.12 seed=7 exclude=pond avoid_occluded=1 {
+    group pebble { ball leaf 0 0.02 0 0.02 n=8 }
+  }
+
+  // 6. High-level subd_loft with mirror=x symmetry and procedural ring loop
+  group fairing {
+    subd_loft brass levels=2 mirror=x cap=1 0 0.35 -1.4 {
+      for i 0..3 {
+        let u = i / 3
+        let z = -0.5 + u * 1.0
+        let w = 0.08 + 0.24 * sin(u * 180)
+        let h = 0.06 + 0.18 * sin(u * 180)
+        ring z=z 0,h w,0 0,(-h)
+      }
+    }
+  }
+}
+"#;
+
+    let proj = Project::from_source(tier3_src).expect("parse tier3_scene");
+    let mut comp = SceneCompiler::new();
+    comp.bake_ao_rays = 4;
+    let w = comp.compile(&proj, "tier3_scene", 0.0).expect("compile tier3_scene");
+
+    // 1. Tapered tube exists with valid non-degenerate bounds
+    let trunk = w.instances.iter().find(|i| i.path.contains("trunk")).expect("trunk");
+    assert!(trunk.mesh.indices.len() > 100);
+    assert!(trunk.world_bounds.max.y > 0.75);
+
+    // 2. Seeded SDF displace: rock_a and rock_a_dup share mesh_id (cache hit!), rock_b differs
+    let rock_a = w.instances.iter().find(|i| i.path.contains("rock_a:")).expect("rock_a");
+    let rock_b = w.instances.iter().find(|i| i.path.contains("rock_b")).expect("rock_b");
+    let rock_a_dup = w.instances.iter().find(|i| i.path.contains("rock_a_dup")).expect("rock_a_dup");
+    assert_eq!(rock_a.mesh_id, rock_a_dup.mesh_id, "same seed should hit mesh cache");
+    assert_ne!(rock_a.mesh_id, rock_b.mesh_id, "different seed must produce distinct SDF mesh");
+
+    // 3. Dual-material solid surface shell emits both front (tile) and back (cedar) instances
+    let tile_id = w.materials.iter().position(|m| m.name == "tile").expect("tile") as u32;
+    let cedar_id = w.materials.iter().position(|m| m.name == "cedar").expect("cedar") as u32;
+    let canopy_parts: Vec<_> = w.instances.iter().filter(|i| i.path.contains("canopy")).collect();
+    assert_eq!(canopy_parts.len(), 2, "dual-material surface should emit front + back");
+    assert!(canopy_parts.iter().any(|i| i.material_id == tile_id));
+    assert!(canopy_parts.iter().any(|i| i.material_id == cedar_id));
+
+    // 4. Native disc & band bounds check
+    let dial = w.instances.iter().find(|i| i.path.contains("dial_disc")).expect("dial_disc");
+    assert!((dial.world_bounds.max.x - dial.world_bounds.min.x - 0.44).abs() < 0.02);
+    let washer = w.instances.iter().find(|i| i.path.contains("washer_disc")).expect("washer_disc");
+    assert!(washer.mesh.indices.len() > dial.mesh.indices.len());
+    let arc = w.instances.iter().find(|i| i.path.contains("arc_band")).expect("arc_band");
+    assert!(arc.mesh.indices.len() > 20);
+
+    // 5. Exclusion- and occlusion-aware scatter: zero pebbles inside pond or under shelter_roof
+    let pebbles: Vec<_> = w.instances.iter().filter(|i| i.path.contains("pebble")).collect();
+    assert!(!pebbles.is_empty(), "scatter should place pebbles in open areas");
+    for p in &pebbles {
+        let c = p.world_bounds.center();
+        let in_pond = c.x >= -1.8 && c.x <= -0.6 && c.z >= 0.4 && c.z <= 1.6;
+        assert!(!in_pond, "pebble spawned inside excluded pond at {c:?}");
+        let under_roof = c.x >= 0.6 && c.x <= 1.8 && c.z >= 0.4 && c.z <= 1.6;
+        assert!(!under_roof, "pebble spawned under occluding shelter_roof at {c:?}");
+    }
+
+    // 6. Mirrored subd_loft is symmetric around x=0 and has smooth subdivided faces
+    let fairing = w.instances.iter().find(|i| i.path.contains("fairing")).expect("fairing");
+    assert!(fairing.mesh.indices.len() > 200);
+    assert!(
+        (fairing.world_bounds.min.x + fairing.world_bounds.max.x).abs() < 0.01,
+        "mirrored subd_loft should be symmetric in X: {:?}",
+        fairing.world_bounds
+    );
+
+    // 7. Warm recompile must have zero mesh cache misses
+    let w2 = comp.compile(&proj, "tier3_scene", 0.5).expect("warm recompile tier3");
+    assert_eq!(w2.stats.mesh_cache_misses, 0);
+}
+
+
 

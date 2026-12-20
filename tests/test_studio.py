@@ -307,3 +307,79 @@ scene tier_suite {
     assert not r_bad.ok and "dup" in r_bad.text
 
 
+def test_tier3_geometry_and_web_hooks() -> None:
+    code = """
+mat brass #c99a44 rough=0.25 metal=0.92
+mat slate #505b66 rough=0.65
+mat cedar #8c5a34 rough=0.60
+mat stone #8a867e rough=0.80
+mat hull_mat #2b4c6f rough=0.35 metal=0.55
+
+scene tier3_suite {
+  sky #182232 0.65 0.0 studio=1
+  sun #fff3de 2.5 -0.4 0.9 0.5
+  camera 1.8 1.2 2.2 0 0.35 0 40
+
+  group ground {
+    box stone 0 -0.05 0 2.4 0.1 2.4
+  }
+  group keepout {
+    box slate -0.6 0.15 0 0.5 0.3 0.5
+  }
+  group canopy {
+    surface slate 10 8 (u*1.0 - 0.5) (0.75 + 0.08*sin(u*180)) (v*0.8 - 0.4) thickness=0.04 back_mat=cedar
+  }
+  group dial {
+    disc brass 0.65 0.20 0.3 0.24 inner_r=0.06 h=0.015 n=48
+    band brass 0.65 0.24 0.3 0.25 0.08 thickness=0.016 start=0 span=240 n=40
+  }
+  group tendril {
+    tube brass 0.03 -0.9,0.02,0.4:0.06 -0.7,0.35,0.2:0.035 -0.5,0.62,0.0:0.015 n=12
+  }
+  group rocks {
+    sdf stone res=20 0.7 0.18 -0.55 {
+      displace fbm 4.0 0.03 seed=11 { ball 0 0 0 0.18 }
+    }
+  }
+  group fairing {
+    subd_loft hull_mat levels=2 sharp=65 cap=1 mirror=x {
+      ring z=-0.45 0.0,-0.06 0.10,-0.04 0.12,0.06 0.0,0.09
+      ring z=0.00 crease=1.5 0.0,-0.08 0.18,-0.05 0.20,0.09 0.0,0.14
+      ring z=0.45 0.0,-0.04 0.08,-0.02 0.09,0.05 0.0,0.07
+    }
+  }
+  scatter ground count=20 min_dist=0.14 exclude=keepout exclude_pad=0.05 avoid_occluded=1 seed=5 {
+    cyl cedar 0 0.03 0 0.02 0.06
+  }
+}
+"""
+    session = StudioSession(width=320, height=240, bake_ao_rays=4)
+    res = session.build(code)
+    assert res.ok, res.text
+    assert res.png is not None and len(res.png) > 1500
+    assert _decode_png(res.png).size == (320, 240)
+
+    # Verify PyO3 web-studio hooks
+    jpg_bytes, jstats = session.engine.render_frame("jpeg", 82)
+    assert bytes(jpg_bytes)[:2] == b"\xff\xd8"
+    assert jstats["format"] == "jpeg"
+
+    cam = session.engine.camera_state()
+    assert cam["mode"] == "lit"
+    assert len(cam["eye"]) == 3 and len(cam["target"]) == 3
+    assert cam["width"] == 320 and cam["height"] == 240
+
+    tree = session.engine.scene_tree()
+    assert len(tree) == res.stats["parts"]
+    assert any("canopy" in item["path"] and item["material"] == "cedar" for item in tree)
+    assert any("fairing" in item["path"] for item in tree)
+
+    glb = bytes(session.engine.export_bytes("glb"))
+    assert glb[:4] == b"glTF" and len(glb) > 200
+    usda = bytes(session.engine.export_bytes("usda")).decode("utf-8")
+    assert usda.startswith("#usda 1.0")
+    html = bytes(session.engine.export_bytes("html")).decode("utf-8")
+    assert "webgl2" in html
+
+
+

@@ -17,10 +17,19 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "httpx>=0.27",
 ]
 skydive = [
     "aiortc>=1.9",
 ]
+web = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "websockets>=13.0",
+]
+
+[project.scripts]
+spatial-studio = "spatial_studio.cli:main"
 
 [tool.maturin]
 manifest-path = "crates/studio-py/Cargo.toml"

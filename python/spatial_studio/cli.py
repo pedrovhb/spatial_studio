@@ -1,0 +1,65 @@
+"""Command-line interface for Spatial Studio (`spatial-studio serve` and `spatial-studio mcp`)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="spatial-studio",
+        description="Spatial Studio 3D/4D procedural modeling server and MCP runner.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve", help="Launch the hybrid WebGPU + WebGL2 Spatial Studio web server.")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_serve.add_argument("--scene", default=None, help="Initial .studio scene path or example name")
+    p_serve.add_argument("--watch-replay", default=None, help="Optional .jsonl replay log to pre-load")
+    p_serve.add_argument("--examples-dir", default=None, help="Directory of .studio examples")
+    p_serve.add_argument("--width", type=int, default=768, help="Server WebGPU viewport width (default: 768)")
+    p_serve.add_argument("--height", type=int, default=768, help="Server WebGPU viewport height (default: 768)")
+    p_serve.add_argument("--ao-rays", type=int, default=12, help="Vertex AO ray count (default: 12)")
+
+    sub.add_parser("mcp", help="Run the stdio JSON-RPC 2.0 MCP server.")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "mcp":
+        from spatial_studio.adapters.mcp import McpStudioServer
+
+        McpStudioServer().serve_stdio()
+        return 0
+
+    if args.command == "serve":
+        try:
+            import uvicorn
+        except ImportError:
+            sys.stderr.write(
+                "Error: web server dependencies are not installed. "
+                "Install with: pip install 'spatial-studio[web]'\n"
+            )
+            return 1
+
+        from spatial_studio.server.app import create_app
+
+        app = create_app(
+            examples_dir=args.examples_dir,
+            initial_scene=args.scene,
+            initial_replay=args.watch_replay,
+            width=args.width,
+            height=args.height,
+            bake_ao_rays=args.ao_rays,
+        )
+        print(f"Spatial Studio Web IDE listening on http://{args.host}:{args.port}")
+        print(f"Live HTTP MCP endpoint:             http://{args.host}:{args.port}/mcp")
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Spatial Studio — Hybrid 3D/4D Web IDE</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">◈</span>
+      <div>
+        <div class="brand-title">Spatial Studio</div>
+        <div class="brand-sub">Hybrid WebGPU PBR + WebGL2 60 FPS IDE</div>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <label class="ctrl-group">
+        <span>Session</span>
+        <select id="sessionSelect"></select>
+        <button id="newSessionBtn" class="btn btn-sm" title="Create new isolated session">+ New</button>
+      </label>
+
+      <label class="ctrl-group">
+        <span>Example</span>
+        <select id="exampleSelect"></select>
+        <button id="loadExampleBtn" class="btn btn-sm">Load</button>
+      </label>
+
+      <button id="copyMcpBtn" class="btn btn-sm btn-ghost" title="Copy live HTTP JSON-RPC MCP endpoint URL">
+        MCP Endpoint
+      </button>
+
+      <div id="wsBadge" class="status-pill status-connecting">
+        <span class="dot"></span>
+        <span id="wsBadgeText">Connecting</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT PANE: Code Editor & Live Agent/Replay Feed -->
+    <section class="pane pane-left">
+      <div class="pane-header">
+        <div class="pane-tabs">
+          <button class="tab-btn active" data-left-tab="code">.studio Source</button>
+          <button class="tab-btn" data-left-tab="activity">
+            Agent &amp; Replay <span id="eventCountBadge" class="pill-count">0</span>
+          </button>
+        </div>
+        <div class="pane-actions">
+          <button id="buildBtn" class="btn btn-primary btn-sm" title="Compile & Render (Ctrl/Cmd + Enter)">
+            Build ⏎
+          </button>
+        </div>
+      </div>
+
+      <!-- Code Editor Panel -->
+      <div id="leftTabCode" class="tab-panel active">
+        <div id="errorBanner" class="error-banner hidden"></div>
+        <div class="editor-wrap">
+          <pre id="lineNumbers" class="line-numbers" aria-hidden="true">1</pre>
+          <textarea
+            id="codeEditor"
+            class="code-editor"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            placeholder="Write .studio blocks here (const, fn, tex, mat, def, scene)..."
+          ></textarea>
+        </div>
+        <div class="editor-footer">
+          <span id="editorCursor">Ln 1, Col 1</span>
+          <span class="muted">Ctrl/Cmd+Enter to build · Tab indents</span>
+        </div>
+      </div>
+
+      <!-- Agent Activity & Replay Watch Panel -->
+      <div id="leftTabActivity" class="tab-panel">
+        <div class="replay-bar">
+          <div class="replay-header">
+            <strong>Replay Watch</strong>
+            <span id="replayStatusText" class="muted">No replay loaded</span>
+          </div>
+          <div class="replay-controls">
+            <label class="btn btn-sm file-btn">
+              Load .jsonl
+              <input id="replayFileInput" type="file" accept=".jsonl,.txt" hidden />
+            </label>
+            <button id="replayPlayBtn" class="btn btn-sm">▶ Play</button>
+            <button id="replayStepBtn" class="btn btn-sm">Step</button>
+            <button id="replayResetBtn" class="btn btn-sm">Reset</button>
+            <label class="delay-label">
+              <span>ms</span>
+              <input id="replayDelayInput" type="number" value="400" min="50" max="5000" step="50" />
+            </label>
+          </div>
+        </div>
+        <div id="activityFeed" class="activity-feed">
+          <div class="empty-hint">
+            External MCP agents posting to <code>/api/sessions/&lt;id&gt;/mcp</code> or <code>/mcp</code>
+            stream live builds, edits, and camera views here.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CENTER PANE: Hybrid 3D Viewport + 4D Timeline -->
+    <section class="pane pane-center">
+      <div class="viewport-toolbar">
+        <div class="mode-group" id="modeButtons">
+          <button class="mode-btn active" data-mode="lit">Lit</button>
+          <button class="mode-btn" data-mode="clay">Clay</button>
+          <button class="mode-btn" data-mode="normal">Normal</button>
+          <button class="mode-btn" data-mode="wire">Wire</button>
+          <button class="mode-btn" data-mode="ao">AO</button>
+          <button class="mode-btn" data-mode="curv">Curv</button>
+          <button class="mode-btn" data-mode="depth">Depth</button>
+          <button class="mode-btn" data-mode="sheet">Sheet</button>
+          <button class="mode-btn" data-mode="pathtrace">Path Trace</button>
+          <button class="mode-btn mode-webgl" data-mode="webgl">WebGL2 60 FPS</button>
+        </div>
+
+        <div class="view-tools">
+          <label id="ptControls" class="pt-controls hidden">
+            <span>SPP</span>
+            <select id="sppSelect">
+              <option value="8">8</option>
+              <option value="16" selected>16</option>
+              <option value="32">32</option>
+              <option value="64">64</option>
+            </select>
+          </label>
+          <button id="presetIsoBtn" class="btn btn-xs" title="Isometric 3/4 view">Iso</button>
+          <button id="presetFrontBtn" class="btn btn-xs" title="Front view">Front</button>
+          <button id="presetTopBtn" class="btn btn-xs" title="Top view">Top</button>
+          <button id="orthoBtn" class="btn btn-xs" title="Toggle orthographic camera">Ortho</button>
+        </div>
+      </div>
+
+      <div id="viewportStage" class="viewport-stage">
+        <img id="serverFrame" class="viewport-layer" alt="WebGPU render frame" draggable="false" />
+        <canvas id="glCanvas" class="viewport-layer hidden"></canvas>
+
+        <div id="pickMarker" class="pick-marker hidden"></div>
+        <div id="viewportHud" class="viewport-hud">
+          <span id="hudBackend">WebGPU · lit</span>
+          <span id="hudTiming">—</span>
+        </div>
+        <div id="viewportHint" class="viewport-hint">
+          Drag: Orbit · Shift/Right-Drag: Pan · Wheel: Zoom · Click: BVH Pick
+        </div>
+        <div id="loadingOverlay" class="loading-overlay hidden">
+          <span id="loadingText">Rendering…</span>
+        </div>
+      </div>
+
+      <div class="timeline-bar">
+        <button id="play4dBtn" class="btn btn-sm">▶ 4D</button>
+        <input id="timeSlider" type="range" min="0" max="6" step="0.02" value="0" />
+        <span id="timeReadout" class="mono">t = 0.00s / 6.00s</span>
+        <label class="check-inline">
+          <input id="loop4dCheck" type="checkbox" checked />
+          <span>Loop</span>
+        </label>
+      </div>
+    </section>
+
+    <!-- RIGHT PANE: Metrics, Section Cuts, Scene Tree & Inspector -->
+    <section class="pane pane-right">
+      <div class="panel-section">
+        <div class="section-title">
+          <span>Metrics &amp; Exports</span>
+          <span id="screenNameBadge" class="badge">—</span>
+        </div>
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <div class="metric-label">Parts</div>
+            <div id="mParts" class="metric-val mono">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">Triangles</div>
+            <div id="mTris" class="metric-val mono">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">Compile</div>
+            <div id="mCompile" class="metric-val mono">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">GPU / Cache</div>
+            <div id="mGpu" class="metric-val mono">—</div>
+          </div>
+        </div>
+        <div class="export-row">
+          <button class="btn btn-xs" data-export="glb">.glb</button>
+          <button class="btn btn-xs" data-export="usda">.usda</button>
+          <button class="btn btn-xs" data-export="html">.html</button>
+          <button class="btn btn-xs" data-export="png">.png</button>
+          <button class="btn btn-xs" data-export="studio">.studio</button>
+          <button class="btn btn-xs" data-export="replay">.jsonl</button>
+        </div>
+      </div>
+
+      <div class="panel-section">
+        <div class="section-title">
+          <span>Bidirectional Section Cuts</span>
+          <button id="resetCutsBtn" class="btn btn-xs btn-ghost">Reset</button>
+        </div>
+        <div id="cutsContainer" class="cuts-grid">
+          <!-- Populated dynamically for +X, -X, +Y, -Y, +Z, -Z -->
+        </div>
+      </div>
+
+      <div class="panel-section panel-grow">
+        <div class="section-title">
+          <span>Scene Hierarchy</span>
+          <span id="treeCount" class="muted mono">0</span>
+        </div>
+        <input id="treeSearch" class="search-input" type="search" placeholder="Filter part paths or materials…" />
+        <div id="sceneTree" class="scene-tree"></div>
+      </div>
+
+      <div class="panel-section inspector-section">
+        <div class="section-title">
+          <span>BVH Pick &amp; Measure</span>
+          <button id="measureRootBtn" class="btn btn-xs btn-ghost">Root</button>
+        </div>
+        <pre id="inspectorOutput" class="inspector-output">Click any object in the viewport to run exact BVH ray-pick, or select a path in Scene Hierarchy.</pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

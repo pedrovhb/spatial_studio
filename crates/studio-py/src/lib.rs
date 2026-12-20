@@ -18,6 +18,14 @@ fn encode_png(img: &RgbImage) -> PyResult<Vec<u8>> {
     Ok(buf)
 }
 
+fn encode_jpeg(img: &RgbImage, quality: u8) -> PyResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(30, 98));
+    enc.encode_image(img)
+        .map_err(|e| PyRuntimeError::new_err(format!("JPEG encode failed: {e}")))?;
+    Ok(buf)
+}
+
 fn default_view(world: &CompiledWorld) -> View {
     if let Some(cam) = world.camera {
         return View::perspective(cam, world.bounds);
@@ -567,6 +575,133 @@ impl StudioEngine {
             self.recompile()?;
         }
         self.stats_dict(py, None)
+    }
+
+    #[pyo3(signature = (format="jpeg", quality=85))]
+    pub fn render_frame<'py>(
+        &mut self,
+        py: Python<'py>,
+        format: &str,
+        quality: u8,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
+        let world = self
+            .world
+            .clone()
+            .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
+        let view = self.view.unwrap_or_else(|| default_view(&world));
+        let cuts = (self.cuts_min, self.cuts);
+        let mode = self.mode;
+        let renderer = self.ensure_renderer()?;
+        let (img, gpu_ms) = renderer
+            .render(&world, view, cuts, mode)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let fmt = format.to_lowercase();
+        let bytes = match fmt.as_str() {
+            "png" => encode_png(&img)?,
+            "jpg" | "jpeg" => encode_jpeg(&img, quality)?,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported frame format '{other}'"
+                )))
+            }
+        };
+        let d = self.stats_dict(py, Some(gpu_ms))?;
+        d.set_item("format", fmt)?;
+        Ok((PyBytes::new(py, &bytes), d))
+    }
+
+    pub fn camera_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("mode", self.mode.name())?;
+        d.set_item("time", self.time)?;
+        d.set_item("width", self.width)?;
+        d.set_item("height", self.height)?;
+        d.set_item("cuts_min", self.cuts_min.to_array())?;
+        d.set_item("cuts_max", self.cuts.to_array())?;
+        if let Some(ref w) = self.world {
+            let v = self.view.unwrap_or_else(|| default_view(w));
+            d.set_item("eye", v.eye.to_array())?;
+            d.set_item("target", v.target.to_array())?;
+            d.set_item("fov", if v.fov > 0.0 { v.fov } else { 45.0 })?;
+            d.set_item("ortho", v.fov <= 0.0)?;
+            d.set_item("span", v.span)?;
+            d.set_item("duration", w.timeline.duration)?;
+            d.set_item("fps", w.timeline.fps)?;
+            d.set_item("looping", w.timeline.looping)?;
+            d.set_item("bounds_min", w.bounds.min.to_array())?;
+            d.set_item("bounds_max", w.bounds.max.to_array())?;
+        }
+        Ok(d)
+    }
+
+    pub fn scene_tree<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        let Some(ref world) = self.world else {
+            return Ok(list);
+        };
+        for inst in &world.instances {
+            let row = PyDict::new(py);
+            let mat_name = world
+                .materials
+                .get(inst.material_id as usize)
+                .map(|m| m.name.as_str())
+                .unwrap_or("unknown");
+            row.set_item("path", &inst.path)?;
+            row.set_item("material", mat_name)?;
+            row.set_item("triangles", inst.mesh.indices.len() / 3)?;
+            row.set_item("bounds_min", inst.world_bounds.min.to_array())?;
+            row.set_item("bounds_max", inst.world_bounds.max.to_array())?;
+            row.set_item("include_in_bounds", inst.include_in_bounds)?;
+            list.append(row)?;
+        }
+        Ok(list)
+    }
+
+    #[pyo3(signature = (format="glb"))]
+    pub fn export_bytes<'py>(&self, py: Python<'py>, format: &str) -> PyResult<Bound<'py, PyBytes>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+        let world = self
+            .world
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
+        let fmt = format.to_lowercase();
+        let ext = match fmt.as_str() {
+            "glb" | "gltf" => "glb",
+            "usda" | "usd" => "usda",
+            "html" | "htm" => "html",
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported export format '{other}'"
+                )))
+            }
+        };
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "spatial_studio_export_{}_{}.{ext}",
+            std::process::id(),
+            n
+        ));
+        let res = match ext {
+            "glb" => export_glb(world, &tmp),
+            "usda" => export_usda(world, &tmp),
+            "html" => export_html(world, &world.screen, &tmp),
+            _ => unreachable!(),
+        };
+        let bytes = match res {
+            Ok(_) => {
+                let data = std::fs::read(&tmp)
+                    .map_err(|e| PyRuntimeError::new_err(format!("export read failed: {e}")));
+                let _ = std::fs::remove_file(&tmp);
+                data?
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(PyRuntimeError::new_err(e.to_string()));
+            }
+        };
+        Ok(PyBytes::new(py, &bytes))
     }
 }
 

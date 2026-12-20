@@ -29,6 +29,7 @@ studio-ir         Content-addressed blake3 incremental DAG compiler, 4D time (t)
    │                       `play`, `export`, `query`, `bench`)
    └──▶ studio-py          PyO3 native module (`spatial_studio._core`) + Python package:
                            5-tool agent surface, JSONL replay, Skydive adapter, MCP server,
+                           FastAPI + WebSocket hybrid WebGPU/WebGL2 web IDE (`spatial-studio serve`),
                            and optional persistent headless Blender Cycles bridge
 ```
 
@@ -41,14 +42,30 @@ cargo test --workspace --exclude studio-py
 cargo build --release -p studio-cli
 ```
 
-### 2. Install Python Extension & Package
+### 2. Install Python Extension & Web IDE Dependencies
 
 ```bash
+pip install -e ".[web,dev]"
 maturin develop --release
 pytest tests/
 ```
 
-### 3. CLI Usage
+### 3. Launch the Hybrid Web Studio IDE & Live Agent Watch Server
+
+```bash
+# Start server on http://127.0.0.1:8765 (preloads an example or custom .studio scene)
+spatial-studio serve --port 8765 --scene examples/challenge_1_orrery.studio
+
+# Optional: pre-load a recorded .jsonl agent replay to step/play live in the browser
+spatial-studio serve --port 8765 --watch-replay session_replay.jsonl
+```
+
+Features included with zero frontend build step or external CDN dependencies:
+- **Hybrid 3D Viewport:** Switch seamlessly between server-rendered WebGPU PBR (`Lit`, `Clay`, `Normal`, `Wire`, `AO`, `Curv`, `Depth`, `Sheet`, `Path Trace`) and a local **60 FPS WebGL2 `.glb` orbit viewer** with bidirectional camera pose & section-cut sync.
+- **Live `.studio` IDE & 4D Timeline:** Edit `.studio` code with `Ctrl/Cmd+Enter` incremental rebuilds, scrub/play 4D `timeline` animations, slice interiors with bidirectional `±X/±Y/±Z` section cuts, click objects for exact BVH ray-pick, browse/focus the scene hierarchy, and export `.glb`, `.usda`, `.html`, `.png`, `.studio`, or `.jsonl`.
+- **Live Agent Watch Mode (HTTP MCP):** External MCP or REST agents posting JSON-RPC 2.0 requests to `http://127.0.0.1:8765/mcp` (or `/api/sessions/<sid>/mcp`) stream every `build`, `add`, `edit`, `view`, and `query` live into all connected browser viewers.
+
+### 4. Rust CLI Usage
 
 ```bash
 # Single PBR or diagnostic render (lit, clay, wire, albedo, rough, normal, ao, curv, depth)
@@ -74,7 +91,7 @@ spatial-studio query examples/b3_apothecary_workbench.studio --path ""
 spatial-studio bench examples/b3_apothecary_workbench.studio
 ```
 
-### 4. Python Agent API (5-Tool Surface)
+### 5. Python Agent API (5-Tool Surface)
 
 ```python
 from spatial_studio import StudioSession, SkydiveStudioAdapter, McpStudioServer
