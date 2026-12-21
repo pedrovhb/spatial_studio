@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::expr::{substitute_expr, BinOp, Expr, UnaryOp, UserFn, Value};
+use crate::expr::{substitute_expr, BinOp, Expr, FnLocalBinding, UnaryOp, UserFn, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShaderExprError {
@@ -164,6 +164,12 @@ fn emit_wgsl_expr_inner(
                 ))
             }
         }
+        Expr::Str(_) => Err(ShaderExprError::TypeMismatch(
+            "string literals are not supported in shader expressions".into(),
+        )),
+        Expr::Tuple2(..) => Err(ShaderExprError::TypeMismatch(
+            "2-tuples are not supported directly in shader expressions".into(),
+        )),
         Expr::Tuple3(a, b, c) => {
             let x = expect_f32(a, ctx, bank.as_deref_mut())?;
             let y = expect_f32(b, ctx, bank.as_deref_mut())?;
@@ -207,6 +213,9 @@ fn emit_wgsl_expr_inner(
                             Ok((fmt_f32(*v), WgslType::F32))
                         }
                     }
+                    Value::Vec2(_) => Err(ShaderExprError::TypeMismatch(format!(
+                        "vec2 constant '{name}' is not supported directly in shader expressions"
+                    ))),
                     Value::Vec3(v) => {
                         if let Some(b) = bank.as_deref_mut() {
                             Ok((b.alloc_vec3([v[0] as f32, v[1] as f32, v[2] as f32]), WgslType::Vec3))
@@ -357,6 +366,13 @@ fn emit_wgsl_expr_inner(
                 }
             }
         }
+        Expr::Index(..) => Err(ShaderExprError::TypeMismatch(
+            "indexing '[...]' is not supported in shader expressions".into(),
+        )),
+        Expr::MethodCall(..) => Err(ShaderExprError::TypeMismatch(
+            "method calls are not supported in shader expressions".into(),
+        )),
+        Expr::KwArg(_, inner) => emit_wgsl_expr_inner(inner, ctx, bank),
         Expr::Call(name, args) => emit_wgsl_call(name, args, ctx, bank),
     }
 }
@@ -408,6 +424,42 @@ fn emit_wgsl_call(
         let mut bindings = HashMap::new();
         for (p, a) in ufn.params.iter().zip(args.iter()) {
             bindings.insert(p.clone(), a.clone());
+        }
+        for local in &ufn.locals {
+            match local {
+                FnLocalBinding::Single(lname, lexpr) => {
+                    let sub = substitute_expr(lexpr, &bindings);
+                    bindings.insert(lname.clone(), sub);
+                }
+                FnLocalBinding::Tuple2(a, b, lexpr) => {
+                    let sub = substitute_expr(lexpr, &bindings);
+                    match sub {
+                        Expr::Tuple2(e0, e1) => {
+                            bindings.insert(a.clone(), *e0);
+                            bindings.insert(b.clone(), *e1);
+                        }
+                        other => {
+                            bindings.insert(a.clone(), Expr::Field(Box::new(other.clone()), "x".into()));
+                            bindings.insert(b.clone(), Expr::Field(Box::new(other), "y".into()));
+                        }
+                    }
+                }
+                FnLocalBinding::Tuple3(a, b, c, lexpr) => {
+                    let sub = substitute_expr(lexpr, &bindings);
+                    match sub {
+                        Expr::Tuple3(e0, e1, e2) => {
+                            bindings.insert(a.clone(), *e0);
+                            bindings.insert(b.clone(), *e1);
+                            bindings.insert(c.clone(), *e2);
+                        }
+                        other => {
+                            bindings.insert(a.clone(), Expr::Field(Box::new(other.clone()), "x".into()));
+                            bindings.insert(b.clone(), Expr::Field(Box::new(other.clone()), "y".into()));
+                            bindings.insert(c.clone(), Expr::Field(Box::new(other), "z".into()));
+                        }
+                    }
+                }
+            }
         }
         let expanded = substitute_expr(&ufn.body, &bindings);
         let mut next_ctx = ctx.clone();
@@ -598,6 +650,32 @@ fn emit_wgsl_call(
             }
             Ok((format!("select({no},{yes},({cond})!=0.0)"), ty))
         }
+        "pick" if args.len() >= 2 => {
+            let idx = expect_f32(&args[0], ctx, bank.as_deref_mut())?;
+            let mut vals = Vec::with_capacity(args.len() - 1);
+            let mut ty_first = None;
+            for a in &args[1..] {
+                let (s, ty) = emit_wgsl_expr_inner(a, ctx, bank.as_deref_mut())?;
+                if let Some(t0) = ty_first {
+                    if t0 != ty {
+                        return Err(ShaderExprError::TypeMismatch(
+                            "pick() options must have matching types".into(),
+                        ));
+                    }
+                } else {
+                    ty_first = Some(ty);
+                }
+                vals.push(s);
+            }
+            let ty = ty_first.unwrap();
+            let n = vals.len();
+            let idx_m = format!("modulo(round({idx}),{n}.0)");
+            let mut acc = vals[n - 1].clone();
+            for k in (0..n - 1).rev() {
+                acc = format!("select({acc},{},abs(({idx_m})-{k}.0)<0.5)", vals[k]);
+            }
+            Ok((acc, ty))
+        }
         "sin" | "cos" | "tan" if args.len() == 1 => {
             let x = expect_f32(&args[0], ctx, bank)?;
             Ok((format!("{name}d({x})"), WgslType::F32))
@@ -675,7 +753,7 @@ fn emit_wgsl_call(
             let lo = expect_f32(&args[0], ctx, bank.as_deref_mut())?;
             let hi = expect_f32(&args[1], ctx, bank.as_deref_mut())?;
             let x = expect_f32(&args[2], ctx, bank)?;
-            Ok((format!("smoothstep({lo},{hi},{x})"), WgslType::F32))
+            Ok((format!("smoothstepSafe({lo},{hi},{x})"), WgslType::F32))
         }
         "smoother" if args.len() == 3 => {
             let lo = expect_f32(&args[0], ctx, bank.as_deref_mut())?;

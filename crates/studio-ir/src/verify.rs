@@ -22,6 +22,15 @@ use studio_geom::verify::{
 
 use crate::{CompiledWorld, InstanceIr};
 
+/// Declarative pairwise overlap allowance rule (`allow <globA> <-> <globB> [max_mm=N]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AllowRule {
+    pub glob_a: String,
+    pub glob_b: String,
+    #[serde(default)]
+    pub max_mm: Option<f32>,
+}
+
 /// Configuration for deterministic spatial verification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyConfig {
@@ -35,13 +44,22 @@ pub struct VerifyConfig {
     /// Decals offset within this distance of a host surface are bonded in the contact graph;
     /// genuinely detached decals (e.g. > 5.5 mm) are still flagged as `floating`.
     pub decal_hover_tol_mm: f32,
-    /// When true (default), skip overlap checks between sibling primitives sharing the same
-    /// non-root parent group/def path (e.g. fasteners/trim inside a single furniture sub-assembly).
+    /// When true (default), skip overlap checks between parts sharing the same enclosing `def`
+    /// invocation or direct siblings inside the same non-root `group`.
     pub ignore_same_parent: bool,
     /// When true (default), skip overlap error reporting for procedural `scatter` placements
     /// (pebbles, foliage, terrain debris intentionally embedded into host surfaces), while
     /// keeping them active in the contact/support graph.
     pub ignore_scatter_overlaps: bool,
+    /// Declarative pairwise overlap allowances (`allow <globA> <-> <globB> [max_mm=N]`).
+    #[serde(default)]
+    pub allow_rules: Vec<AllowRule>,
+    /// Path globs completely skipped by defect reporting (`ignore <glob>`).
+    #[serde(default)]
+    pub ignore_globs: Vec<String>,
+    /// Path globs where overlaps between two parts both matching the glob are skipped (`ignore_within <glob>` / `overlap=ok`).
+    #[serde(default)]
+    pub ignore_within_globs: Vec<String>,
     /// Deterministic per-pair dual-BVH node-visit cap.
     pub max_pair_node_visits: usize,
     /// Deterministic per-pair triangle-triangle test cap.
@@ -62,6 +80,9 @@ impl Default for VerifyConfig {
             decal_hover_tol_mm: 5.5,
             ignore_same_parent: true,
             ignore_scatter_overlaps: true,
+            allow_rules: Vec::new(),
+            ignore_globs: Vec::new(),
+            ignore_within_globs: Vec::new(),
             max_pair_node_visits: 4_096,
             max_pair_tri_tests: 16_384,
             max_total_node_visits: 2_000_000,
@@ -337,12 +358,16 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
     let geom_eps = 1e-5_f32;
 
     let n = world.instances.len();
-    let checked_indices: Vec<usize> = (0..n)
-        .filter(|&i| world.instances[i].include_in_bounds)
-        .collect();
-    let excluded_indices: Vec<usize> = (0..n)
-        .filter(|&i| !world.instances[i].include_in_bounds)
-        .collect();
+    let mut checked_indices: Vec<usize> = Vec::with_capacity(n);
+    let mut excluded_indices: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let inst = &world.instances[i];
+        if inst.include_in_verify && !is_ignored_path(&inst.path, config) {
+            checked_indices.push(i);
+        } else {
+            excluded_indices.push(i);
+        }
+    }
 
     if checked_indices.is_empty() {
         return VerifyReport {
@@ -365,6 +390,7 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
 
     // Build canonical lookup of declared `attach`/`seat`/`span` ContactLink pairs.
     let mut linked_pairs: HashSet<(usize, usize)> = HashSet::with_capacity(world.contact_links.len());
+    let mut span_linked_pairs: HashSet<(usize, usize)> = HashSet::new();
     for link in &world.contact_links {
         if link.inst_a < n && link.inst_b < n && link.inst_a != link.inst_b {
             let (u, v) = if link.inst_a < link.inst_b {
@@ -373,6 +399,9 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
                 (link.inst_b, link.inst_a)
             };
             linked_pairs.insert((u, v));
+            if link.kind == crate::ContactKind::Span {
+                span_linked_pairs.insert((u, v));
+            }
         }
     }
 
@@ -381,15 +410,9 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         .map(|i| effective_provenance(&world.instances[i].mesh))
         .collect();
 
-    // 1. Compute effective parent group/def path after stripping any single common scene wrapper def.
-    let common_prefix = compute_common_root_prefix(
-        &checked_indices
-            .iter()
-            .map(|&i| world.instances[i].path.as_str())
-            .collect::<Vec<_>>(),
-    );
-    let eff_parents: Vec<String> = (0..n)
-        .map(|i| effective_parent(&world.instances[i].path, &common_prefix))
+    // 1. Direct parent path (no scene-wide common-prefix stripping!) for context-invariant sibling checks.
+    let direct_parents: Vec<&str> = (0..n)
+        .map(|i| direct_parent(&world.instances[i].path))
         .collect();
     let is_decal: Vec<bool> = (0..n)
         .map(|i| is_decal_path(&world.instances[i].path))
@@ -398,7 +421,7 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         .map(|i| is_scatter_path(&world.instances[i].path))
         .collect();
 
-    // 2. World-space broad-phase sweep-and-prune along X over all `bounds=1` instances.
+    // 2. World-space broad-phase sweep-and-prune along X over all verified instances.
     let mut sorted_x = checked_indices.clone();
     sorted_x.sort_by(|&a, &b| {
         world.instances[a]
@@ -448,11 +471,10 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
                 if !should_skip_overlap_pair(
                     &world.instances[u],
                     &world.instances[v],
-                    &eff_parents[u],
-                    &eff_parents[v],
+                    direct_parents[u],
+                    direct_parents[v],
                     is_scatter[u] || is_scatter[v],
-                    config.ignore_same_parent,
-                    config.ignore_scatter_overlaps,
+                    config,
                 ) {
                     overlap_candidates.push((u, v));
                 }
@@ -464,7 +486,7 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
     overlap_candidates.sort_unstable();
     contact_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    // Pre-identify `bounds=0` AABB contact candidates for Step 5a
+    // Pre-identify excluded (`bounds=0` / `verify=0` / `ignore`) AABB contact candidates for Step 5a
     let mut bounds0_contacts: Vec<(usize, usize)> = Vec::new();
     for &i in &checked_indices {
         let bi = world.instances[i].world_bounds;
@@ -476,8 +498,6 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
     }
 
     // Pre-batch quantized pair-cache deduplication before Rayon parallel narrow-phase:
-    // Every identical `(mesh_a.content_hash, mesh_b.content_hash, scale_a_q, rel_xform_q)` job
-    // is evaluated once across Rayon workers, then scattered in strict `(ia, ib)` order.
     let mut unique_key_to_job: HashMap<PairCacheKey, usize> = HashMap::new();
     let mut unique_jobs: Vec<(usize, usize)> = Vec::new();
     let mut cand_to_job: Vec<usize> = Vec::with_capacity(overlap_candidates.len());
@@ -500,8 +520,6 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
     }
 
     // Deterministic parallel BVH build for all instances entering narrow-phase/contact checks.
-    // Each Bvh::build is a pure deterministic function of its own InstanceIr, so parallel build
-    // produces bit-identical BVHs with zero thread-scheduling nondeterminism.
     let mut bvh_needed: BTreeSet<usize> = BTreeSet::new();
     for &(ia, ib) in &unique_jobs {
         bvh_needed.insert(ia);
@@ -530,7 +548,7 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         max_tri_tests: config.max_pair_tri_tests,
     };
 
-    // 3. Evaluate deduplicated narrow-phase jobs in parallel via Rayon (each job is pure & independent)
+    // 3. Evaluate deduplicated narrow-phase jobs in parallel via Rayon
     let unique_outcomes: Vec<UniquePairOutcome> = unique_jobs
         .par_iter()
         .map(|&(ia, ib)| {
@@ -554,8 +572,6 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
     // Disjoint-set union over all `n` instances for connected-component grounding
     let mut dsu = Dsu::new(n);
 
-    // Deterministically scatter unique narrow-phase outcomes back in canonical `(ia, ib)` order
-    // while enforcing global scene budgets deterministically.
     let mut findings: Vec<SpatialFinding> = Vec::new();
     let pairs_narrowphase = overlap_candidates.len();
     let unique_pairs_tested = unique_jobs.len();
@@ -587,12 +603,22 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
             dsu.union(ia, ib);
 
             // Declared `attach`/`seat`/`span` contacts allow flush/socketed engagement up to
-            // `contact_link_tol_mm` while still flagging deep interpenetration beyond it.
-            let pair_tol_mm = if linked_pairs.contains(&(ia, ib)) {
+            // `contact_link_tol_mm`, `span` endpoints seated into ports are exempt from overlap
+            // errors while remaining bonded in DSU, and `allow A <-> B max_mm=N` raises the pair tolerance.
+            let mut pair_tol_mm = if span_linked_pairs.contains(&(ia, ib)) {
+                f32::INFINITY
+            } else if linked_pairs.contains(&(ia, ib)) {
                 contact_link_tol_mm
             } else {
                 config.tol_mm
             };
+            if let Some(allow_max) = allow_rule_max_mm(
+                &world.instances[ia].path,
+                &world.instances[ib].path,
+                config,
+            ) {
+                pair_tol_mm = pair_tol_mm.max(allow_max);
+            }
 
             if outcome.depth_mm > pair_tol_mm {
                 let mat_a = world.instances[ia].matrix;
@@ -618,20 +644,29 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         }
     }
 
-    // 4. Build contact graph over `bounds=1` parts, skipping pairs already connected.
-    // Use early-exit crossing probe first when AABBs overlap so dense curved meshes (`subd_loft`,
-    // `sdf`, `cutout_mesh`) bond cleanly without exhausting distance-traversal budgets.
+    // 4. Build contact graph over verified parts, skipping pairs already connected.
+    // Give the contact stage a generous 4x budget AND track per-instance capping so budget
+    // exhaustion is ALWAYS surfaced in `budget_capped_pairs` and NEVER turns into false `Floating`.
     let contact_pair_budget = PairBudget {
-        max_node_visits: 4_096,
-        max_tri_tests: 16_384,
+        max_node_visits: config.max_pair_node_visits.saturating_mul(2),
+        max_tri_tests: config.max_pair_tri_tests.saturating_mul(2),
     };
     let mut contact_scene_budget = SceneBudget {
-        remaining_node_visits: config.max_total_node_visits,
-        remaining_tri_tests: config.max_total_tri_tests,
+        remaining_node_visits: config.max_total_node_visits.saturating_mul(4),
+        remaining_tri_tests: config.max_total_tri_tests.saturating_mul(4),
     };
+    let mut contact_capped_insts = vec![false; n];
 
     for &(ia, ib, pair_tol) in &contact_candidates {
         if dsu.find(ia) == dsu.find(ib) {
+            continue;
+        }
+        if contact_scene_budget.remaining_node_visits == 0
+            || contact_scene_budget.remaining_tri_tests == 0
+        {
+            contact_capped_insts[ia] = true;
+            contact_capped_insts[ib] = true;
+            budget_capped_pairs += 1;
             continue;
         }
         ensure_instance_bvh(&mut bvh_cache, ia, &world.instances[ia]);
@@ -641,20 +676,37 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
 
         let ba = world.instances[ia].world_bounds;
         let bb = world.instances[ib].world_bounds;
-        if ba.overlaps(&bb, geom_eps)
-            && bvh_has_any_crossing(
+        let mut pair_capped = false;
+        if ba.overlaps(&bb, geom_eps) {
+            let n_before = contact_scene_budget.remaining_node_visits;
+            let t_before = contact_scene_budget.remaining_tri_tests;
+            if bvh_has_any_crossing(
                 bvh_a,
                 bvh_b,
                 geom_eps,
                 contact_pair_budget,
                 &mut contact_scene_budget,
-            )
-        {
-            dsu.union(ia, ib);
-            continue;
+            ) {
+                dsu.union(ia, ib);
+                continue;
+            }
+            let used_n = n_before.saturating_sub(contact_scene_budget.remaining_node_visits);
+            let used_t = t_before.saturating_sub(contact_scene_budget.remaining_tri_tests);
+            if used_n >= contact_pair_budget.max_node_visits
+                || used_t >= contact_pair_budget.max_tri_tests
+                || contact_scene_budget.remaining_node_visits == 0
+                || contact_scene_budget.remaining_tri_tests == 0
+            {
+                pair_capped = true;
+            }
         }
 
-        if let Some(dist_res) = bvh_min_distance(
+        let mut connected = false;
+        if contact_scene_budget.remaining_node_visits == 0
+            || contact_scene_budget.remaining_tri_tests == 0
+        {
+            pair_capped = true;
+        } else if let Some(dist_res) = bvh_min_distance(
             bvh_a,
             bvh_b,
             pair_tol + 1e-4,
@@ -664,7 +716,21 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         ) {
             if dist_res.dist <= pair_tol + 1e-5 {
                 dsu.union(ia, ib);
+                connected = true;
             }
+            if dist_res.budget_capped {
+                pair_capped = true;
+            }
+        } else if contact_scene_budget.remaining_node_visits == 0
+            || contact_scene_budget.remaining_tri_tests == 0
+        {
+            pair_capped = true;
+        }
+
+        if !connected && pair_capped {
+            contact_capped_insts[ia] = true;
+            contact_capped_insts[ib] = true;
+            budget_capped_pairs += 1;
         }
     }
 
@@ -676,31 +742,56 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
 
     let mut anchored_roots = vec![false; n];
 
-    // 5a. Parts touching or intersecting any `bounds=0` ground/floor surface are anchored
+    // 5a. Parts touching or intersecting any `bounds=0` / `verify=0` ground/floor surface are anchored
     for &(i, b0) in &bounds0_contacts {
         let r = dsu.find(i);
         if anchored_roots[r] {
+            continue;
+        }
+        if contact_scene_budget.remaining_node_visits == 0
+            || contact_scene_budget.remaining_tri_tests == 0
+        {
+            contact_capped_insts[i] = true;
+            budget_capped_pairs += 1;
             continue;
         }
         ensure_instance_bvh(&mut bvh_cache, i, &world.instances[i]);
         ensure_instance_bvh(&mut bvh_cache, b0, &world.instances[b0]);
         let bvh_i = bvh_cache[i].as_ref().unwrap();
         let bvh_0 = bvh_cache[b0].as_ref().unwrap();
+        let mut pair_capped = false;
         if world.instances[i]
             .world_bounds
             .overlaps(&world.instances[b0].world_bounds, geom_eps)
-            && bvh_has_any_crossing(
+        {
+            let n_before = contact_scene_budget.remaining_node_visits;
+            let t_before = contact_scene_budget.remaining_tri_tests;
+            if bvh_has_any_crossing(
                 bvh_i,
                 bvh_0,
                 geom_eps,
                 contact_pair_budget,
                 &mut contact_scene_budget,
-            )
-        {
-            anchored_roots[r] = true;
-            continue;
+            ) {
+                anchored_roots[r] = true;
+                continue;
+            }
+            let used_n = n_before.saturating_sub(contact_scene_budget.remaining_node_visits);
+            let used_t = t_before.saturating_sub(contact_scene_budget.remaining_tri_tests);
+            if used_n >= contact_pair_budget.max_node_visits
+                || used_t >= contact_pair_budget.max_tri_tests
+                || contact_scene_budget.remaining_node_visits == 0
+                || contact_scene_budget.remaining_tri_tests == 0
+            {
+                pair_capped = true;
+            }
         }
-        if let Some(d) = bvh_min_distance(
+        let mut anchored = false;
+        if contact_scene_budget.remaining_node_visits == 0
+            || contact_scene_budget.remaining_tri_tests == 0
+        {
+            pair_capped = true;
+        } else if let Some(d) = bvh_min_distance(
             bvh_i,
             bvh_0,
             tol_m + 1e-4,
@@ -710,17 +801,23 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         ) {
             if d.dist <= tol_m + 1e-5 {
                 anchored_roots[r] = true;
+                anchored = true;
             }
+            if d.budget_capped {
+                pair_capped = true;
+            }
+        } else if contact_scene_budget.remaining_node_visits == 0
+            || contact_scene_budget.remaining_tri_tests == 0
+        {
+            pair_capped = true;
+        }
+        if !anchored && pair_capped {
+            contact_capped_insts[i] = true;
+            budget_capped_pairs += 1;
         }
     }
 
-    // 5b & 5c. Ground anchoring for `bounds=1` parts:
-    // - Parts at the scene's lowest elevation (`scene_min_y`), OR
-    // - Parts straddling / resting flush on the canonical ground plane `y = 0`
-    //   (`min.y <= tol_m && max.y >= -tol_m`), which protects interior room floors and decks
-    //   from being falsely ungrounded when a distant sky/mountain backdrop forgets `bounds=0`.
-    // Both checks respect `has_bounds0_floor_below` so objects floating above a `bounds=0` floor
-    // are never falsely anchored.
+    // 5b & 5c. Ground anchoring for verified parts
     for &i in &checked_indices {
         let bi = world.instances[i].world_bounds;
         let at_scene_min = bi.min.y <= scene_min_y + tol_m + 1e-5;
@@ -747,69 +844,75 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         components.entry(dsu.find(i)).or_default().push(i);
     }
 
-    let grounded_candidates: Vec<usize> = checked_indices
-        .iter()
-        .copied()
-        .filter(|&i| anchored_roots[dsu.find(i)])
-        .chain(excluded_indices.iter().copied())
-        .collect();
-
-    // 6. Report ungrounded components as `floating` or `near_miss_gap`
+    // 6. Report genuine ungrounded components as `floating` or `near_miss_gap`
     let mut total_floating = 0usize;
     let mut total_near_miss = 0usize;
+
+    let nearest_pair_budget = PairBudget {
+        max_node_visits: 8_192,
+        max_tri_tests: 32_768,
+    };
 
     for (root, members) in &components {
         if anchored_roots[*root] {
             continue;
         }
-        // Pick the lowest member in the ungrounded component as representative
-        let rep = *members
-            .iter()
-            .min_by(|&&a, &&b| {
-                world.instances[a]
-                    .world_bounds
-                    .min
-                    .y
-                    .total_cmp(&world.instances[b].world_bounds.min.y)
-                    .then_with(|| a.cmp(&b))
-            })
-            .unwrap();
-        let rep_bounds = world.instances[rep].world_bounds;
-
-        // Gather candidate supports: prioritize grounded parts underneath `rep`'s XZ footprint
-        let mut under_cands: Vec<(f32, usize)> = Vec::new();
-        let mut any_cands: Vec<(f32, usize)> = Vec::new();
-
-        for &g in &grounded_candidates {
-            let bg = world.instances[g].world_bounds;
-            let d2 = aabb_distance_sq(&rep_bounds, &bg);
-            any_cands.push((d2, g));
-            let xz_overlap = rep_bounds.max.x >= bg.min.x - 0.05
-                && rep_bounds.min.x <= bg.max.x + 0.05
-                && rep_bounds.max.z >= bg.min.z - 0.05
-                && rep_bounds.min.z <= bg.max.z + 0.05;
-            if xz_overlap && bg.min.y < rep_bounds.min.y {
-                under_cands.push((d2, g));
-            }
+        // B7: NEVER emit Floating/NearMissGap if any member's contact query hit a budget cap,
+        // or if the author explicitly marked any member `floating=ok`.
+        if members.iter().any(|&m| contact_capped_insts[m]) {
+            continue;
+        }
+        if members.iter().any(|&m| world.instances[m].allow_floating) {
+            continue;
         }
 
-        under_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        any_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Compute component union AABB for exact lower-bound pruning across ALL other instances
+        // (including `bounds=0`/`verify=0` floors/walls and anchored components).
+        let mut comp_bounds = Aabb::empty();
+        for &m in members {
+            comp_bounds.expand_aabb(world.instances[m].world_bounds);
+        }
 
-        let search_list: Vec<(f32, usize)> = if !under_cands.is_empty() {
-            under_cands.into_iter().take(4).collect()
-        } else {
-            any_cands.into_iter().take(4).collect()
-        };
+        let mut other_cands: Vec<(f32, usize)> = Vec::new();
+        for g in 0..n {
+            if dsu.find(g) == *root {
+                continue;
+            }
+            let d2 = aabb_distance_sq(&comp_bounds, &world.instances[g].world_bounds);
+            other_cands.push((d2, g));
+        }
+        other_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut best_dist = f32::INFINITY;
-        let mut best_support: Option<(String, Vec3)> = None;
+        let mut best_support: Option<(usize, usize, Vec3)> = None;
+        let mut nearest_scene_budget = SceneBudget {
+            remaining_node_visits: 256_000,
+            remaining_tri_tests: 1_000_000,
+        };
 
-        if !search_list.is_empty() {
-            ensure_instance_bvh(&mut bvh_cache, rep, &world.instances[rep]);
-            for &(_, g) in &search_list {
-                ensure_instance_bvh(&mut bvh_cache, g, &world.instances[g]);
-                let bvh_r = bvh_cache[rep].as_ref().unwrap();
+        for &(d2_comp, g) in &other_cands {
+            if best_dist.is_finite() && d2_comp >= best_dist * best_dist {
+                break;
+            }
+            if nearest_scene_budget.remaining_node_visits == 0
+                || nearest_scene_budget.remaining_tri_tests == 0
+            {
+                break;
+            }
+            let bg = world.instances[g].world_bounds;
+            let mut ranked_members: Vec<(f32, usize)> = members
+                .iter()
+                .map(|&m| (aabb_distance_sq(&world.instances[m].world_bounds, &bg), m))
+                .collect();
+            ranked_members.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            ensure_instance_bvh(&mut bvh_cache, g, &world.instances[g]);
+            for &(d2_mg, m) in &ranked_members {
+                if best_dist.is_finite() && d2_mg >= best_dist * best_dist {
+                    break;
+                }
+                ensure_instance_bvh(&mut bvh_cache, m, &world.instances[m]);
+                let bvh_m = bvh_cache[m].as_ref().unwrap();
                 let bvh_g = bvh_cache[g].as_ref().unwrap();
                 let cap = if best_dist.is_finite() {
                     best_dist
@@ -817,24 +920,24 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
                     1.0e4
                 };
                 if let Some(d) = bvh_min_distance(
-                    bvh_r,
+                    bvh_m,
                     bvh_g,
                     cap,
                     1e-5,
-                    contact_pair_budget,
-                    &mut contact_scene_budget,
+                    nearest_pair_budget,
+                    &mut nearest_scene_budget,
                 ) {
                     if d.dist < best_dist {
                         best_dist = d.dist;
-                        best_support = Some((world.instances[g].path.clone(), d.point_a));
+                        best_support = Some((m, g, d.point_a));
                     }
                 }
             }
         }
 
-        if let Some((support_path, pt)) = best_support {
+        if let Some((best_m, best_g, pt)) = best_support {
             let dist_mm = best_dist * 1000.0;
-            let eff_tol = if is_decal[rep] {
+            let eff_tol = if is_decal[best_m] {
                 config.decal_hover_tol_mm.max(config.tol_mm)
             } else {
                 config.tol_mm
@@ -842,12 +945,13 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
             if dist_mm <= eff_tol {
                 continue;
             }
+            let support_path = world.instances[best_g].path.clone();
             if dist_mm <= config.gap_mm {
                 total_near_miss += 1;
                 findings.push(SpatialFinding {
                     kind: FindingKind::NearMissGap,
                     severity: FindingSeverity::Info,
-                    part_a: world.instances[rep].path.clone(),
+                    part_a: world.instances[best_m].path.clone(),
                     part_b: support_path,
                     metric_mm: round_3(dist_mm),
                     point: round_pt(pt),
@@ -859,7 +963,7 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
                 findings.push(SpatialFinding {
                     kind: FindingKind::Floating,
                     severity: FindingSeverity::Warning,
-                    part_a: world.instances[rep].path.clone(),
+                    part_a: world.instances[best_m].path.clone(),
                     part_b: support_path,
                     metric_mm: round_3(dist_mm),
                     point: round_pt(pt),
@@ -868,7 +972,19 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
                 });
             }
         } else {
-            // Floating above scene ground with no other grounded support object
+            // Only fallback to `<ground>` if there are literally no other instances in the scene
+            let rep = *members
+                .iter()
+                .min_by(|&&a, &&b| {
+                    world.instances[a]
+                        .world_bounds
+                        .min
+                        .y
+                        .total_cmp(&world.instances[b].world_bounds.min.y)
+                        .then_with(|| a.cmp(&b))
+                })
+                .unwrap();
+            let rep_bounds = world.instances[rep].world_bounds;
             let dist_mm = ((rep_bounds.min.y - scene_min_y).max(0.0)) * 1000.0;
             if dist_mm > config.tol_mm {
                 let pt = Vec3::new(
@@ -1017,43 +1133,141 @@ fn is_scatter_path(path: &str) -> bool {
     path.split('/').any(|seg| seg.starts_with("scatter:"))
 }
 
-fn compute_common_root_prefix(paths: &[&str]) -> String {
-    if paths.len() <= 1 {
-        return String::new();
+fn direct_parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(pos) => &path[..pos],
+        None => "",
     }
-    let first_segs: Vec<&str> = paths[0].split('/').collect();
-    if first_segs.len() <= 1 {
-        return String::new();
-    }
-    let mut prefix_len = first_segs.len() - 1;
-    for &p in &paths[1..] {
-        let segs: Vec<&str> = p.split('/').collect();
-        prefix_len = prefix_len.min(segs.len().saturating_sub(1));
-        for k in 0..prefix_len {
-            if segs[k] != first_segs[k] {
-                prefix_len = k;
-                break;
-            }
-        }
-        if prefix_len == 0 {
-            return String::new();
-        }
-    }
-    first_segs[..prefix_len].join("/")
 }
 
-fn effective_parent(path: &str, common_prefix: &str) -> String {
-    let rel = if !common_prefix.is_empty() {
-        path.strip_prefix(common_prefix)
-            .and_then(|s| s.strip_prefix('/'))
-            .unwrap_or(path)
-    } else {
-        path
-    };
-    match rel.rfind('/') {
-        Some(pos) => rel[..pos].to_string(),
-        None => String::new(),
+fn wildcard_match_seg(pat: &str, text: &str) -> bool {
+    let pb = pat.as_bytes();
+    let tb = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == b'?' || pb[pi] == tb[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pb.len() && pb[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
     }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
+fn seg_matches(pat_seg: &str, path_seg: &str) -> bool {
+    let target = if pat_seg.contains(':') {
+        path_seg
+    } else {
+        path_seg.split(':').next().unwrap_or(path_seg)
+    };
+    wildcard_match_seg(pat_seg, target)
+}
+
+fn glob_segs_match(pat: &[&str], path: &[&str], allow_trailing_subtree: bool) -> bool {
+    if pat.is_empty() {
+        return allow_trailing_subtree || path.is_empty();
+    }
+    if pat[0] == "**" {
+        if glob_segs_match(&pat[1..], path, allow_trailing_subtree) {
+            return true;
+        }
+        return !path.is_empty() && glob_segs_match(pat, &path[1..], allow_trailing_subtree);
+    }
+    if path.is_empty() {
+        return false;
+    }
+    if seg_matches(pat[0], path[0]) {
+        glob_segs_match(&pat[1..], &path[1..], allow_trailing_subtree)
+    } else {
+        false
+    }
+}
+
+/// Match a declarative verifier path glob against an instance path.
+/// - Strips `:N` indices on segments unless the pattern segment explicitly contains `:`.
+/// - Supports `*` (single-segment wildcard) and `**` (zero-or-more segments).
+/// - Patterns without a leading `/` match either from root or at any suffix start segment
+///   (e.g. `insula/box` matches `city:1/insula:2/box:3` without matching `city:1/insula:2/window:1/box:1`).
+pub fn verify_glob_matches(pattern: &str, path: &str, allow_subtree: bool) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let anchored_root = trimmed.starts_with('/');
+    let pat_segs: Vec<&str> = trimmed
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if pat_segs.is_empty() {
+        return false;
+    }
+    let path_segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if anchored_root {
+        return glob_segs_match(&pat_segs, &path_segs, allow_subtree);
+    }
+    for start in 0..=path_segs.len() {
+        if glob_segs_match(&pat_segs, &path_segs[start..], allow_subtree) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ignored_path(path: &str, config: &VerifyConfig) -> bool {
+    config
+        .ignore_globs
+        .iter()
+        .any(|g| verify_glob_matches(g, path, true))
+}
+
+fn matches_ignore_within(path_a: &str, path_b: &str, config: &VerifyConfig) -> bool {
+    config.ignore_within_globs.iter().any(|g| {
+        verify_glob_matches(g, path_a, true) && verify_glob_matches(g, path_b, true)
+    })
+}
+
+fn allow_rule_matches_pair(rule: &AllowRule, path_a: &str, path_b: &str) -> bool {
+    (verify_glob_matches(&rule.glob_a, path_a, true)
+        && verify_glob_matches(&rule.glob_b, path_b, true))
+        || (verify_glob_matches(&rule.glob_a, path_b, true)
+            && verify_glob_matches(&rule.glob_b, path_a, true))
+}
+
+fn has_unlimited_allow_rule(path_a: &str, path_b: &str, config: &VerifyConfig) -> bool {
+    config
+        .allow_rules
+        .iter()
+        .any(|r| r.max_mm.is_none() && allow_rule_matches_pair(r, path_a, path_b))
+}
+
+fn allow_rule_max_mm(path_a: &str, path_b: &str, config: &VerifyConfig) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for r in &config.allow_rules {
+        if let Some(m) = r.max_mm {
+            if allow_rule_matches_pair(r, path_a, path_b) {
+                best = Some(best.map_or(m, |cur| cur.max(m)));
+            }
+        }
+    }
+    best
 }
 
 fn should_skip_overlap_pair(
@@ -1062,8 +1276,7 @@ fn should_skip_overlap_pair(
     parent_a: &str,
     parent_b: &str,
     involves_scatter: bool,
-    ignore_same_parent: bool,
-    ignore_scatter_overlaps: bool,
+    config: &VerifyConfig,
 ) -> bool {
     // Always skip front/back shell pair emitted by a single `surface`/`subd_loft` with `back_mat=`
     if a.path.strip_suffix("_back") == Some(b.path.as_str())
@@ -1071,10 +1284,21 @@ fn should_skip_overlap_pair(
     {
         return true;
     }
-    if ignore_scatter_overlaps && involves_scatter {
+    if config.ignore_scatter_overlaps && involves_scatter {
         return true;
     }
-    if ignore_same_parent && !parent_a.is_empty() && parent_a == parent_b {
+    if config.ignore_same_parent {
+        if a.def_instance.is_some() && a.def_instance == b.def_instance {
+            return true;
+        }
+        if !parent_a.is_empty() && parent_a == parent_b {
+            return true;
+        }
+    }
+    if matches_ignore_within(&a.path, &b.path, config) {
+        return true;
+    }
+    if has_unlimited_allow_rule(&a.path, &b.path, config) {
         return true;
     }
     false

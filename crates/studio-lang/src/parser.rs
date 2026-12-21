@@ -51,15 +51,18 @@ impl Statement {
 }
 
 fn split_kv(word: &str) -> Option<(&str, &str)> {
-    // Only treat as key=value if there is an '=' outside quotes/parens and the left side is a valid identifier.
-    let mut depth = 0usize;
+    // Only treat as key=value if there is an '=' outside quotes/parens/brackets and the left side is a valid identifier.
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let bytes = word.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         match b {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
             b'"' => break,
-            b'=' if depth == 0 => {
+            b'=' if paren_depth == 0 && bracket_depth == 0 => {
                 // Avoid ==, !=, <=, >=
                 if i == 0 {
                     return None;
@@ -108,10 +111,10 @@ enum RawTok {
     Sep(usize, usize),
 }
 
-fn lex(src: &str) -> Result<Vec<RawTok>> {
+fn lex_with_base_line(src: &str, base_line: usize) -> Result<Vec<RawTok>> {
     let bytes = src.as_bytes();
     let mut i = 0;
-    let mut line = 1usize;
+    let mut line = base_line.max(1);
     let mut out = Vec::new();
     while i < bytes.len() {
         let b = bytes[i];
@@ -158,10 +161,11 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
             i += 1;
             continue;
         }
-        // Read a word token, keeping (...) and "..." intact across newlines
+        // Read a word token, keeping (...), [...], and "..." intact across newlines
         let start = i;
         let start_line = line;
         let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
         let mut in_str = false;
         let mut word_buf = String::new();
         while i < bytes.len() {
@@ -186,8 +190,8 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
                 i += 1;
                 continue;
             }
-            // Stop before a trailing line-continuation backslash when outside parens
-            if paren_depth == 0 && c == b'\\' {
+            // Stop before a trailing line-continuation backslash when outside parens/brackets
+            if paren_depth == 0 && bracket_depth == 0 && c == b'\\' {
                 let mut j = i + 1;
                 while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r') {
                     j += 1;
@@ -218,17 +222,37 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
                     word_buf.push(')');
                     i += 1;
                 }
-                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'}' if paren_depth == 0 => break,
+                b'[' => {
+                    bracket_depth += 1;
+                    word_buf.push('[');
+                    i += 1;
+                }
+                b']' => {
+                    if bracket_depth == 0 {
+                        return Err(LangError::Syntax {
+                            line,
+                            message: "unmatched ']'".into(),
+                        });
+                    }
+                    bracket_depth -= 1;
+                    word_buf.push(']');
+                    i += 1;
+                }
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'}'
+                    if paren_depth == 0 && bracket_depth == 0 =>
+                {
+                    break
+                }
                 b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                    if paren_depth == 0 {
+                    if paren_depth == 0 && bracket_depth == 0 {
                         break;
                     }
-                    // Strip inline `//` comments inside multiline parenthesized expressions
+                    // Strip inline `//` comments inside multiline parenthesized/bracketed expressions
                     while i < bytes.len() && bytes[i] != b'\n' {
                         i += 1;
                     }
                 }
-                b'\\' if paren_depth > 0 => {
+                b'\\' if paren_depth > 0 || bracket_depth > 0 => {
                     let mut j = i + 1;
                     while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r') {
                         j += 1;
@@ -257,10 +281,10 @@ fn lex(src: &str) -> Result<Vec<RawTok>> {
                 }
             }
         }
-        if in_str || paren_depth > 0 {
+        if in_str || paren_depth > 0 || bracket_depth > 0 {
             return Err(LangError::Syntax {
                 line: start_line,
-                message: "unclosed string or parenthesis".into(),
+                message: "unclosed string, parenthesis, or bracket".into(),
             });
         }
         out.push(RawTok::Word(word_buf, start, i, start_line));
@@ -351,21 +375,33 @@ fn parse_seq(toks: &[RawTok], pos: &mut usize, stop_rbrace: bool) -> Result<Vec<
 }
 
 pub fn parse_statements(src: &str) -> Result<Vec<Statement>> {
-    let toks = lex(src)?;
+    parse_statements_with_line_offset(src, 1)
+}
+
+pub fn parse_statements_with_line_offset(src: &str, base_line: usize) -> Result<Vec<Statement>> {
+    let toks = lex_with_base_line(src, base_line)?;
     let mut pos = 0;
     parse_seq(&toks, &mut pos, false)
 }
 
 pub fn parse_program(src: &str) -> Result<Vec<TopLevel>> {
-    let stmts = parse_statements(src)?;
+    parse_program_with_line_offset(src, 1)
+}
+
+pub fn parse_program_with_line_offset(src: &str, base_line: usize) -> Result<Vec<TopLevel>> {
+    let stmts = parse_statements_with_line_offset(src, base_line)?;
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
         let (kind, name) = match stmt.op.as_str() {
             "scene" => {
-                if stmt.block.is_none() || stmt.words.len() > 1 {
+                if stmt.block.is_none()
+                    || !(stmt.words.is_empty()
+                        || stmt.words.len() == 1
+                        || (stmt.words.len() == 3 && stmt.words[1] == "extends"))
+                {
                     return Err(LangError::Syntax {
                         line: stmt.span.line,
-                        message: "scene requires an optional name and a '{ ... }' block".into(),
+                        message: "scene requires an optional name (and optional 'extends <parent>') and a '{ ... }' block".into(),
                     });
                 }
                 let sname = if let Some(n) = stmt.words.first() {
@@ -373,6 +409,12 @@ pub fn parse_program(src: &str) -> Result<Vec<TopLevel>> {
                         return Err(LangError::Syntax {
                             line: stmt.span.line,
                             message: format!("invalid scene name '{n}'"),
+                        });
+                    }
+                    if stmt.words.len() == 3 && !is_ident(&stmt.words[2]) {
+                        return Err(LangError::Syntax {
+                            line: stmt.span.line,
+                            message: format!("invalid parent scene name '{}'", stmt.words[2]),
                         });
                     }
                     n.clone()
@@ -386,7 +428,7 @@ pub fn parse_program(src: &str) -> Result<Vec<TopLevel>> {
                     line: stmt.span.line,
                     message: format!("'{}' requires a name", stmt.op),
                 })?;
-                let name = if stmt.op == "def" {
+                let name = if stmt.op == "def" || stmt.op == "mat" {
                     first.split('(').next().unwrap_or("").to_string()
                 } else {
                     first
@@ -519,6 +561,63 @@ pub struct LetBinding {
     pub block: Option<Block>,
 }
 
+fn is_valid_binding_target(s: &str) -> bool {
+    if is_ident(s) {
+        return true;
+    }
+    // Tuple destructuring target: `(x, y)` or `(x, y, z)`
+    if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        let parts: Vec<&str> = inner
+            .split(',')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if (parts.len() == 2 || parts.len() == 3) && parts.iter().all(|p| is_ident(p)) {
+            return true;
+        }
+    }
+    // Indexed port target: `jack[k]`
+    if let Some(lb) = s.find('[') {
+        if s.ends_with(']') && lb > 0 && is_ident(&s[..lb]) && lb + 1 < s.len() - 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_binding_eq(word: &str) -> Option<(&str, &str)> {
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let bytes = word.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'"' => break,
+            b'=' if paren_depth == 0 && bracket_depth == 0 => {
+                if i == 0 {
+                    return None;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    return None;
+                }
+                if matches!(bytes[i - 1], b'!' | b'<' | b'>' | b'=') {
+                    return None;
+                }
+                let lhs = &word[..i];
+                if is_valid_binding_target(lhs) {
+                    return Some((lhs, &word[i + 1..]));
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Decompose a `let` or `port` statement into `(name, rhs_words, block)`.
 pub fn parse_let_binding(stmt: &Statement) -> Result<LetBinding> {
     if stmt.words.is_empty() {
@@ -528,7 +627,7 @@ pub fn parse_let_binding(stmt: &Statement) -> Result<LetBinding> {
         });
     }
     let w0 = &stmt.words[0];
-    if let Some((k, v)) = split_kv(w0) {
+    if let Some((k, v)) = split_binding_eq(w0) {
         let mut rhs_words = Vec::new();
         if !v.is_empty() {
             rhs_words.push(v.to_string());
@@ -547,7 +646,7 @@ pub fn parse_let_binding(stmt: &Statement) -> Result<LetBinding> {
         });
     }
     let name = w0.clone();
-    if !is_ident(&name) {
+    if !is_valid_binding_target(&name) {
         return Err(LangError::Syntax {
             line: stmt.span.line,
             message: format!("invalid binding name '{name}'"),
@@ -592,16 +691,32 @@ pub struct ProjectCall {
     pub dir_expr: String,
 }
 
-/// Split comma-separated arguments respecting nested parentheses.
+/// Split comma-separated arguments respecting nested parentheses, brackets, and strings.
 fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
     let mut start = 0usize;
     for (i, ch) in s.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
         match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
+            '"' => in_str = true,
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' if paren_depth == 0 && bracket_depth == 0 => {
                 out.push(s[start..i].trim());
                 start = i + 1;
             }
@@ -836,10 +951,77 @@ pub fn is_response_mode(s: &str) -> bool {
     )
 }
 
-/// Parsed `mat <name> [extends <parent>] { ... }` header.
+/// Parsed `scene [<name>] [extends <parent>] { ... }` header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneHeader {
+    pub name: String,
+    pub parent: Option<String>,
+}
+
+pub fn parse_scene_header(stmt: &Statement) -> Result<SceneHeader> {
+    if stmt.block.is_none() {
+        return Err(LangError::Syntax {
+            line: stmt.span.line,
+            message: "scene requires a '{ ... }' block".into(),
+        });
+    }
+    match stmt.words.len() {
+        0 => Ok(SceneHeader {
+            name: "scene".to_string(),
+            parent: None,
+        }),
+        1 => {
+            let name = stmt.words[0].clone();
+            if !is_ident(&name) {
+                return Err(LangError::Syntax {
+                    line: stmt.span.line,
+                    message: format!("invalid scene name '{name}'"),
+                });
+            }
+            Ok(SceneHeader { name, parent: None })
+        }
+        3 if stmt.words[1] == "extends" => {
+            let name = stmt.words[0].clone();
+            let parent = stmt.words[2].clone();
+            if !is_ident(&name) {
+                return Err(LangError::Syntax {
+                    line: stmt.span.line,
+                    message: format!("invalid scene name '{name}'"),
+                });
+            }
+            if !is_ident(&parent) {
+                return Err(LangError::Syntax {
+                    line: stmt.span.line,
+                    message: format!("invalid parent scene name '{parent}'"),
+                });
+            }
+            Ok(SceneHeader {
+                name,
+                parent: Some(parent),
+            })
+        }
+        _ => Err(LangError::Syntax {
+            line: stmt.span.line,
+            message: format!(
+                "invalid scene header: expected 'scene [<name>] [extends <parent>] {{ ... }}', got '{}'",
+                stmt.words.join(" ")
+            ),
+        }),
+    }
+}
+
+/// Formal parameter of a parameterized material `mat name(c0, c1, r=0.5)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatParam {
+    pub name: String,
+    pub default: Option<String>,
+}
+
+/// Parsed `mat <name>[(params)] [extends <parent>] { ... }` header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatHeader {
     pub name: String,
+    pub params: Vec<MatParam>,
     pub parent: Option<String>,
 }
 
@@ -850,24 +1032,47 @@ pub fn parse_mat_header(stmt: &Statement) -> Result<MatHeader> {
             message: "mat requires a name".into(),
         });
     }
-    let name = stmt.words[0].clone();
+    let first = &stmt.words[0];
+    let (name, params, next_idx) = if let Some(lp) = first.find('(') {
+        if !first.ends_with(')') {
+            return Err(LangError::Syntax {
+                line: stmt.span.line,
+                message: format!("malformed material parameter list '{first}'"),
+            });
+        }
+        let n = first[..lp].to_string();
+        let inner = &first[lp + 1..first.len() - 1];
+        let params = parse_mat_params(inner, stmt.span.line)?;
+        (n, params, 1usize)
+    } else if stmt
+        .words
+        .get(1)
+        .map(|w| w.starts_with('(') && w.ends_with(')'))
+        .unwrap_or(false)
+    {
+        let inner = &stmt.words[1][1..stmt.words[1].len() - 1];
+        let params = parse_mat_params(inner, stmt.span.line)?;
+        (first.clone(), params, 2usize)
+    } else {
+        (first.clone(), Vec::new(), 1usize)
+    };
     if !is_ident(&name) {
         return Err(LangError::Syntax {
             line: stmt.span.line,
             message: format!("invalid material name '{name}'"),
         });
     }
-    let parent = if stmt.words.get(1).map(|w| w.as_str()) == Some("extends") {
-        if stmt.words.len() != 3 {
+    let parent = if stmt.words.get(next_idx).map(|w| w.as_str()) == Some("extends") {
+        if stmt.words.len() != next_idx + 2 {
             return Err(LangError::Syntax {
                 line: stmt.span.line,
                 message: format!(
-                    "invalid mat extends header: expected 'mat <name> extends <parent> {{ ... }}', got '{}'",
+                    "invalid mat extends header: expected 'mat <name>[(params)] extends <parent> {{ ... }}', got '{}'",
                     stmt.words.join(" ")
                 ),
             });
         }
-        let p = stmt.words[2].clone();
+        let p = stmt.words[next_idx + 1].clone();
         if !is_ident(&p) {
             return Err(LangError::Syntax {
                 line: stmt.span.line,
@@ -878,7 +1083,37 @@ pub fn parse_mat_header(stmt: &Statement) -> Result<MatHeader> {
     } else {
         None
     };
-    Ok(MatHeader { name, parent })
+    Ok(MatHeader {
+        name,
+        params,
+        parent,
+    })
+}
+
+fn parse_mat_params(inner: &str, line: usize) -> Result<Vec<MatParam>> {
+    let mut out = Vec::new();
+    for raw in split_top_level_commas(inner) {
+        if raw.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = split_kv(raw) {
+            out.push(MatParam {
+                name: k.to_string(),
+                default: Some(v.trim().to_string()),
+            });
+        } else if is_ident(raw) {
+            out.push(MatParam {
+                name: raw.to_string(),
+                default: None,
+            });
+        } else {
+            return Err(LangError::Syntax {
+                line,
+                message: format!("invalid material parameter '{raw}'"),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Parsed `layer <name> { ... }` header.
@@ -1245,6 +1480,115 @@ scene lookdev {
         assert_eq!(code_a, code_b, "hoisted WGSL topology must not depend on literals");
         assert_ne!(bank_a.slots, bank_b.slots, "param slots must reflect edited literals");
     }
+
+    #[test]
+    fn test_r3a_unary_minus_pow_precedence_and_reversed_smooth() {
+        let env = EvalContext::default();
+        // B1: `-x ** n` parses as `-(x ** n)` while `x ** -n` parses as `x ** (-n)`
+        let v1 = eval_expr(&parse_expr("10 + -2 ** 2").unwrap(), &env).unwrap().as_num().unwrap();
+        let v2 = eval_expr(&parse_expr("10 - 2 ** 2").unwrap(), &env).unwrap().as_num().unwrap();
+        let v3 = eval_expr(&parse_expr("2 ** -2").unwrap(), &env).unwrap().as_num().unwrap();
+        let v4 = eval_expr(&parse_expr("-2 ** 2").unwrap(), &env).unwrap().as_num().unwrap();
+        let v5 = eval_expr(&parse_expr("(-2) ** 2").unwrap(), &env).unwrap().as_num().unwrap();
+        let v6 = eval_expr(&parse_expr("2 ** -3 ** 2").unwrap(), &env).unwrap().as_num().unwrap();
+        assert!((v1 - 6.0).abs() < 1e-6, "10+-2**2 should be 6, got {v1}");
+        assert!((v2 - 6.0).abs() < 1e-6, "10-2**2 should be 6, got {v2}");
+        assert!((v3 - 0.25).abs() < 1e-6, "2**-2 should be 0.25, got {v3}");
+        assert!((v4 + 4.0).abs() < 1e-6, "-2**2 should be -4, got {v4}");
+        assert!((v5 - 4.0).abs() < 1e-6, "(-2)**2 should be 4, got {v5}");
+        assert!(
+            (v6 - 2.0f64.powf(-9.0)).abs() < 1e-9,
+            "2**-3**2 should be 2^-9, got {v6}"
+        );
+
+        // Gaussian repro from glass: exp(-((v - c) / w) ** 2)
+        let mut g_env = EvalContext::default();
+        g_env.vars.insert("v".into(), crate::Value::Num(1.5));
+        g_env.vars.insert("c".into(), crate::Value::Num(0.5));
+        g_env.vars.insert("w".into(), crate::Value::Num(0.5));
+        let gauss = eval_expr(&parse_expr("exp(-((v - c) / w) ** 2)").unwrap(), &g_env)
+            .unwrap()
+            .as_num()
+            .unwrap();
+        let expected_gauss = (-4.0f64).exp();
+        assert!(
+            (gauss - expected_gauss).abs() < 1e-6,
+            "exp(-((v-c)/w)**2) should be {expected_gauss}, got {gauss}"
+        );
+
+        // WGSL emission must also group `-(powSafe(...))` and use `smoothstepSafe`
+        let wctx = WgslEmitCtx::default();
+        let (pow_wgsl, _) = emit_wgsl_expr(&parse_expr("-x ** 2").unwrap(), &wctx).unwrap();
+        assert!(
+            pow_wgsl.starts_with("(-(") || pow_wgsl.starts_with("(-powSafe("),
+            "WGSL for -x**2 must negate powSafe, got {pow_wgsl}"
+        );
+        let (sm_wgsl, _) = emit_wgsl_expr(&parse_expr("smooth(1.0, 0.0, u)").unwrap(), &wctx).unwrap();
+        assert!(
+            sm_wgsl.contains("smoothstepSafe("),
+            "WGSL for smooth() must emit smoothstepSafe, got {sm_wgsl}"
+        );
+
+        // Reversed-edge smooth and smoother on CPU
+        let sm_fwd = eval_expr(&parse_expr("smooth(0, 1, 0.25)").unwrap(), &env).unwrap().as_num().unwrap();
+        let sm_rev = eval_expr(&parse_expr("smooth(1, 0, 0.25)").unwrap(), &env).unwrap().as_num().unwrap();
+        assert!((sm_fwd + sm_rev - 1.0).abs() < 1e-6, "smooth(1,0,0.25) should complement smooth(0,1,0.25)");
+        let sm_mid = eval_expr(&parse_expr("smooth(10, 2, 6)").unwrap(), &env).unwrap().as_num().unwrap();
+        let sm_hi = eval_expr(&parse_expr("smooth(10, 2, 12)").unwrap(), &env).unwrap().as_num().unwrap();
+        let sm_lo = eval_expr(&parse_expr("smooth(10, 2, 0)").unwrap(), &env).unwrap().as_num().unwrap();
+        assert!((sm_mid - 0.5).abs() < 1e-6, "smooth(10,2,6) = {sm_mid}");
+        assert!((sm_hi - 0.0).abs() < 1e-6, "smooth(10,2,12) = {sm_hi}");
+        assert!((sm_lo - 1.0).abs() < 1e-6, "smooth(10,2,0) = {sm_lo}");
+
+        let smr_mid = eval_expr(&parse_expr("smoother(10, 2, 6)").unwrap(), &env).unwrap().as_num().unwrap();
+        let smr_hi = eval_expr(&parse_expr("smoother(10, 2, 12)").unwrap(), &env).unwrap().as_num().unwrap();
+        let smr_lo = eval_expr(&parse_expr("smoother(10, 2, 0)").unwrap(), &env).unwrap().as_num().unwrap();
+        assert!((smr_mid - 0.5).abs() < 1e-6, "smoother(10,2,6) = {smr_mid}");
+        assert!((smr_hi - 0.0).abs() < 1e-6, "smoother(10,2,12) = {smr_hi}");
+        assert!((smr_lo - 1.0).abs() < 1e-6, "smoother(10,2,0) = {smr_lo}");
+
+        // pi, tau, and % modulo
+        let pi_v = eval_expr(&parse_expr("pi").unwrap(), &env).unwrap().as_num().unwrap();
+        let rem_v = eval_expr(&parse_expr("7 % 3").unwrap(), &env).unwrap().as_num().unwrap();
+        assert!((pi_v - std::f64::consts::PI).abs() < 1e-9);
+        assert!((rem_v - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_r3a_default_screen_and_file_line_numbers() {
+        // main before detail -> main
+        let p1 = crate::Project::from_source(
+            "mat a #888888\nscene main { box a 0 0 0 1 1 1 }\nscene detail { box a 0 0 0 1 1 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(p1.screen, "main");
+        assert_eq!(p1.start_lines.get("main").copied(), Some(2));
+        assert_eq!(p1.start_lines.get("detail").copied(), Some(3));
+
+        // first before main -> main wins
+        let p2 = crate::Project::from_source(
+            "mat a #888888\nscene first { box a 0 0 0 1 1 1 }\nscene main { box a 0 0 0 1 1 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(p2.screen, "main");
+
+        // no main -> first scene wins (not last!)
+        let p3 = crate::Project::from_source(
+            "mat a #888888\nscene hero { box a 0 0 0 1 1 1 }\nscene closeup { box a 0 0 0 1 1 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(p3.screen, "hero");
+
+        // name collision reports file line numbers
+        let err = crate::Project::from_source(
+            "mat foo #888888\n\n\ndef foo { box bar 0 0 0 1 1 1 }\n",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("line 4"), "expected line 4 in collision error, got: {msg}");
+        assert!(msg.contains("line 1"), "expected previous line 1 in collision error, got: {msg}");
+    }
 }
+
 
 

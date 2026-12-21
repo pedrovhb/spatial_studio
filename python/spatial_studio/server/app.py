@@ -62,6 +62,7 @@ class EditReq(BaseModel):
 class ViewReq(BaseModel):
     model_config = {"populate_by_name": True}
     screen: str | None = None
+    camera: str | None = None
     mode: str | None = None
     pass_name: str | None = Field(default=None, alias="pass")
     az: float | None = None
@@ -79,6 +80,9 @@ class ViewReq(BaseModel):
     t1: float | None = None
     spp: int = 16
     bounces: int = 5
+    no_bloom: bool = False
+    clamp: float | None = None
+    no_denoise: bool = False
 
 
 class QueryReq(BaseModel):

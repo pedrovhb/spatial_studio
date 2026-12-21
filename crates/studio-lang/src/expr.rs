@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 
+use crate::parser::{is_ident, parse_let_binding, Statement};
 use crate::{LangError, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Num(f64),
     Str(String),
+    Vec2([f64; 2]),
     Vec3([f64; 3]),
 }
 
@@ -14,6 +16,10 @@ impl Value {
         match self {
             Value::Num(v) => Ok(*v),
             Value::Str(s) => Err(LangError::Expr(format!("expected number, got '{s}'"))),
+            Value::Vec2(v) => Err(LangError::Expr(format!(
+                "expected number, got vec2({}, {})",
+                v[0], v[1]
+            ))),
             Value::Vec3(v) => Err(LangError::Expr(format!(
                 "expected number, got vec3({}, {}, {})",
                 v[0], v[1], v[2]
@@ -25,8 +31,24 @@ impl Value {
         match self {
             Value::Str(s) => Ok(s),
             Value::Num(v) => Err(LangError::Expr(format!("expected string/color, got {v}"))),
+            Value::Vec2(v) => Err(LangError::Expr(format!(
+                "expected string/color, got vec2({}, {})",
+                v[0], v[1]
+            ))),
             Value::Vec3(v) => Err(LangError::Expr(format!(
                 "expected string/color, got vec3({}, {}, {})",
+                v[0], v[1], v[2]
+            ))),
+        }
+    }
+
+    pub fn as_vec2(&self) -> Result<[f64; 2]> {
+        match self {
+            Value::Vec2(v) => Ok(*v),
+            Value::Num(v) => Err(LangError::Expr(format!("expected (x, y) vec2, got number {v}"))),
+            Value::Str(s) => Err(LangError::Expr(format!("expected (x, y) vec2, got '{s}'"))),
+            Value::Vec3(v) => Err(LangError::Expr(format!(
+                "expected (x, y) vec2, got vec3({}, {}, {})",
                 v[0], v[1], v[2]
             ))),
         }
@@ -35,6 +57,10 @@ impl Value {
     pub fn as_vec3(&self) -> Result<[f64; 3]> {
         match self {
             Value::Vec3(v) => Ok(*v),
+            Value::Vec2(v) => Err(LangError::Expr(format!(
+                "expected (x, y, z) vec3, got vec2({}, {})",
+                v[0], v[1]
+            ))),
             Value::Num(v) => Err(LangError::Expr(format!("expected (x, y, z) vec3, got number {v}"))),
             Value::Str(s) => Err(LangError::Expr(format!("expected (x, y, z) vec3, got '{s}'"))),
         }
@@ -69,17 +95,31 @@ pub enum UnaryOp {
 pub enum Expr {
     Num(f64),
     Color(String),
+    Str(String),
     Ident(String),
+    Tuple2(Box<Expr>, Box<Expr>),
     Tuple3(Box<Expr>, Box<Expr>, Box<Expr>),
     Field(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    MethodCall(Box<Expr>, String, Vec<Expr>),
+    KwArg(String, Box<Expr>),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
 }
 
+/// Local `let` binding inside a multi-statement `fn` block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FnLocalBinding {
+    Single(String, Expr),
+    Tuple2(String, String, Expr),
+    Tuple3(String, String, String, Expr),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserFn {
     pub params: Vec<String>,
+    pub locals: Vec<FnLocalBinding>,
     pub body: Expr,
 }
 
@@ -108,6 +148,22 @@ impl EvalContext {
             Some(Value::Num(v)) => Some(*v),
             _ => None,
         }
+    }
+}
+
+/// Parse a destructuring target like `(x, y)` or `(x, y, z)` into component variable names.
+pub fn parse_tuple_target(raw: &str) -> Option<Vec<String>> {
+    let s = raw.trim();
+    let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+    let parts: Vec<String> = inner
+        .split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if (parts.len() == 2 || parts.len() == 3) && parts.iter().all(|p| is_ident(p)) {
+        Some(parts)
+    } else {
+        None
     }
 }
 
@@ -140,7 +196,94 @@ pub fn parse_fn_decl(words: &[String]) -> Result<(String, UserFn)> {
         return Err(LangError::Expr(format!("fn '{name}' requires a body expression")));
     }
     let body = parse_expr(rhs)?;
-    Ok((name, UserFn { params, body }))
+    Ok((
+        name,
+        UserFn {
+            params,
+            locals: Vec::new(),
+            body,
+        },
+    ))
+}
+
+/// Parse a top-level `fn` statement supporting BOTH single-expression form
+/// `fn name(a, b) = expr` AND multi-statement block form
+/// `fn name(a, b) = { let c = ...; let (x, y) = ...; expr }`.
+pub fn parse_fn_stmt(stmt: &Statement) -> Result<(String, UserFn)> {
+    if stmt.block.is_none() {
+        return parse_fn_decl(&stmt.words);
+    }
+    let joined = stmt.words.join(" ");
+    let lparen = joined
+        .find('(')
+        .ok_or_else(|| LangError::Expr("fn declaration requires '(params)'".into()))?;
+    let name = joined[..lparen].trim().to_string();
+    let after_l = &joined[lparen + 1..];
+    let rparen = after_l
+        .find(')')
+        .ok_or_else(|| LangError::Expr("fn declaration missing ')'".into()))?;
+    let params_str = after_l[..rparen].trim();
+    let params: Vec<String> = if params_str.is_empty() {
+        Vec::new()
+    } else {
+        params_str
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    let block = stmt.block_stmts()?;
+    if block.is_empty() {
+        return Err(LangError::Expr(format!("fn '{name}' block cannot be empty")));
+    }
+    let mut locals = Vec::new();
+    let mut body: Option<Expr> = None;
+    for (idx, s) in block.iter().enumerate() {
+        let is_last = idx + 1 == block.len();
+        if s.op == "let" {
+            let lb = parse_let_binding(s)?;
+            let rhs_expr = parse_expr(&lb.rhs_words.join(" "))?;
+            if let Some(tparts) = parse_tuple_target(&lb.name) {
+                match tparts.as_slice() {
+                    [a, b] => locals.push(FnLocalBinding::Tuple2(a.clone(), b.clone(), rhs_expr)),
+                    [a, b, c] => locals.push(FnLocalBinding::Tuple3(
+                        a.clone(),
+                        b.clone(),
+                        c.clone(),
+                        rhs_expr,
+                    )),
+                    _ => unreachable!(),
+                }
+            } else {
+                locals.push(FnLocalBinding::Single(lb.name, rhs_expr));
+            }
+        } else if s.op == "return" {
+            let rhs_str = s.words.join(" ");
+            body = Some(parse_expr(&rhs_str)?);
+            break;
+        } else if is_last {
+            let expr_str = if s.words.is_empty() {
+                s.op.clone()
+            } else {
+                format!("{} {}", s.op, s.words.join(" "))
+            };
+            body = Some(parse_expr(&expr_str)?);
+        } else {
+            return Err(LangError::Syntax {
+                line: s.span.line,
+                message: format!(
+                    "fn '{name}' block statements before the final return expression must be 'let' bindings (got '{}')",
+                    s.op
+                ),
+            });
+        }
+    }
+    let body = body.ok_or_else(|| {
+        LangError::Expr(format!(
+            "fn '{name}' block must end with a return expression"
+        ))
+    })?;
+    Ok((name, UserFn { params, locals, body }))
 }
 
 /// Substitute parameter names with argument expressions inside an AST (used for WGSL inlining).
@@ -148,13 +291,28 @@ pub fn substitute_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
     match expr {
         Expr::Num(v) => Expr::Num(*v),
         Expr::Color(c) => Expr::Color(c.clone()),
+        Expr::Str(s) => Expr::Str(s.clone()),
         Expr::Ident(id) => bindings.get(id).cloned().unwrap_or_else(|| Expr::Ident(id.clone())),
+        Expr::Tuple2(a, b) => Expr::Tuple2(
+            Box::new(substitute_expr(a, bindings)),
+            Box::new(substitute_expr(b, bindings)),
+        ),
         Expr::Tuple3(a, b, c) => Expr::Tuple3(
             Box::new(substitute_expr(a, bindings)),
             Box::new(substitute_expr(b, bindings)),
             Box::new(substitute_expr(c, bindings)),
         ),
         Expr::Field(base, f) => Expr::Field(Box::new(substitute_expr(base, bindings)), f.clone()),
+        Expr::Index(base, idx) => Expr::Index(
+            Box::new(substitute_expr(base, bindings)),
+            Box::new(substitute_expr(idx, bindings)),
+        ),
+        Expr::MethodCall(base, m, args) => Expr::MethodCall(
+            Box::new(substitute_expr(base, bindings)),
+            m.clone(),
+            args.iter().map(|a| substitute_expr(a, bindings)).collect(),
+        ),
+        Expr::KwArg(k, v) => Expr::KwArg(k.clone(), Box::new(substitute_expr(v, bindings))),
         Expr::Unary(op, inner) => Expr::Unary(*op, Box::new(substitute_expr(inner, bindings))),
         Expr::Binary(op, l, r) => Expr::Binary(
             *op,
@@ -172,6 +330,7 @@ pub fn substitute_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
 enum Tok {
     Num(f64),
     Color(String),
+    Str(String),
     Ident(String),
     Plus,
     Minus,
@@ -181,8 +340,11 @@ enum Tok {
     Percent,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Comma,
     Dot,
+    Eq,
     EqEq,
     BangEq,
     Lt,
@@ -202,6 +364,41 @@ fn tokenize_expr(input: &str) -> Result<Vec<Tok>> {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
+                    let next = bytes[i + 1] as char;
+                    match next {
+                        'n' => s.push('\n'),
+                        't' => s.push('\t'),
+                        '"' => s.push('"'),
+                        '\\' => s.push('\\'),
+                        other => s.push(other),
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = input[i..].chars().next().unwrap();
+                s.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(LangError::Expr(format!(
+                    "unterminated string literal in expression '{input}'"
+                )));
+            }
+            out.push(Tok::Str(s));
             continue;
         }
         if b == b'#' {
@@ -325,8 +522,11 @@ fn tokenize_expr(input: &str) -> Result<Vec<Tok>> {
             b'%' => out.push(Tok::Percent),
             b'(' => out.push(Tok::LParen),
             b')' => out.push(Tok::RParen),
+            b'[' => out.push(Tok::LBracket),
+            b']' => out.push(Tok::RBracket),
             b',' => out.push(Tok::Comma),
             b'.' => out.push(Tok::Dot),
+            b'=' => out.push(Tok::Eq),
             b'<' => out.push(Tok::Lt),
             b'>' => out.push(Tok::Gt),
             b'!' => out.push(Tok::Bang),
@@ -352,6 +552,10 @@ impl ExprParser {
         self.toks.get(self.pos)
     }
 
+    fn peek2(&self) -> Option<&Tok> {
+        self.toks.get(self.pos + 1)
+    }
+
     fn next(&mut self) -> Option<Tok> {
         if self.pos < self.toks.len() {
             let t = self.toks[self.pos].clone();
@@ -360,6 +564,37 @@ impl ExprParser {
         } else {
             None
         }
+    }
+
+    fn parse_call_args(&mut self, callee: &str) -> Result<Vec<Expr>> {
+        let mut args = Vec::new();
+        if !matches!(self.peek(), Some(Tok::RParen)) {
+            loop {
+                if let (Some(Tok::Ident(_)), Some(Tok::Eq)) = (self.peek(), self.peek2()) {
+                    let key = match self.next() {
+                        Some(Tok::Ident(k)) => k,
+                        _ => unreachable!(),
+                    };
+                    self.next(); // consume '='
+                    let val = self.parse_or()?;
+                    args.push(Expr::KwArg(key, Box::new(val)));
+                } else {
+                    args.push(self.parse_or()?);
+                }
+                if matches!(self.peek(), Some(Tok::Comma)) {
+                    self.next();
+                    if matches!(self.peek(), Some(Tok::RParen)) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if !matches!(self.next(), Some(Tok::RParen)) {
+            return Err(LangError::Expr(format!("unclosed '(' in call to {callee}")));
+        }
+        Ok(args)
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
@@ -417,7 +652,7 @@ impl ExprParser {
     }
 
     fn parse_mul(&mut self) -> Result<Expr> {
-        let mut lhs = self.parse_pow()?;
+        let mut lhs = self.parse_unary()?;
         loop {
             let op = match self.peek() {
                 Some(Tok::Star) => BinOp::Mul,
@@ -426,18 +661,8 @@ impl ExprParser {
                 _ => break,
             };
             self.next();
-            let rhs = self.parse_pow()?;
+            let rhs = self.parse_unary()?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
-        }
-        Ok(lhs)
-    }
-
-    fn parse_pow(&mut self) -> Result<Expr> {
-        let lhs = self.parse_unary()?;
-        if matches!(self.peek(), Some(Tok::StarStar)) {
-            self.next();
-            let rhs = self.parse_pow()?;
-            return Ok(Expr::Binary(BinOp::Pow, Box::new(lhs), Box::new(rhs)));
         }
         Ok(lhs)
     }
@@ -456,19 +681,48 @@ impl ExprParser {
                 self.next();
                 Ok(Expr::Unary(UnaryOp::Not, Box::new(self.parse_unary()?)))
             }
-            _ => self.parse_postfix(),
+            _ => self.parse_pow(),
         }
+    }
+
+    fn parse_pow(&mut self) -> Result<Expr> {
+        let lhs = self.parse_postfix()?;
+        if matches!(self.peek(), Some(Tok::StarStar)) {
+            self.next();
+            let rhs = self.parse_unary()?;
+            return Ok(Expr::Binary(BinOp::Pow, Box::new(lhs), Box::new(rhs)));
+        }
+        Ok(lhs)
     }
 
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
-        while matches!(self.peek(), Some(Tok::Dot)) {
-            self.next();
-            match self.next() {
-                Some(Tok::Ident(field)) => {
-                    expr = Expr::Field(Box::new(expr), field);
+        loop {
+            match self.peek() {
+                Some(Tok::Dot) => {
+                    self.next();
+                    match self.next() {
+                        Some(Tok::Ident(field)) => {
+                            if matches!(self.peek(), Some(Tok::LParen)) {
+                                self.next();
+                                let args = self.parse_call_args(&field)?;
+                                expr = Expr::MethodCall(Box::new(expr), field, args);
+                            } else {
+                                expr = Expr::Field(Box::new(expr), field);
+                            }
+                        }
+                        _ => return Err(LangError::Expr("expected field name after '.'".into())),
+                    }
                 }
-                _ => return Err(LangError::Expr("expected field name after '.'".into())),
+                Some(Tok::LBracket) => {
+                    self.next();
+                    let idx = self.parse_or()?;
+                    if !matches!(self.next(), Some(Tok::RBracket)) {
+                        return Err(LangError::Expr("expected ']' after index expression".into()));
+                    }
+                    expr = Expr::Index(Box::new(expr), Box::new(idx));
+                }
+                _ => break,
             }
         }
         Ok(expr)
@@ -478,23 +732,11 @@ impl ExprParser {
         match self.next() {
             Some(Tok::Num(v)) => Ok(Expr::Num(v)),
             Some(Tok::Color(c)) => Ok(Expr::Color(c)),
+            Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::Ident(name)) => {
                 if matches!(self.peek(), Some(Tok::LParen)) {
                     self.next();
-                    let mut args = Vec::new();
-                    if !matches!(self.peek(), Some(Tok::RParen)) {
-                        loop {
-                            args.push(self.parse_or()?);
-                            if matches!(self.peek(), Some(Tok::Comma)) {
-                                self.next();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if !matches!(self.next(), Some(Tok::RParen)) {
-                        return Err(LangError::Expr(format!("unclosed '(' in call to {name}")));
-                    }
+                    let args = self.parse_call_args(&name)?;
                     Ok(Expr::Call(name, args))
                 } else {
                     Ok(Expr::Ident(name))
@@ -505,20 +747,23 @@ impl ExprParser {
                 if matches!(self.peek(), Some(Tok::Comma)) {
                     self.next();
                     let second = self.parse_or()?;
-                    if !matches!(self.next(), Some(Tok::Comma)) {
-                        return Err(LangError::Expr(
-                            "expected 3 components '(x, y, z)' in vector literal".into(),
-                        ));
+                    if matches!(self.peek(), Some(Tok::Comma)) {
+                        self.next();
+                        let third = self.parse_or()?;
+                        if !matches!(self.next(), Some(Tok::RParen)) {
+                            return Err(LangError::Expr("expected ')' after vector literal".into()));
+                        }
+                        Ok(Expr::Tuple3(
+                            Box::new(first),
+                            Box::new(second),
+                            Box::new(third),
+                        ))
+                    } else {
+                        if !matches!(self.next(), Some(Tok::RParen)) {
+                            return Err(LangError::Expr("expected ')' after 2-tuple literal".into()));
+                        }
+                        Ok(Expr::Tuple2(Box::new(first), Box::new(second)))
                     }
-                    let third = self.parse_or()?;
-                    if !matches!(self.next(), Some(Tok::RParen)) {
-                        return Err(LangError::Expr("expected ')' after vector literal".into()));
-                    }
-                    Ok(Expr::Tuple3(
-                        Box::new(first),
-                        Box::new(second),
-                        Box::new(third),
-                    ))
                 } else {
                     if !matches!(self.next(), Some(Tok::RParen)) {
                         return Err(LangError::Expr("expected ')'".into()));
@@ -634,23 +879,49 @@ pub fn voronoi3(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
 }
 
 pub fn eval_expr(expr: &Expr, ctx: &EvalContext) -> Result<Value> {
-    eval_expr_depth(expr, ctx, 0)
+    let mut locals = Vec::new();
+    eval_expr_inner(expr, ctx, &mut locals, 0)
 }
 
-fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value> {
+/// Evaluate an expression with caller-provided stack-frame local bindings (zero HashMap cloning).
+pub fn eval_expr_with_locals<'a>(
+    expr: &Expr,
+    ctx: &'a EvalContext,
+    locals: &mut Vec<(&'a str, Value)>,
+) -> Result<Value> {
+    eval_expr_inner(expr, ctx, locals, 0)
+}
+
+fn eval_expr_inner<'a>(
+    expr: &Expr,
+    ctx: &'a EvalContext,
+    locals: &mut Vec<(&'a str, Value)>,
+    depth: usize,
+) -> Result<Value> {
     if depth > 16 {
         return Err(LangError::Expr("function recursion depth limit (16) exceeded".into()));
     }
     match expr {
         Expr::Num(v) => Ok(Value::Num(*v)),
         Expr::Color(c) => Ok(Value::Str(c.clone())),
+        Expr::Str(s) => Ok(Value::Str(s.clone())),
+        Expr::Tuple2(a, b) => {
+            let x = eval_expr_inner(a, ctx, locals, depth)?.as_num()?;
+            let y = eval_expr_inner(b, ctx, locals, depth)?.as_num()?;
+            Ok(Value::Vec2([x, y]))
+        }
         Expr::Tuple3(a, b, c) => {
-            let x = eval_expr_depth(a, ctx, depth)?.as_num()?;
-            let y = eval_expr_depth(b, ctx, depth)?.as_num()?;
-            let z = eval_expr_depth(c, ctx, depth)?.as_num()?;
+            let x = eval_expr_inner(a, ctx, locals, depth)?.as_num()?;
+            let y = eval_expr_inner(b, ctx, locals, depth)?.as_num()?;
+            let z = eval_expr_inner(c, ctx, locals, depth)?.as_num()?;
             Ok(Value::Vec3([x, y, z]))
         }
         Expr::Ident(name) => {
+            for (k, v) in locals.iter().rev() {
+                if *k == name.as_str() {
+                    return Ok(v.clone());
+                }
+            }
             if let Some(v) = ctx.vars.get(name) {
                 Ok(v.clone())
             } else if name == "pi" || name == "PI" {
@@ -668,9 +939,9 @@ fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value
         Expr::Field(base, field) => {
             if let Expr::Call(name, args) = base.as_ref() {
                 if name == "voronoi" && args.len() == 3 {
-                    let x = eval_expr_depth(&args[0], ctx, depth)?.as_num()?;
-                    let y = eval_expr_depth(&args[1], ctx, depth)?.as_num()?;
-                    let z = eval_expr_depth(&args[2], ctx, depth)?.as_num()?;
+                    let x = eval_expr_inner(&args[0], ctx, locals, depth)?.as_num()?;
+                    let y = eval_expr_inner(&args[1], ctx, locals, depth)?.as_num()?;
+                    let z = eval_expr_inner(&args[2], ctx, locals, depth)?.as_num()?;
                     let (dist, edge, cell) = voronoi3(x, y, z);
                     return match field.as_str() {
                         "dist" => Ok(Value::Num(dist)),
@@ -680,20 +951,54 @@ fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value
                     };
                 }
             }
-            if let Ok(Value::Vec3(v)) = eval_expr_depth(base, ctx, depth) {
-                return match field.as_str() {
+            match eval_expr_inner(base, ctx, locals, depth) {
+                Ok(Value::Vec3(v)) => match field.as_str() {
                     "x" | "r" => Ok(Value::Num(v[0])),
                     "y" | "g" => Ok(Value::Num(v[1])),
                     "z" | "b" => Ok(Value::Num(v[2])),
                     _ => Err(LangError::Expr(format!("unknown vec3 field '.{field}'"))),
-                };
+                },
+                Ok(Value::Vec2(v)) => match field.as_str() {
+                    "x" | "u" => Ok(Value::Num(v[0])),
+                    "y" | "v" => Ok(Value::Num(v[1])),
+                    _ => Err(LangError::Expr(format!("unknown vec2 field '.{field}'"))),
+                },
+                _ => Err(LangError::Expr(format!("unsupported field access '.{field}'"))),
             }
-            Err(LangError::Expr(format!("unsupported field access '.{field}'")))
         }
+        Expr::Index(base, idx) => {
+            let i = eval_expr_inner(idx, ctx, locals, depth)?.as_num()?.floor() as isize;
+            match eval_expr_inner(base, ctx, locals, depth)? {
+                Value::Vec2(v) => {
+                    if (0..2).contains(&i) {
+                        Ok(Value::Num(v[i as usize]))
+                    } else {
+                        Err(LangError::Expr(format!("vec2 index {i} out of bounds (0..2)")))
+                    }
+                }
+                Value::Vec3(v) => {
+                    if (0..3).contains(&i) {
+                        Ok(Value::Num(v[i as usize]))
+                    } else {
+                        Err(LangError::Expr(format!("vec3 index {i} out of bounds (0..3)")))
+                    }
+                }
+                _ => Err(LangError::Expr(
+                    "indexing '[...]' is only supported on handle lists, indexed ports, or vectors".into(),
+                )),
+            }
+        }
+        Expr::MethodCall(_, method, _) => Err(LangError::Expr(format!(
+            "unsupported method call '.{method}(...)' in pure scalar expression"
+        ))),
+        Expr::KwArg(k, _) => Err(LangError::Expr(format!(
+            "unexpected keyword argument '{k}=...' outside material/template call"
+        ))),
         Expr::Unary(op, inner) => {
-            let val = eval_expr_depth(inner, ctx, depth)?;
+            let val = eval_expr_inner(inner, ctx, locals, depth)?;
             match (op, val) {
                 (UnaryOp::Neg, Value::Num(v)) => Ok(Value::Num(-v)),
+                (UnaryOp::Neg, Value::Vec2(v)) => Ok(Value::Vec2([-v[0], -v[1]])),
                 (UnaryOp::Neg, Value::Vec3(v)) => Ok(Value::Vec3([-v[0], -v[1], -v[2]])),
                 (UnaryOp::Not, Value::Num(v)) => Ok(Value::Num(if v == 0.0 { 1.0 } else { 0.0 })),
                 _ => Err(LangError::Expr("invalid unary operand type".into())),
@@ -701,23 +1006,53 @@ fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value
         }
         Expr::Binary(op, l, r) => {
             if matches!(op, BinOp::And) {
-                let lv = eval_expr_depth(l, ctx, depth)?.as_num()?;
+                let lv = eval_expr_inner(l, ctx, locals, depth)?.as_num()?;
                 if lv == 0.0 {
                     return Ok(Value::Num(0.0));
                 }
-                let rv = eval_expr_depth(r, ctx, depth)?.as_num()?;
+                let rv = eval_expr_inner(r, ctx, locals, depth)?.as_num()?;
                 return Ok(Value::Num(if rv != 0.0 { 1.0 } else { 0.0 }));
             }
             if matches!(op, BinOp::Or) {
-                let lv = eval_expr_depth(l, ctx, depth)?.as_num()?;
+                let lv = eval_expr_inner(l, ctx, locals, depth)?.as_num()?;
                 if lv != 0.0 {
                     return Ok(Value::Num(1.0));
                 }
-                let rv = eval_expr_depth(r, ctx, depth)?.as_num()?;
+                let rv = eval_expr_inner(r, ctx, locals, depth)?.as_num()?;
                 return Ok(Value::Num(if rv != 0.0 { 1.0 } else { 0.0 }));
             }
-            let lv = eval_expr_depth(l, ctx, depth)?;
-            let rv = eval_expr_depth(r, ctx, depth)?;
+            let lv = eval_expr_inner(l, ctx, locals, depth)?;
+            let rv = eval_expr_inner(r, ctx, locals, depth)?;
+            if let (Value::Str(a), Value::Str(b)) = (&lv, &rv) {
+                return match op {
+                    BinOp::Eq => Ok(Value::Num(if a == b { 1.0 } else { 0.0 })),
+                    BinOp::Ne => Ok(Value::Num(if a != b { 1.0 } else { 0.0 })),
+                    _ => Err(LangError::Expr("unsupported string binary operation".into())),
+                };
+            }
+            if matches!((&lv, &rv), (Value::Vec2(_), _) | (_, Value::Vec2(_))) {
+                let res = match (op, lv, rv) {
+                    (BinOp::Add, Value::Vec2(a), Value::Vec2(b)) => [a[0] + b[0], a[1] + b[1]],
+                    (BinOp::Sub, Value::Vec2(a), Value::Vec2(b)) => [a[0] - b[0], a[1] - b[1]],
+                    (BinOp::Mul, Value::Vec2(a), Value::Num(s))
+                    | (BinOp::Mul, Value::Num(s), Value::Vec2(a)) => [a[0] * s, a[1] * s],
+                    (BinOp::Div, Value::Vec2(a), Value::Num(s)) => {
+                        if s == 0.0 {
+                            return Err(LangError::Expr("division by zero".into()));
+                        }
+                        [a[0] / s, a[1] / s]
+                    }
+                    _ => {
+                        return Err(LangError::Expr(
+                            "unsupported vec2 binary operation".into(),
+                        ))
+                    }
+                };
+                if !res.iter().all(|c| c.is_finite()) {
+                    return Err(LangError::Expr("non-finite vec2 arithmetic result".into()));
+                }
+                return Ok(Value::Vec2(res));
+            }
             if matches!((&lv, &rv), (Value::Vec3(_), _) | (_, Value::Vec3(_))) {
                 let res = match (op, lv, rv) {
                     (BinOp::Add, Value::Vec3(a), Value::Vec3(b)) => {
@@ -777,54 +1112,98 @@ fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value
             }
             Ok(Value::Num(res))
         }
-        Expr::Call(name, args) => eval_call(name, args, ctx, depth),
+        Expr::Call(name, args) => eval_call(name, args, ctx, locals, depth),
     }
 }
 
-fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext, depth: usize) -> Result<Value> {
+fn eval_call<'a>(
+    name: &str,
+    args: &[Expr],
+    ctx: &'a EvalContext,
+    locals: &mut Vec<(&'a str, Value)>,
+    depth: usize,
+) -> Result<Value> {
     if name == "choose" && args.len() == 3 {
-        let cond = eval_expr_depth(&args[0], ctx, depth)?.as_num()?;
-        return eval_expr_depth(if cond != 0.0 { &args[1] } else { &args[2] }, ctx, depth);
+        let cond = eval_expr_inner(&args[0], ctx, locals, depth)?.as_num()?;
+        return eval_expr_inner(
+            if cond != 0.0 { &args[1] } else { &args[2] },
+            ctx,
+            locals,
+            depth,
+        );
     }
     if name == "pick" && args.len() >= 2 {
-        let idx = eval_expr_depth(&args[0], ctx, depth)?.as_num()?.floor() as isize;
+        let idx = eval_expr_inner(&args[0], ctx, locals, depth)?.as_num()?.floor() as isize;
         let choices = &args[1..];
         let k = idx.rem_euclid(choices.len() as isize) as usize;
-        return eval_expr_depth(&choices[k], ctx, depth);
+        return eval_expr_inner(&choices[k], ctx, locals, depth);
+    }
+    if name == "vec2" && args.len() == 2 {
+        let x = eval_expr_inner(&args[0], ctx, locals, depth)?.as_num()?;
+        let y = eval_expr_inner(&args[1], ctx, locals, depth)?.as_num()?;
+        return Ok(Value::Vec2([x, y]));
     }
     if name == "vec3" && args.len() == 3 {
-        let x = eval_expr_depth(&args[0], ctx, depth)?.as_num()?;
-        let y = eval_expr_depth(&args[1], ctx, depth)?.as_num()?;
-        let z = eval_expr_depth(&args[2], ctx, depth)?.as_num()?;
+        let x = eval_expr_inner(&args[0], ctx, locals, depth)?.as_num()?;
+        let y = eval_expr_inner(&args[1], ctx, locals, depth)?.as_num()?;
+        let z = eval_expr_inner(&args[2], ctx, locals, depth)?.as_num()?;
         return Ok(Value::Vec3([x, y, z]));
     }
     if name == "normalize" && args.len() == 1 {
-        let v = eval_expr_depth(&args[0], ctx, depth)?.as_vec3()?;
-        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if len < 1e-12 {
-            return Ok(Value::Vec3([0.0, 1.0, 0.0]));
-        }
-        return Ok(Value::Vec3([v[0] / len, v[1] / len, v[2] / len]));
+        return match eval_expr_inner(&args[0], ctx, locals, depth)? {
+            Value::Vec3(v) => {
+                let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if len < 1e-12 {
+                    Ok(Value::Vec3([0.0, 1.0, 0.0]))
+                } else {
+                    Ok(Value::Vec3([v[0] / len, v[1] / len, v[2] / len]))
+                }
+            }
+            Value::Vec2(v) => {
+                let len = (v[0] * v[0] + v[1] * v[1]).sqrt();
+                if len < 1e-12 {
+                    Ok(Value::Vec2([1.0, 0.0]))
+                } else {
+                    Ok(Value::Vec2([v[0] / len, v[1] / len]))
+                }
+            }
+            other => Err(LangError::Expr(format!(
+                "normalize() expects vec2 or vec3, got {other:?}"
+            ))),
+        };
     }
     if name == "length" && args.len() == 1 {
-        let v = eval_expr_depth(&args[0], ctx, depth)?.as_vec3()?;
-        return Ok(Value::Num((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()));
+        return match eval_expr_inner(&args[0], ctx, locals, depth)? {
+            Value::Vec3(v) => Ok(Value::Num((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())),
+            Value::Vec2(v) => Ok(Value::Num((v[0] * v[0] + v[1] * v[1]).sqrt())),
+            other => Err(LangError::Expr(format!(
+                "length() expects vec2 or vec3, got {other:?}"
+            ))),
+        };
     }
     if name == "dot" && args.len() == 2 {
-        let a = eval_expr_depth(&args[0], ctx, depth)?.as_vec3()?;
-        let b = eval_expr_depth(&args[1], ctx, depth)?.as_vec3()?;
-        return Ok(Value::Num(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]));
+        let a = eval_expr_inner(&args[0], ctx, locals, depth)?;
+        let b = eval_expr_inner(&args[1], ctx, locals, depth)?;
+        return match (a, b) {
+            (Value::Vec3(a), Value::Vec3(b)) => {
+                Ok(Value::Num(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))
+            }
+            (Value::Vec2(a), Value::Vec2(b)) => Ok(Value::Num(a[0] * b[0] + a[1] * b[1])),
+            _ => Err(LangError::Expr(
+                "dot() expects two matching vec2 or vec3 arguments".into(),
+            )),
+        };
     }
     if name == "cross" && args.len() == 2 {
-        let a = eval_expr_depth(&args[0], ctx, depth)?.as_vec3()?;
-        let b = eval_expr_depth(&args[1], ctx, depth)?.as_vec3()?;
+        let a = eval_expr_inner(&args[0], ctx, locals, depth)?.as_vec3()?;
+        let b = eval_expr_inner(&args[1], ctx, locals, depth)?.as_vec3()?;
         return Ok(Value::Vec3([
             a[1] * b[2] - a[2] * b[1],
             a[2] * b[0] - a[0] * b[2],
             a[0] * b[1] - a[1] * b[0],
         ]));
     }
-    // Check user-defined pure functions first (supports arbitrary numeric or string/color values)
+    // Check user-defined pure functions first: strict call-by-value on a zero-clone local frame stack
     if let Some(ufn) = ctx.fns.get(name) {
         if args.len() != ufn.params.len() {
             return Err(LangError::Expr(format!(
@@ -833,19 +1212,80 @@ fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext, depth: usize) -> Resu
                 args.len()
             )));
         }
-        let mut child = ctx.clone();
-        for (p, a) in ufn.params.iter().zip(args.iter()) {
-            let v = eval_expr_depth(a, ctx, depth)?;
-            child.set(p.clone(), v);
+        // Evaluate arguments ONCE in caller scope before pushing callee frame
+        let mut evaluated_args = Vec::with_capacity(args.len());
+        for a in args {
+            evaluated_args.push(eval_expr_inner(a, ctx, locals, depth)?);
         }
-        return eval_expr_depth(&ufn.body, &child, depth + 1);
+        let frame_base = locals.len();
+        for (p, v) in ufn.params.iter().zip(evaluated_args.into_iter()) {
+            locals.push((p.as_str(), v));
+        }
+        let mut res = Ok(Value::Num(0.0));
+        let mut locals_ok = true;
+        for lb in &ufn.locals {
+            match lb {
+                FnLocalBinding::Single(lname, lexpr) => {
+                    match eval_expr_inner(lexpr, ctx, locals, depth + 1) {
+                        Ok(v) => locals.push((lname.as_str(), v)),
+                        Err(e) => {
+                            res = Err(e);
+                            locals_ok = false;
+                            break;
+                        }
+                    }
+                }
+                FnLocalBinding::Tuple2(a, b, lexpr) => {
+                    match eval_expr_inner(lexpr, ctx, locals, depth + 1)
+                        .and_then(|v| v.as_vec2())
+                    {
+                        Ok([vx, vy]) => {
+                            locals.push((a.as_str(), Value::Num(vx)));
+                            locals.push((b.as_str(), Value::Num(vy)));
+                        }
+                        Err(e) => {
+                            res = Err(e);
+                            locals_ok = false;
+                            break;
+                        }
+                    }
+                }
+                FnLocalBinding::Tuple3(a, b, c, lexpr) => {
+                    match eval_expr_inner(lexpr, ctx, locals, depth + 1)
+                        .and_then(|v| v.as_vec3())
+                    {
+                        Ok([vx, vy, vz]) => {
+                            locals.push((a.as_str(), Value::Num(vx)));
+                            locals.push((b.as_str(), Value::Num(vy)));
+                            locals.push((c.as_str(), Value::Num(vz)));
+                        }
+                        Err(e) => {
+                            res = Err(e);
+                            locals_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if locals_ok {
+            res = eval_expr_inner(&ufn.body, ctx, locals, depth + 1);
+        }
+        locals.truncate(frame_base);
+        return res;
     }
 
-    let nums: Vec<f64> = args
-        .iter()
-        .map(|a| eval_expr_depth(a, ctx, depth)?.as_num())
-        .collect::<Result<_>>()?;
-    let val = match (name, nums.as_slice()) {
+    let mut nums = [0.0f64; 6];
+    if args.len() > nums.len() {
+        return Err(LangError::Expr(format!(
+            "unknown function '{name}' or wrong arity ({})",
+            args.len()
+        )));
+    }
+    for (idx, a) in args.iter().enumerate() {
+        nums[idx] = eval_expr_inner(a, ctx, locals, depth)?.as_num()?;
+    }
+    let val = match (name, &nums[..args.len()]) {
         ("sin" | "sind", [x]) => x.to_radians().sin(),
         ("cos" | "cosd", [x]) => x.to_radians().cos(),
         ("tan" | "tand", [x]) => x.to_radians().tan(),
@@ -886,12 +1326,22 @@ fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext, depth: usize) -> Resu
         ("clamp", [x, lo, hi]) => x.clamp(*lo, *hi),
         ("step", [edge, x]) => if *x < *edge { 0.0 } else { 1.0 },
         ("smooth", [lo, hi, x]) => {
-            let t = ((x - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
+            let diff = hi - lo;
+            if diff.abs() < 1e-12 {
+                if *x < *lo { 0.0 } else { 1.0 }
+            } else {
+                let t = ((x - lo) / diff).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            }
         }
         ("smoother", [lo, hi, x]) => {
-            let t = ((x - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0);
-            t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+            let diff = hi - lo;
+            if diff.abs() < 1e-12 {
+                if *x < *lo { 0.0 } else { 1.0 }
+            } else {
+                let t = ((x - lo) / diff).clamp(0.0, 1.0);
+                t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+            }
         }
         ("remap", [x, a, b, c, d]) => {
             let den = if (b - a).abs() < 1e-12 { 1e-12 } else { b - a };

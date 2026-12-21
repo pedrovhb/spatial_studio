@@ -253,7 +253,7 @@ pub fn make_lathe(profile: &[Vec2], segs: usize, sharp_deg: f32) -> Result<Mesh>
         for (ip, pt) in profile.iter().enumerate() {
             let r = pt.x.max(0.0);
             let p = Vec3::new(r * ct, pt.y, r * st);
-            verts.push(Vertex::new(p, Vec3::Y, Vec2::new(u, v_coords[ip] / total_v)));
+            verts.push(Vertex::new(p, Vec3::Y, Vec2::new(1.0 - u, v_coords[ip] / total_v)));
         }
     }
     let stride = m as u32;
@@ -276,7 +276,12 @@ pub fn make_lathe(profile: &[Vec2], segs: usize, sharp_deg: f32) -> Result<Mesh>
     }
     let closed_poles = profile.first().map(|p| p.x <= 1e-5).unwrap_or(false)
         && profile.last().map(|p| p.x <= 1e-5).unwrap_or(false);
-    let prov = if closed_poles {
+    let y_min = profile.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let y_max = profile.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    let y_extent = (y_max - y_min).max(1e-6);
+    let total_abs_dy: f32 = profile.windows(2).map(|w| (w[1].y - w[0].y).abs()).sum();
+    let non_folded = total_abs_dy <= y_extent * 1.15;
+    let prov = if closed_poles && non_folded {
         SolidProvenance::ClosedSolid
     } else {
         SolidProvenance::OpenSheet
@@ -616,12 +621,12 @@ pub fn sweep_profile_along_path(
             let b = a + 1;
             let c = a + stride;
             let d = c + 1;
-            indices.extend_from_slice(&[a, c, b, b, c, d]);
+            indices.extend_from_slice(&[a, b, c, b, d, c]);
         }
     }
     if cap_ends {
         let (_, cap_tris) = triangulate_2d(profile)?;
-        // Start cap
+        // Start cap (outward normal = -t0)
         let s_base = verts.len() as u32;
         let t0 = -tangents[0];
         for j in 0..n {
@@ -630,9 +635,9 @@ pub fn sweep_profile_along_path(
             verts.push(v);
         }
         for [a, b, c] in &cap_tris {
-            indices.extend_from_slice(&[s_base + *a as u32, s_base + *b as u32, s_base + *c as u32]);
+            indices.extend_from_slice(&[s_base + *a as u32, s_base + *c as u32, s_base + *b as u32]);
         }
-        // End cap
+        // End cap (outward normal = +tn)
         let e_base = verts.len() as u32;
         let last_row = (m - 1) * (n + 1);
         let tn = tangents[m - 1];
@@ -642,7 +647,7 @@ pub fn sweep_profile_along_path(
             verts.push(v);
         }
         for [a, b, c] in &cap_tris {
-            indices.extend_from_slice(&[e_base + *a as u32, e_base + *c as u32, e_base + *b as u32]);
+            indices.extend_from_slice(&[e_base + *a as u32, e_base + *b as u32, e_base + *c as u32]);
         }
     }
     let prov = if cap_ends {

@@ -815,8 +815,21 @@ fn exec_block(
                 }
             }
             other => {
+                let split_hint = if let Some(pos) = args
+                    .iter()
+                    .position(|&a| matches!(a, "+" | "-" | "*" | "/" | "**" | "%"))
+                {
+                    let tok = args[pos];
+                    let prev = if pos > 0 { args[pos - 1] } else { "a" };
+                    let next = args.get(pos + 1).copied().unwrap_or("b");
+                    format!(
+                        "\n  hint: positional arguments split on whitespace (saw standalone '{tok}' between '{prev}' and '{next}'); wrap arithmetic expressions in parentheses like ({prev} {tok} {next})"
+                    )
+                } else {
+                    String::new()
+                };
                 return Err(Canvas2dError::Invalid(format!(
-                    "tex '{tex_name}' line {}: unsupported tex operation '{other}' with {} args",
+                    "tex '{tex_name}' line {}: unsupported tex operation '{other}' with {} args{split_hint}",
                     stmt.span.line,
                     args.len()
                 )))

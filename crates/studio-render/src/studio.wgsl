@@ -45,6 +45,8 @@ struct Frame {
 @group(0) @binding(11) var<storage, read> mat_params: array<vec4f>;
 @group(0) @binding(12) var<storage, read> mesh_stats: array<MeshSurfaceStats>;
 @group(0) @binding(13) var gbufTex: texture_2d<f32>;
+@group(0) @binding(14) var bloomTex: texture_2d<f32>;
+@group(0) @binding(15) var bloomSampler: sampler;
 
 fn isTexLinear(layer: u32) -> bool {
     let word = layer >> 5u;
@@ -262,11 +264,12 @@ struct FragIn {
     @location(5) @interpolate(flat) matId: u32,
     @location(6) @interpolate(flat) instId: u32,
     @location(7) @interpolate(flat) meshId: u32,
+    @location(8) @interpolate(flat) inkEnabled: u32,
 }
 
 struct FragOut {
     @location(0) color: vec4f,
-    @location(1) gbuf: vec4f, // rg = octEncode(n), b = (matId+1)/255, a = instHash/255
+    @location(1) gbuf: vec4f, // rg = octEncode(n_geom), b = (matId+1)/255 (0 = sky/no_ink), a = instHash/255 (1.0 = no_ink)
 }
 
 @vertex fn vsMain(v: VertexIn) -> FragIn {
@@ -302,15 +305,21 @@ struct FragOut {
         v.aoCurv,
         v.matMeta.x,
         v.matMeta.y,
-        v.matMeta.z
+        v.matMeta.z,
+        v.matMeta.w
     );
 }
 
 fn sunVisibility(p: vec3f, n: vec3f) -> f32 {
-    let bias = max(0.0004, 0.002 * (1.0 - max(0.0, dot(n, frame.sunDirStrength.xyz))));
+    // Derive 1 / (far - near) directly from ortho sunShadow row 2 so deep all_bounds
+    // shadow frustums (e.g. overhanging roofs or distant hills) do not peter-pan.
+    let inv_z_span = length(vec3f(frame.sunShadow[0].z, frame.sunShadow[1].z, frame.sunShadow[2].z));
+    let ndl = max(0.0, dot(n, frame.sunDirStrength.xyz));
+    let world_bias = max(0.008, 0.032 * (1.0 - ndl));
+    let bias = clamp(world_bias * inv_z_span, 0.00012, 0.0022);
     let s = frame.sunShadow * vec4f(p + n * 0.004, 1.0);
     let uv = s.xy * vec2f(0.5, -0.5) + 0.5;
-    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return 1.0; }
+    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || s.z <= 0.0 || s.z >= 1.0) { return 1.0; }
     let texel = 1.0 / vec2f(textureDimensions(sunShadowMap));
     var sum = 0.0;
     for (var j = -1; j <= 1; j++) {
@@ -383,6 +392,7 @@ fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
 @fragment fn fsMain(i: FragIn, @builtin(front_facing) front: bool) -> FragOut {
     if (any(i.world > frame.cutLights.xyz) || any(i.world < frame.cutMin.xyz)) { discard; }
     var n = safeNorm3(select(-i.normal, i.normal, front));
+    let n_geom = n;
     let mode = i32(round(frame.timeParams.y));
 
     let pbr = evalMaterial(i.matId, i.meshId, i.local, i.world, n, i.uv, i.aoCurv.x, i.aoCurv.y);
@@ -424,10 +434,16 @@ fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
         }
     }
 
-    let gbuf = vec4f(
-        octEncode(n),
-        f32(((i.matId % 254u) + 1u)) / 255.0,
-        f32((((i.instId * 73u + 19u) % 254u) + 1u)) / 255.0
+    // Encode UNBUMPED geometric normal into ink G-buffer so bump maps never flood ink lines.
+    // When ink=0 (inkEnabled == 0u), mark gbuf as (0.5, 0.5, 0.0, 1.0) so evalInkEdge skips it.
+    let gbuf = select(
+        vec4f(0.5, 0.5, 0.0, 1.0),
+        vec4f(
+            octEncode(n_geom),
+            f32(((i.matId % 254u) + 1u)) / 255.0,
+            f32((((i.instId * 73u + 19u) % 254u) + 1u)) / 255.0
+        ),
+        i.inkEnabled != 0u
     );
 
     // Diagnostic inspection modes (G-buffer)
@@ -633,7 +649,10 @@ fn evalInkEdge(p: vec2i, dim: vec2i) -> f32 {
 
     let z0 = viewDepth(p);
     let g0 = textureLoad(gbufTex, clamp(p, vec2i(0), dim - 1), 0);
-    let fg0 = g0.b > 0.002 || g0.a > 0.002;
+    let no_ink0 = g0.b < 0.002 && g0.a > 0.99;
+    // Never draw ink lines on surfaces with ink=0 (sky walls, stars, decals, flames)
+    if (no_ink0) { return 0.0; }
+    let fg0 = g0.b > 0.002;
     let n0 = octDecode(g0.rg);
 
     var max_depth_e = 0.0;
@@ -649,13 +668,14 @@ fn evalInkEdge(p: vec2i, dim: vec2i) -> f32 {
         let q = clamp(p + offs[k], vec2i(0), dim - 1);
         let z1 = viewDepth(q);
         let g1 = textureLoad(gbufTex, q, 0);
-        let fg1 = g1.b > 0.002 || g1.a > 0.002;
+        let no_ink1 = g1.b < 0.002 && g1.a > 0.99;
+        let fg1 = g1.b > 0.002;
         if (fg1) { any_fg = true; }
         let z_ref = max(min(z0, z1), 0.05);
         let dz = abs(z1 - z0) / z_ref;
         let w_diag = select(1.0, 0.72, k >= 4);
-        max_depth_e = max(max_depth_e, smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
         if (fg0 && fg1) {
+            max_depth_e = max(max_depth_e, smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
             let n1 = octDecode(g1.rg);
             let nd = dot(n0, n1);
             if (nd < cos_norm_tol) {
@@ -665,12 +685,68 @@ fn evalInkEdge(p: vec2i, dim: vec2i) -> f32 {
             if (abs(g1.b - g0.b) > 0.003 || abs(g1.a - g0.a) > 0.003) {
                 max_id_e = max(max_id_e, 0.65 * w_diag);
             }
-        } else if (fg0 != fg1) {
+        } else if (fg0 && no_ink1) {
+            // Draw foreground silhouette against a background ink=0 sky wall, but NOT against flush decals/overlays
+            if (z1 > z0 * 1.02) {
+                max_depth_e = max(max_depth_e, smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
+                max_id_e = max(max_id_e, 0.95 * w_diag);
+            }
+        } else if (fg0 != fg1 && !no_ink1) {
+            max_depth_e = max(max_depth_e, smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
             max_id_e = max(max_id_e, 0.95 * w_diag);
         }
     }
     if (!any_fg) { return 0.0; }
     return clamp(max(max_depth_e, max(max_norm_e, max_id_e)), 0.0, 1.0);
+}
+
+// ---- Separable Half-Res Gaussian Bloom (Soft Knee + Hue-Preserving Shoulder) ----
+fn bloomThreshold(c: vec3f) -> vec3f {
+    let s = max(sanitize3(c), vec3f(0.0));
+    let br = max(s.r, max(s.g, s.b));
+    let thresh = 1.15;
+    let knee = 0.55;
+    let soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
+    let contrib = max(br - thresh, (soft * soft) / (4.0 * knee + 1e-5));
+    let raw = s * (contrib / max(br, 1e-5));
+    let lum = luma3(raw);
+    if (lum <= 1e-5) { return vec3f(0.0); }
+    // Smooth shoulder prevents extreme point emitters from producing harsh blobs
+    let capped_lum = lum / (1.0 + lum * 0.28);
+    return raw * (capped_lum / lum);
+}
+
+@fragment fn fsBloomPrefilter(@builtin(position) pt: vec4f) -> @location(0) vec4f {
+    let dst = vec2i(pt.xy);
+    let src_dim = vec2i(textureDimensions(hdrTex));
+    let base = dst * 2;
+    let c00 = bloomThreshold(textureLoad(hdrTex, clamp(base + vec2i(0, 0), vec2i(0), src_dim - 1), 0).rgb);
+    let c10 = bloomThreshold(textureLoad(hdrTex, clamp(base + vec2i(1, 0), vec2i(0), src_dim - 1), 0).rgb);
+    let c01 = bloomThreshold(textureLoad(hdrTex, clamp(base + vec2i(0, 1), vec2i(0), src_dim - 1), 0).rgb);
+    let c11 = bloomThreshold(textureLoad(hdrTex, clamp(base + vec2i(1, 1), vec2i(0), src_dim - 1), 0).rgb);
+    return vec4f((c00 + c10 + c01 + c11) * 0.25, 1.0);
+}
+
+fn bloomBlur1D(pt: vec4f, dir: vec2i) -> vec4f {
+    let p = vec2i(pt.xy);
+    let dim = vec2i(textureDimensions(bloomTex));
+    let w = array<f32, 7>(0.14533, 0.13635, 0.11261, 0.08186, 0.05238, 0.02951, 0.01463);
+    var sum = sanitize3(textureLoad(bloomTex, clamp(p, vec2i(0), dim - 1), 0).rgb) * w[0];
+    for (var k = 1; k <= 6; k++) {
+        let off = dir * k;
+        let cp = sanitize3(textureLoad(bloomTex, clamp(p + off, vec2i(0), dim - 1), 0).rgb);
+        let cn = sanitize3(textureLoad(bloomTex, clamp(p - off, vec2i(0), dim - 1), 0).rgb);
+        sum += (cp + cn) * w[k];
+    }
+    return vec4f(sum, 1.0);
+}
+
+@fragment fn fsBloomBlurH(@builtin(position) pt: vec4f) -> @location(0) vec4f {
+    return bloomBlur1D(pt, vec2i(1, 0));
+}
+
+@fragment fn fsBloomBlurV(@builtin(position) pt: vec4f) -> @location(0) vec4f {
+    return bloomBlur1D(pt, vec2i(0, 1));
 }
 
 @fragment fn fsFinish(@builtin(position) pt: vec4f) -> @location(0) vec4f {
@@ -697,14 +773,12 @@ fn evalInkEdge(p: vec2i, dim: vec2i) -> f32 {
     var color = raw;
     if (resp_mode == 0) {
         color = raw * gtao(p, f32(dim.y));
-        var bloom = vec3f(0.0);
-        for (var i = 0; i < 16; i++) {
-            let a = f32(i) * 2.3999632;
-            let off = vec2i(vec2f(cos(a), sin(a)) * f32(i + 1) * f32(dim.y) * 0.0014);
-            let sc = sanitize3(textureLoad(hdrTex, clamp(p + off, vec2i(0), dim - 1), 0).rgb);
-            bloom += clamp(sc - 1.35, vec3f(0.0), vec3f(6.0));
+        let bloom_strength = max(0.0, frame.response.inkTolsHatch.w);
+        if (bloom_strength > 0.001) {
+            let uv = pt.xy / vec2f(dim);
+            let bloom_val = sanitize3(textureSampleLevel(bloomTex, bloomSampler, uv, 0.0).rgb);
+            color += bloom_val * (0.28 * bloom_strength);
         }
-        color += bloom * 0.016;
     } else {
         // Subtle contact AO on stylized modes without bloom washing out crisp cel bands
         color = raw * mix(1.0, gtao(p, f32(dim.y)), 0.35);

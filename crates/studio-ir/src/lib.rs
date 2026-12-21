@@ -22,7 +22,8 @@ pub use rig::{
     eval_light_atten, parse_response_ir, resolve_rig, RigSpec, STUDIO_LIGHT_ATTEN_K,
 };
 pub use verify::{
-    verify_world, FindingKind, FindingSeverity, SpatialFinding, VerifyConfig, VerifyReport,
+    verify_world, AllowRule, FindingKind, FindingSeverity, SpatialFinding, VerifyConfig,
+    VerifyReport,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -84,6 +85,9 @@ pub struct ResponseIr {
     pub ink_normal_tol: f32,
     pub hatch_scale: f32,
     pub gi_weight: f32,
+    /// Post-process HDR bloom strength multiplier (`0.0` disables bloom, default `1.0`).
+    #[serde(default = "default_one")]
+    pub bloom: f32,
 }
 
 impl Default for ResponseIr {
@@ -100,6 +104,7 @@ impl Default for ResponseIr {
             ink_normal_tol: 32.0,
             hatch_scale: 16.0,
             gi_weight: 0.70,
+            bloom: 1.0,
         }
     }
 }
@@ -126,6 +131,9 @@ pub struct MaterialIr {
     pub normal_strength: f32,
     #[serde(default)]
     pub has_alpha_cut: bool,
+    /// Whether stylized ink outlines are enabled on this material (`ink = 0` disables ink outlines).
+    #[serde(default = "default_true")]
+    pub ink_enabled: bool,
     /// Optional static emissive RGB color (when `emit` or `emit_color` uses a color/vec3 expression).
     pub emit_color: Option<[f32; 3]>,
     /// Optional texture index if the material primarily references a 2D canvas texture (for glTF export / path tracer).
@@ -166,6 +174,7 @@ impl MaterialIr {
             alpha_cut: 0.0,
             normal_strength: 1.0,
             has_alpha_cut: false,
+            ink_enabled: true,
             emit_color: None,
             primary_tex: None,
             param_offset: 0,
@@ -229,7 +238,16 @@ pub struct InstanceIr {
     pub material_id: u32,
     pub path: String,
     pub world_bounds: Aabb,
+    /// Controls framing bounds (`frame=0|1` or `bounds=0|1`).
     pub include_in_bounds: bool,
+    /// Controls spatial verification membership (`verify=0|1` or `bounds=0|1`).
+    pub include_in_verify: bool,
+    /// Suppresses `Floating` findings for this instance (`floating=ok`).
+    pub allow_floating: bool,
+    /// Innermost enclosing `def` invocation path for context-invariant `ignore_same_parent`.
+    pub def_instance: Option<String>,
+    /// Whether stylized ink outlines are enabled on this instance (`ink=0|1`).
+    pub ink_enabled: bool,
     pub node_id: usize,
 }
 
@@ -268,6 +286,12 @@ pub struct SkyIr {
     pub env_rot: f32,
     #[serde(default = "default_true")]
     pub env_bg: bool,
+    /// Optional explicit orthographic sun shadow XY full width in meters (`sun ... shadow_extent=<m>`).
+    #[serde(default)]
+    pub shadow_extent: Option<f32>,
+    /// Optional group path prefix to focus sun shadow XY coverage (`sun ... shadow_focus=<group>`).
+    #[serde(default)]
+    pub shadow_focus: Option<String>,
 }
 
 fn default_one() -> f32 {
@@ -292,6 +316,8 @@ impl Default for SkyIr {
             env_exposure: 1.0,
             env_rot: 0.0,
             env_bg: true,
+            shadow_extent: None,
+            shadow_focus: None,
         }
     }
 }
@@ -329,11 +355,16 @@ pub struct CompiledWorld {
     pub verify_config: Option<VerifyConfig>,
     pub lights: Vec<LightIr>,
     pub camera: Option<CameraSpec>,
+    /// Named cameras declared in the scene (`camera <name> ex ey ez tx ty tz [fov]`).
+    pub cameras: std::collections::BTreeMap<String, CameraSpec>,
     pub sky: SkyIr,
     pub response: ResponseIr,
     pub rig_warnings: Vec<String>,
     pub timeline: TimelineIr,
+    /// Framing bounds (union of `include_in_bounds` instances).
     pub bounds: Aabb,
+    /// Full drawn geometry bounds (union of ALL instances including `bounds=0` backdrops/roofs).
+    pub all_bounds: Aabb,
     pub triangle_count: usize,
     pub stats: CompileStats,
     pub ir_hash: String,
@@ -346,6 +377,65 @@ impl CompiledWorld {
 
     pub fn verify(&self, config: &VerifyConfig) -> VerifyReport {
         verify_world(self, config)
+    }
+
+    /// Compute the tight world-space bounding box of all instances matching a group/path prefix
+    /// (supports both raw names like `loom` / `drive/lever` and indexed paths like `loom:1`).
+    pub fn bounds_for_prefix(&self, prefix: &str) -> Option<Aabb> {
+        let trimmed = prefix.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Some(self.bounds);
+        }
+        let q_segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if q_segs.is_empty() {
+            return Some(self.bounds);
+        }
+        let seg_match = |pat: &str, seg: &str| -> bool {
+            if pat == "*" {
+                true
+            } else if pat.contains(':') {
+                pat == seg
+            } else {
+                seg.split(':').next().unwrap_or(seg) == pat
+            }
+        };
+        let mut bb = Aabb::empty();
+        let mut matched = false;
+        // Pass 1: root-anchored prefix match
+        for inst in &self.instances {
+            let p_segs: Vec<&str> = inst.path.split('/').collect();
+            if p_segs.len() >= q_segs.len()
+                && q_segs.iter().zip(p_segs.iter()).all(|(q, p)| seg_match(q, p))
+            {
+                bb.expand_aabb(inst.world_bounds);
+                matched = true;
+            }
+        }
+        if matched && bb.is_valid() {
+            return Some(bb);
+        }
+        // Pass 2: contiguous segment subsequence anywhere in hierarchy
+        for inst in &self.instances {
+            let p_segs: Vec<&str> = inst.path.split('/').collect();
+            if p_segs.len() >= q_segs.len() {
+                for start in 0..=(p_segs.len() - q_segs.len()) {
+                    if q_segs
+                        .iter()
+                        .zip(&p_segs[start..start + q_segs.len()])
+                        .all(|(q, p)| seg_match(q, p))
+                    {
+                        bb.expand_aabb(inst.world_bounds);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched && bb.is_valid() {
+            Some(bb)
+        } else {
+            None
+        }
     }
 
     /// Hash only shader WGSL topology (`wgsl_body`, `deform_wgsl_body`, `response.mode`).

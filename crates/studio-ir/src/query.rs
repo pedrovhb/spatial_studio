@@ -10,6 +10,10 @@ pub struct CameraSpec {
     pub eye: [f32; 3],
     pub target: [f32; 3],
     pub fov: f32,
+    #[serde(default)]
+    pub near: Option<f32>,
+    #[serde(default)]
+    pub far: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -49,13 +53,65 @@ impl View {
         }
     }
 
+    /// Orthographic view framed tightly on `frame_bounds` while extending depth to avoid clipping `all_bounds`.
+    pub fn ortho_with_all(frame_bounds: Aabb, all_bounds: Aabb, dir: Vec3, margin: f32) -> Self {
+        let center = frame_bounds.center();
+        let extent = frame_bounds.extent();
+        let depth = extent.length().max(1e-3);
+        let (right, up, back) = camera_axes(dir);
+        let rx = right.abs().dot(extent);
+        let ry = up.abs().dot(extent);
+        let span = (rx.max(ry) * margin * 0.5).max(1e-4);
+
+        // Project all_bounds onto back axis relative to center so distant backdrops are not clipped
+        let all_center = all_bounds.center();
+        let all_half = all_bounds.extent() * 0.5;
+        let all_rel = (all_center - center).dot(back);
+        let all_rad = back.abs().dot(all_half);
+        let max_front = (all_rel + all_rad).max(depth * 0.5);
+        let max_back = (all_rel - all_rad).min(-depth * 0.5);
+        let pullback = (depth * 2.0).max(max_front + depth * 0.5);
+        let far = (pullback - max_back + depth * 0.5).max(depth * 4.5);
+        let near = ((pullback - max_front) * 0.5).clamp(0.01, depth * 0.25);
+
+        Self {
+            eye: center + back * pullback,
+            target: center,
+            near,
+            far,
+            span,
+            fov: 0.0,
+        }
+    }
+
     pub fn perspective(spec: CameraSpec, bounds: Aabb) -> Self {
+        Self::perspective_with_all(spec, bounds, bounds)
+    }
+
+    /// Perspective view computing default `far` from `all_bounds` (so `bounds=0` backdrops never clip)
+    /// while keeping `near` well-conditioned from distance to `frame_bounds` (the primary subject).
+    pub fn perspective_with_all(spec: CameraSpec, frame_bounds: Aabb, all_bounds: Aabb) -> Self {
         let eye = Vec3::from(spec.eye);
         let target = Vec3::from(spec.target);
-        let d_min = (bounds.min - eye).abs();
-        let d_max = (bounds.max - eye).abs();
-        let far = d_min.max(d_max).length().max(1.0) * 1.15;
-        let near = (far / 2000.0).clamp(0.005, 0.25);
+        let d_min = (all_bounds.min - eye).abs();
+        let d_max = (all_bounds.max - eye).abs();
+        let auto_far = d_min.max(d_max).length().max(1.0) * 1.15;
+        let far = spec.far.map(|f| f.max(0.05)).unwrap_or(auto_far);
+
+        let clamped_eye = eye.clamp(frame_bounds.min, frame_bounds.max);
+        let dist_to_frame = (eye - clamped_eye).length();
+        let dist_to_target = (target - eye).length();
+        let ref_dist = if dist_to_frame > 1e-3 {
+            dist_to_frame
+        } else {
+            dist_to_target * 0.25
+        };
+        let auto_near = (ref_dist * 0.01).clamp(0.01, 0.25).min(far * 0.1);
+        let near = spec
+            .near
+            .map(|n| n.max(1e-4).min(far * 0.5))
+            .unwrap_or(auto_near);
+
         Self {
             eye,
             target,
@@ -388,6 +444,8 @@ impl SpaceIndex {
                 eye: eye.to_array(),
                 target: center.to_array(),
                 fov: 45.0,
+                near: None,
+                far: None,
             },
             self.root_bounds,
         );

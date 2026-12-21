@@ -19,17 +19,20 @@ fn compile_src(src: &str) -> studio_ir::CompiledWorld {
 
 fn default_view(world: &studio_ir::CompiledWorld) -> View {
     if let Some(cam) = world.camera {
-        return View::perspective(cam, world.bounds);
+        return View::perspective_with_all(cam, world.bounds, world.all_bounds);
     }
     let c = world.bounds.center();
     let d = world.bounds.extent().length().max(0.5);
-    View::perspective(
+    View::perspective_with_all(
         CameraSpec {
             eye: (c + Vec3::new(1.1, 0.85, 1.4).normalize() * (d * 1.6)).to_array(),
             target: c.to_array(),
             fov: 42.0,
+            near: None,
+            far: None,
         },
         world.bounds,
+        world.all_bounds,
     )
 }
 

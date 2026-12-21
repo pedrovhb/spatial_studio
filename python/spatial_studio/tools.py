@@ -97,6 +97,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "screen": {"type": "string", "description": "Optional top-level definition to switch to."},
+                "camera": {"type": "string", "description": "Optional named camera defined in the scene (e.g. 'hero', 'detail')."},
                 "mode": {
                     "type": "string",
                     "enum": [
@@ -157,6 +158,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "t1": {"type": "number", "description": "Clip end time (seconds) for `play`."},
                 "spp": {"type": "integer", "description": "Samples per pixel for `pathtrace`."},
                 "bounces": {"type": "integer", "description": "Max light bounces for `pathtrace`."},
+                "no_bloom": {"type": "boolean", "description": "Disable post-process bloom for this render."},
+                "clamp": {"type": "number", "description": "Optional firefly radiance clamp threshold for `pathtrace`."},
+                "no_denoise": {"type": "boolean", "description": "Disable edge-preserving denoiser for `pathtrace`."},
             },
         },
     },
@@ -529,6 +533,7 @@ class StudioSession:
         fov: float | None = None,
         ortho: bool = False,
         path: str | None = None,
+        camera: str | None = None,
         cuts: list[float] | list[str] | dict[str, Any] | str | None = None,
         cuts_min: list[float] | None = None,
         time: float | None = None,
@@ -537,6 +542,9 @@ class StudioSession:
         t1: float | None = None,
         spp: int = 16,
         bounces: int = 5,
+        no_bloom: bool = False,
+        clamp: float | None = None,
+        no_denoise: bool = False,
     ) -> ToolResult:
         call_args = {
             k: v
@@ -551,6 +559,7 @@ class StudioSession:
                 "fov": fov,
                 "ortho": ortho if ortho else None,
                 "path": path,
+                "camera": camera,
                 "cuts": cuts,
                 "cuts_min": cuts_min,
                 "time": time,
@@ -559,6 +568,9 @@ class StudioSession:
                 "t1": t1 if mode == "play" else None,
                 "spp": spp if mode == "pathtrace" else None,
                 "bounces": bounces if mode == "pathtrace" else None,
+                "no_bloom": no_bloom if no_bloom else None,
+                "clamp": clamp,
+                "no_denoise": no_denoise if no_denoise else None,
             }.items()
             if v is not None
         }
@@ -581,12 +593,13 @@ class StudioSession:
                 cuts_min=parsed_min,
                 time=time,
                 pass_name=pass_name,
+                camera_name=camera,
             )
 
             self.replay.record(ToolCallRecord(tool="view", args=call_args))
 
             if mode == "sheet":
-                png, stats = self.engine.render_sheet_png("lit")
+                png, stats = self.engine.render_sheet_png("lit", no_bloom=no_bloom)
                 return ToolResult(
                     ok=True,
                     text=self._format_summary("2x2 turnaround sheet", stats),
@@ -627,6 +640,9 @@ class StudioSession:
                     spp=spp,
                     bounces=bounces,
                     pass_name=pass_name,
+                    clamp=clamp,
+                    no_denoise=no_denoise,
+                    no_bloom=no_bloom,
                 )
                 p_label = stats.get("pass", pass_name or "final")
                 return ToolResult(
@@ -636,7 +652,7 @@ class StudioSession:
                     png=png,
                 )
 
-            png, stats = self.engine.render_png(pass_name=pass_name)
+            png, stats = self.engine.render_png(pass_name=pass_name, no_bloom=no_bloom)
             extra = f"\n{view_stats['focus_info']}" if "focus_info" in view_stats else ""
             label = f"pass={pass_name}" if pass_name and mode is None else (mode or stats.get("mode", "lit"))
             return ToolResult(

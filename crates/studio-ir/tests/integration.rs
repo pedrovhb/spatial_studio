@@ -1651,3 +1651,324 @@ scene main {
     }
 }
 
+fn r3a_q_bounds(w: &studio_ir::CompiledWorld, path: &str) -> studio_geom::Aabb {
+    let idx = studio_ir::SpaceIndex::build(w);
+    let (_, ids) = idx.locate(path).unwrap_or_else(|e| panic!("locate '{path}': {e}"));
+    idx.group_bounds(&ids)
+}
+
+#[test]
+fn test_r3a_b1_unary_minus_pow_in_scene() {
+    let src = r#"
+mat a #888888 rough=0.5
+scene main {
+  group hh { box a 9 0 0 1 (10+-2**2) 1 }
+  group gg { box a 5 0 0 1 (10-2**2) 1 }
+  group pp { box a 1 0 0 1 (2**-2) 1 }
+  group gs { box a -3 0 0 1 (exp(-((1.5 - 0.5) / 0.5) ** 2)) 1 }
+}
+"#;
+    let p = Project::from_source(src).expect("parse B1 scene");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, &p.screen, 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile B1 scene");
+
+    let q_hh = r3a_q_bounds(&w, "hh");
+    let q_gg = r3a_q_bounds(&w, "gg");
+    let q_pp = r3a_q_bounds(&w, "pp");
+    let q_gs = r3a_q_bounds(&w, "gs");
+
+    assert!((q_hh.extent().y - 6.0).abs() < 1e-4, "hh height must be 6.0, got {}", q_hh.extent().y);
+    assert!((q_gg.extent().y - 6.0).abs() < 1e-4, "gg height must be 6.0, got {}", q_gg.extent().y);
+    assert!((q_pp.extent().y - 0.25).abs() < 1e-4, "pp height must be 0.25, got {}", q_pp.extent().y);
+    let exp_g = (-4.0f32).exp();
+    assert!(
+        (q_gs.extent().y - exp_g).abs() < 1e-4,
+        "gs height must be {exp_g}, got {}",
+        q_gs.extent().y
+    );
+}
+
+#[test]
+fn test_r3a_b3_v2_joint_under_enclosing_translation_and_local_mode() {
+    // Exact Claude B3 repro
+    let src = r#"
+mat a #888888 rough=0.5
+mat b #c04020 rough=0.5
+def an {
+  box a 0 0.50 0 1.30 1.00 0.80
+  joint lid at (0, 1.0, -0.40) axis=(1, 0, 0) angle=(-14) {
+    box b 0 1.03 0.01 1.32 0.06 0.82
+  }
+}
+scene main {
+  box a 0 -0.05 0 8 0.1 8 bounds=0
+  group g 0.75 0 -1.78 { an }
+}
+"#;
+    let p = Project::from_source(src).expect("parse B3 repro");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, &p.screen, 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile B3 repro");
+    let rep = studio_ir::verify_world(&w, &studio_ir::VerifyConfig::default());
+    assert_eq!(
+        rep.overlaps, 0,
+        "B3 repro must have 0 overlaps, got findings: {:?}",
+        rep.findings
+    );
+    assert_eq!(
+        rep.floating, 0,
+        "B3 repro must have 0 floating, got findings: {:?}",
+        rep.findings
+    );
+
+    // local=1 under enclosing translation: box placed at pivot-local (0, 0.03, 0.41)
+    let src_local = r#"
+mat a #888888 rough=0.5
+mat b #c04020 rough=0.5
+def an_local {
+  box a 0 0.50 0 1.30 1.00 0.80
+  joint lid at (0, 1.0, -0.40) axis=(1, 0, 0) angle=(-14) local=1 {
+    box b 0 0.03 0.41 1.32 0.06 0.82
+  }
+}
+scene main {
+  box a 0 -0.05 0 8 0.1 8 bounds=0
+  group g 0.75 0 -1.78 { an_local }
+}
+"#;
+    let p_loc = Project::from_source(src_local).expect("parse B3 local=1");
+    let w_loc = comp
+        .compile_with_options(&p_loc, &p_loc.screen, 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile B3 local=1");
+    let rep_loc = studio_ir::verify_world(&w_loc, &studio_ir::VerifyConfig::default());
+    assert_eq!(
+        rep_loc.overlaps, 0,
+        "B3 local=1 must have 0 overlaps, got findings: {:?}",
+        rep_loc.findings
+    );
+    assert_eq!(
+        rep_loc.floating, 0,
+        "B3 local=1 must have 0 floating, got findings: {:?}",
+        rep_loc.findings
+    );
+
+    // Compare world bounds of the lid in both forms — they must match!
+    let q_world = r3a_q_bounds(&w, "g:1/an:1/lid:1/box:1");
+    let q_local = r3a_q_bounds(&w_loc, "g:1/an_local:1/lid:1/box:1");
+    let cw = q_world.center();
+    let cl = q_local.center();
+    assert!(
+        (cw - cl).length() < 1e-4,
+        "lid center mismatch: {cw:?} vs {cl:?}"
+    );
+}
+
+#[test]
+fn test_r3a_b6_seat_on_ordinary_targets() {
+    // Exact Claude B6 repro + negative-Y slab + explicit at=(x, z)
+    for gy in [1.0f32, -1.0f32] {
+        let src = format!(
+            r#"
+mat a #888888 rough=0.8
+mat b #c04020 rough=0.6
+scene main {{
+  let g_p = box a 10 0.2 10
+  let ground = place g_p 0 {gy} 0
+  let crate_p = box b 0.6 0.4 0.6
+  at 2.5 3 1.5 {{ let c1 = seat crate_p on ground }}
+  let c2 = seat crate_p on ground at=(-2.0, -1.5)
+}}
+"#
+        );
+        let p = Project::from_source(&src).expect("parse B6 repro");
+        let mut comp = SceneCompiler::new();
+        let w = comp
+            .compile_with_options(&p, &p.screen, 0.0, studio_ir::CompileOptions::geometry_only())
+            .expect("compile B6 repro");
+        let rep = studio_ir::verify_world(&w, &studio_ir::VerifyConfig::default());
+        assert_eq!(rep.overlaps, 0, "gy={gy}: expected 0 overlaps, got {:?}", rep.findings);
+        assert_eq!(rep.floating, 0, "gy={gy}: expected 0 floating, got {:?}", rep.findings);
+
+        let q1 = r3a_q_bounds(&w, "c1").center();
+        let q2 = r3a_q_bounds(&w, "c2").center();
+        let expected_y = gy + 0.1 + 0.2;
+        assert!((q1.x - 2.5).abs() < 1e-3, "c1.x={}", q1.x);
+        assert!((q1.y - expected_y).abs() < 2e-3, "c1.y={} exp={expected_y}", q1.y);
+        assert!((q1.z - 1.5).abs() < 1e-3, "c1.z={}", q1.z);
+
+        assert!((q2.x + 2.0).abs() < 1e-3, "c2.x={}", q2.x);
+        assert!((q2.y - expected_y).abs() < 2e-3, "c2.y={} exp={expected_y}", q2.y);
+        assert!((q2.z + 1.5).abs() < 1e-3, "c2.z={}", q2.z);
+    }
+}
+
+#[test]
+fn test_r3a_literal_ports_bounds_ports_and_3d_point_span() {
+    let src = r#"
+mat a #888888 rough=0.5
+mat b #c04020 rough=0.5
+mat c #4080c0 rough=0.5
+
+def pedestal {
+  box a 0 0.50 0 0.60 1.00 0.60
+  port tip = (0, 1.00, 0) n=(0, 1, 0) t=(1, 0, 0)
+  port top_b = bounds.top
+}
+
+scene main {
+  box a 0 -0.05 0 8 0.1 8 bounds=0
+  group g 1.5 0 -0.5 {
+    let ped = place pedestal 0 0 0
+    let cap_p = box b 0.30 0.20 0.30
+    let cap = attach cap_p.bottom to ped.tip
+    let finial_p = cyl c 0.05 0.30
+    let fin = attach finial_p.bottom to cap.top
+  }
+  let ped2 = place pedestal -1.5 0 0
+  let knob_p = box b 0.20 0.20 0.20
+  let knob = attach knob_p.bottom to ped2.top_b
+
+  // 3D-point span endpoints (literal tuple + vec3 let binding)
+  let p0 = vec3(-1.5, 1.2, 0.0)
+  let p1 = vec3(1.5, 1.2, -0.5)
+  span rod c from (0, 0.0, 0) to (0, 0.8, 0) r=0.04
+  span catenary b from p0 to p1 r=0.015 sag=0.15 segs=16
+}
+"#;
+    let p = Project::from_source(src).expect("parse literal port & span scene");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, &p.screen, 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile literal port & span scene");
+
+    let q_cap = r3a_q_bounds(&w, "g:1/cap:1").center();
+    assert!((q_cap.x - 1.5).abs() < 1e-3, "cap.x={}", q_cap.x);
+    assert!((q_cap.y - 1.1).abs() < 1e-3, "cap.y={}", q_cap.y);
+    assert!((q_cap.z + 0.5).abs() < 1e-3, "cap.z={}", q_cap.z);
+
+    let q_knob = r3a_q_bounds(&w, "knob").center();
+    assert!((q_knob.x + 1.5).abs() < 1e-3, "knob.x={}", q_knob.x);
+    assert!((q_knob.y - 1.1).abs() < 1e-3, "knob.y={}", q_knob.y);
+
+    // Check span rod bounds span [0, 0.8] in Y
+    let q_rod = r3a_q_bounds(&w, "rod");
+    assert!((q_rod.min.y - 0.0).abs() < 0.02);
+    assert!((q_rod.max.y - 0.8).abs() < 0.02);
+}
+
+#[test]
+fn test_r3a_diagnostics_and_b14_fixes() {
+    let mut comp = SceneCompiler::new();
+
+    // 1. File-relative line numbers (line 8 in file inside def starting at line 4)
+    let src_lines = "\
+mat a #888888
+// line 2
+// line 3
+def broken {
+  box a 0 0 0 1 1 1
+  // line 6
+  // line 7
+  box a 0 0 0 1 1
+}
+scene main { broken }
+";
+    let p_lines = Project::from_source(src_lines).expect("parse broken");
+    let err = comp
+        .compile_with_options(&p_lines, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect_err("expected arity error");
+    let emsg = err.to_string();
+    assert!(
+        emsg.contains("line 8"),
+        "expected file-relative line 8 in error, got: {emsg}"
+    );
+
+    // 2. Positional-argument whitespace-split hint
+    let src_split = "\
+mat a #888888
+scene main {
+  let q = 0.5
+  box a q - 0.1 0.5 0 0.2 0.2 0.2
+}
+";
+    let p_split = Project::from_source(src_split).expect("parse split");
+    let err_split = comp
+        .compile_with_options(&p_split, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect_err("expected split error");
+    let split_msg = err_split.to_string();
+    assert!(
+        split_msg.contains("hint:") && split_msg.contains("(q - 0.1)"),
+        "expected positional-split hint naming (q - 0.1), got: {split_msg}"
+    );
+
+    // 3. Chained field access f.p.x, reversed smooth on CPU, camera with scene let,
+    //    lights-only def, 7-arg sdf box, single-line mat, light range= + small-radius warning, pi & %
+    let src_b14 = r#"
+mat single_line_m { color = #ff3020; emit = 4.0; rough = 0.2 }
+mat base_m #888888 rough=0.5
+
+def lamp_rig {
+  light #ffe0b0 0 2.0 0 range=6.0 power=2.5
+  light #ffaa55 0 1.0 0 range=0.03 power=1.0
+}
+
+scene main {
+  let bx = 2.5
+  let r_mod = 7 % 3
+  let sm_rev = smooth(10, 2, 6)
+  camera bx (1.0 + sm_rev) (4.0 + r_mod) 0 0.5 0 45
+
+  let base_p = box base_m 1.0 0.4 1.0
+  let base = place base_p 0 0.2 0
+  let f = base.top
+
+  // Chained f.p.x in primitive coordinates + pi constant
+  box single_line_m (f.p.x + 0.0 * pi) (f.p.y + 0.15) f.p.z 0.3 0.3 0.3
+
+  // 7-arg rounded sdf box
+  sdf base_m res=24 {
+    box 1.5 0.3 0 0.4 0.4 0.4 0.06
+  }
+
+  // Lights-only def placed inside transformed group
+  group lamps 3.0 0 0 { lamp_rig }
+}
+"#;
+    let p_b14 = Project::from_source(src_b14).expect("parse b14 scene");
+    let w_b14 = comp
+        .compile_with_options(&p_b14, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile b14 scene");
+
+    // Verify camera evaluated scene lets (bx=2.5, 1+0.5=1.5, 4+1=5.0)
+    let cam = w_b14.camera.as_ref().expect("scene camera");
+    assert!((cam.eye[0] - 2.5).abs() < 1e-4, "eye.x={}", cam.eye[0]);
+    assert!((cam.eye[1] - 1.5).abs() < 1e-4, "eye.y={}", cam.eye[1]);
+    assert!((cam.eye[2] - 5.0).abs() < 1e-4, "eye.z={}", cam.eye[2]);
+
+    // Verify lights-only def placed and transformed to x=3.0
+    assert_eq!(w_b14.lights.len(), 2, "expected 2 lights from lamp_rig");
+    assert!((w_b14.lights[0].position[0] - 3.0).abs() < 1e-4);
+    assert!((w_b14.lights[0].radius - 6.0).abs() < 1e-4);
+    assert!((w_b14.lights[0].power - 2.5).abs() < 1e-4);
+    assert!(
+        w_b14.rig_warnings.iter().any(|w| w.contains("range") && w.contains("0.03")),
+        "expected small-radius warning in rig_warnings, got {:?}",
+        w_b14.rig_warnings
+    );
+
+    // Single-line mat without `;` should emit helpful semicolon hint
+    let src_bad_mat = "mat m { color = #ff3020 emit = 4.0 }\nscene main { box m 0 0 0 1 1 1 }\n";
+    let p_bad_mat = Project::from_source(src_bad_mat).expect("parse bad mat");
+    let err_mat = comp
+        .compile_with_options(&p_bad_mat, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect_err("expected missing semicolon error");
+    assert!(
+        err_mat.to_string().contains("';'"),
+        "expected ';' hint in single-line mat error, got: {err_mat}"
+    );
+}
+
+

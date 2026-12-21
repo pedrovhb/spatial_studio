@@ -12,6 +12,9 @@ pub struct Project {
     pub order: Vec<String>,
     pub screen: String,
     pub inspection: String,
+    /// Original 1-based starting line number of each top-level entry for file-relative diagnostics.
+    #[serde(default)]
+    pub start_lines: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +34,31 @@ impl Project {
         Ok(proj)
     }
 
+    /// Return the default screen for this project:
+    /// `scene main` if a scene named `main` exists, otherwise the FIRST `scene` declared
+    /// in the project; if no `scene` exists, falls back to the last renderable `tex|image|mat|def`.
+    pub fn default_screen(&self) -> Option<String> {
+        let mut first_scene: Option<String> = None;
+        let mut last_renderable: Option<String> = None;
+        for name in &self.order {
+            let Some(src) = self.sources.get(name) else {
+                continue;
+            };
+            let first_tok = src.split_whitespace().next().unwrap_or("");
+            if first_tok == "scene" {
+                if name == "main" {
+                    return Some(name.clone());
+                }
+                if first_scene.is_none() {
+                    first_scene = Some(name.clone());
+                }
+            } else if matches!(first_tok, "tex" | "image" | "mat" | "def") {
+                last_renderable = Some(name.clone());
+            }
+        }
+        first_scene.or(last_renderable)
+    }
+
     pub fn full_source(&self) -> String {
         self.order
             .iter()
@@ -40,7 +68,7 @@ impl Project {
     }
 
     /// `build(code)`: define or replace one or more top-level `const`, `fn`, `tex`, `mat`, `def`, or `scene` blocks.
-    /// Selects the last supplied renderable entry as `screen`.
+    /// Selects `scene main` if present, else the first `scene` declared, else the last renderable entry.
     pub fn apply_build(&mut self, code: &str) -> Result<Vec<String>> {
         if code.len() > 131_072 {
             return Err(LangError::Edit("build payload exceeds 128 KiB limit".into()));
@@ -54,6 +82,9 @@ impl Project {
             let ename = entry.name.clone();
             self.upsert(entry)?;
             touched.push(ename);
+        }
+        if let Some(def_screen) = self.default_screen() {
+            self.screen = def_screen;
         }
         self.check_limits()?;
         Ok(touched)
@@ -73,15 +104,21 @@ impl Project {
                 let existing_kind = Self::normalize_kind(first);
                 let new_kind = Self::normalize_kind(&entry.kind);
                 if existing_kind != new_kind {
+                    let prev_loc = self
+                        .start_lines
+                        .get(&entry.name)
+                        .map(|l| format!(" (previously defined at line {l})"))
+                        .unwrap_or_default();
                     return Err(LangError::Edit(format!(
-                        "name collision: '{}' is already defined as '{}'; cannot redefine as '{}'",
-                        entry.name, existing_kind, new_kind
+                        "line {}: name collision: '{}' is already defined as '{}'{}; cannot redefine as '{}'",
+                        entry.stmt.span.line, entry.name, existing_kind, prev_loc, new_kind
                     )));
                 }
             }
         } else {
             self.order.push(entry.name.clone());
         }
+        self.start_lines.insert(entry.name.clone(), entry.stmt.span.line);
         self.sources.insert(entry.name.clone(), entry.source);
         if matches!(entry.kind.as_str(), "tex" | "image" | "mat" | "def" | "scene") {
             self.screen = entry.name;

@@ -102,8 +102,20 @@ fn modulo(x: f32, y: f32) -> f32 {
     return x - sy * floor(x / sy);
 }
 fn rand1(x: f32) -> f32 { return fract(sin(x * 12.9898 + 1.7) * 43758.5453); }
+fn smoothstepSafe(lo: f32, hi: f32, x: f32) -> f32 {
+    let diff = hi - lo;
+    if (abs(diff) < 1e-6) {
+        return select(1.0, 0.0, x < lo);
+    }
+    let t = clamp((x - lo) / diff, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
 fn smootherstep(lo: f32, hi: f32, x: f32) -> f32 {
-    let t = clamp((x - lo) / max(1e-6, hi - lo), 0.0, 1.0);
+    let diff = hi - lo;
+    if (abs(diff) < 1e-6) {
+        return select(1.0, 0.0, x < lo);
+    }
+    let t = clamp((x - lo) / diff, 0.0, 1.0);
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 fn remap(x: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
@@ -353,8 +365,11 @@ fn evalResponse(
     let e_tot = ed + w_gi * ei;
     let Y = luma3(e_tot);
     let C_e = select(vec3f(1.0), e_tot / max(Y, 1e-5), Y > 1e-5);
-    // Smooth HDR irradiance compression into [0, 1] tone drive
-    let y_drive = clamp(Y / (0.65 + 0.55 * Y), 0.0, 1.0);
+    // Perceptual HDR irradiance compression into [0, 1] tone drive:
+    // keeps ambient-only cast shadows (ed == 0) cleanly in Band 0 while low-angle
+    // grazing sunlight (e.g. SUN_Y=0.19) steps cleanly into Band 1 and full sun into Band 2.
+    let y_raw = luma3(ed) * 1.85 + luma3(w_gi * ei) * 0.52;
+    let y_drive = clamp(y_raw / (0.42 + 0.75 * y_raw), 0.0, 1.0);
 
     var r_val = quantizeBand(y_drive, bands, select(soft, soft * 0.5, mode == 2 || mode == 6));
 
@@ -401,15 +416,20 @@ fn evalResponse(
     let spec_metal = mix(alb * shadow_tint * 0.28, spec_col * (0.18 + 1.25 * m_q), m_q);
     let l_spec_out = mix(spec_diel, spec_metal, metal);
 
-    var out_rgb = alb * (1.0 - metal) * e_stylized + l_spec_out + le + lt;
+    var lit_rgb = alb * (1.0 - metal) * e_stylized + l_spec_out + lt;
 
-    // Posterize (mode 5): quantize output chroma + luma into crisp flat poster bands
+    // Posterize (mode 5): hue-preserving luminance quantization on lit reflectance only
+    // (emissive radiance `le` is added afterwards so dim flames/emitters stay bright & true-hue)
     if (mode == 5) {
         let p_steps = max(2.0, bands);
-        let c_n = clamp(out_rgb / (out_rgb + vec3f(0.85)), vec3f(0.0), vec3f(1.0));
-        let q_c = floor(c_n * p_steps + 0.5) / p_steps;
-        out_rgb = q_c * 1.45;
+        let lit_l = luma3(lit_rgb);
+        if (lit_l > 1e-5) {
+            let l_n = clamp(lit_l / (lit_l + 0.85), 0.0, 1.0);
+            let q_l = floor(l_n * p_steps + 0.5) / p_steps;
+            let q_hdr = max(0.03, q_l * 1.45);
+            lit_rgb = lit_rgb * (q_hdr / lit_l);
+        }
     }
 
-    return sanitize3(out_rgb);
+    return sanitize3(lit_rgb + le);
 }

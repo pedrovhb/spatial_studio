@@ -7,8 +7,9 @@ use glam::{Mat4, Vec3};
 use image::{ImageBuffer, Rgb, RgbImage};
 use std::collections::HashMap;
 use std::time::Instant;
+use studio_geom::bvh::Aabb;
 use studio_geom::{MeshSurfaceStats, Vertex};
-use studio_ir::{CompiledWorld, LightIr, MaterialIr, ResponseIr, View};
+use studio_ir::{CompiledWorld, LightIr, MaterialIr, ResponseIr, ResponseMode, View};
 use wgpu::util::DeviceExt;
 
 pub const COMMON_WGSL: &str = include_str!("common.wgsl");
@@ -166,7 +167,7 @@ impl GpuResponseUniforms {
                 r.ink_depth_tol,
                 r.ink_normal_tol.to_radians().cos(),
                 r.hatch_scale,
-                0.0,
+                r.bloom.max(0.0),
             ],
         }
     }
@@ -204,7 +205,11 @@ pub fn build_gpu_materials(materials: &[MaterialIr]) -> Vec<GpuMaterial> {
                 param_meta: [
                     m.param_offset,
                     m.primary_tex.map(|id| id + 1).unwrap_or(0),
-                    0,
+                    if m.wgsl_body.contains("out.trans") || m.wgsl_body.contains("out.alpha") {
+                        1
+                    } else {
+                        0
+                    },
                     0,
                 ],
             }
@@ -297,9 +302,14 @@ struct PipelineSet {
     opaque: wgpu::RenderPipeline,
     skybox: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
+    bloom_prefilter: wgpu::RenderPipeline,
+    bloom_blur_h: wgpu::RenderPipeline,
+    bloom_blur_v: wgpu::RenderPipeline,
     finish: wgpu::RenderPipeline,
     bgl_shadow: wgpu::BindGroupLayout,
     bgl_scene: wgpu::BindGroupLayout,
+    bgl_bloom_prefilter: wgpu::BindGroupLayout,
+    bgl_bloom_blur: wgpu::BindGroupLayout,
     bgl_finish: wgpu::BindGroupLayout,
     bgl_local_shadow: wgpu::BindGroupLayout,
 }
@@ -367,11 +377,14 @@ pub struct WgpuRenderer {
     shadow_sampler: wgpu::Sampler,
     tex_sampler: wgpu::Sampler,
     env_sampler: wgpu::Sampler,
+    bloom_sampler: wgpu::Sampler,
     depth_tex: wgpu::Texture,
     msaa_color: wgpu::Texture,
     msaa_gbuf: wgpu::Texture,
     hdr_tex: wgpu::Texture,
     gbuf_tex: wgpu::Texture,
+    bloom_a: wgpu::Texture,
+    bloom_b: wgpu::Texture,
     out_tex: wgpu::Texture,
     pipelines: HashMap<String, PipelineSet>,
     packed: Option<PackedScene>,
@@ -430,7 +443,14 @@ impl WgpuRenderer {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let (depth_tex, msaa_color, msaa_gbuf, hdr_tex, gbuf_tex, out_tex) =
+        let bloom_sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let (depth_tex, msaa_color, msaa_gbuf, hdr_tex, gbuf_tex, bloom_a, bloom_b, out_tex) =
             create_targets(dev, width, height);
         Ok(Self {
             ctx,
@@ -441,11 +461,14 @@ impl WgpuRenderer {
             shadow_sampler,
             tex_sampler,
             env_sampler,
+            bloom_sampler,
             depth_tex,
             msaa_color,
             msaa_gbuf,
             hdr_tex,
             gbuf_tex,
+            bloom_a,
+            bloom_b,
             out_tex,
             pipelines: HashMap::new(),
             packed: None,
@@ -458,12 +481,14 @@ impl WgpuRenderer {
         }
         self.width = width;
         self.height = height;
-        let (d, m, mg, h, g, o) = create_targets(&self.ctx.device, width, height);
+        let (d, m, mg, h, g, ba, bb, o) = create_targets(&self.ctx.device, width, height);
         self.depth_tex = d;
         self.msaa_color = m;
         self.msaa_gbuf = mg;
         self.hdr_tex = h;
         self.gbuf_tex = g;
+        self.bloom_a = ba;
+        self.bloom_b = bb;
         self.out_tex = o;
     }
 
@@ -496,7 +521,7 @@ impl WgpuRenderer {
 
         let aspect = self.width as f32 / self.height as f32;
         let sun_dir = Vec3::from(world.sky.sun_dir).normalize_or_zero();
-        let sun_view = View::ortho(world.bounds, sun_dir, 1.08);
+        let sun_view = compute_sun_shadow_view(world, sun_dir);
         let sun_mat = sun_view.matrix(1.0);
 
         // Select up to 4 nearest/strongest shadow-casting local lights for the dual-paraboloid atlas
@@ -571,6 +596,8 @@ impl WgpuRenderer {
         let local_view_tex = self.local_shadow_tex.create_view(&Default::default());
         let hdr_view = self.hdr_tex.create_view(&Default::default());
         let gbuf_view = self.gbuf_tex.create_view(&Default::default());
+        let bloom_a_view = self.bloom_a.create_view(&Default::default());
+        let bloom_b_view = self.bloom_b.create_view(&Default::default());
         let depth_view = self.depth_tex.create_view(&Default::default());
         let msaa_view = self.msaa_color.create_view(&Default::default());
         let msaa_gbuf_view = self.msaa_gbuf.create_view(&Default::default());
@@ -607,6 +634,31 @@ impl WgpuRenderer {
             ],
         });
 
+        let bg_bloom_prefilter = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom-prefilter-bg"),
+            layout: &pipes.bgl_bloom_prefilter,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&hdr_view),
+            }],
+        });
+        let bg_bloom_a = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom-a-bg"),
+            layout: &pipes.bgl_bloom_blur,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&bloom_a_view),
+            }],
+        });
+        let bg_bloom_b = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom-b-bg"),
+            layout: &pipes.bgl_bloom_blur,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&bloom_b_view),
+            }],
+        });
+
         let bg_finish = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("finish-bg"),
             layout: &pipes.bgl_finish,
@@ -615,6 +667,8 @@ impl WgpuRenderer {
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&hdr_view) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&depth_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&gbuf_view) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&bloom_a_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::Sampler(&self.bloom_sampler) },
             ],
         });
 
@@ -795,6 +849,69 @@ impl WgpuRenderer {
             }
         }
 
+        // 3.5. Separable Half-Res Gaussian Bloom (skipped cleanly when bloom == 0 or non-PBR/AOV)
+        if mode == RenderMode::Lit
+            && world.response.mode == ResponseMode::Pbr
+            && world.response.bloom > 0.001
+        {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bloom-prefilter-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &bloom_a_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipes.bloom_prefilter);
+                pass.set_bind_group(0, &bg_bloom_prefilter, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            for _ in 0..2 {
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("bloom-blur-h"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &bloom_b_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&pipes.bloom_blur_h);
+                    pass.set_bind_group(0, &bg_bloom_a, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("bloom-blur-v"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &bloom_a_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&pipes.bloom_blur_v);
+                    pass.set_bind_group(0, &bg_bloom_b, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
+
         // 4. Fullscreen Post-Process (GTAO + Bloom + AgX Tone Mapping)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -879,6 +996,18 @@ impl WgpuRenderer {
         cuts: (Vec3, Vec3),
         mode: RenderMode,
     ) -> Result<(RgbImage, f64)> {
+        self.render_sheet_bounds(world, world.bounds, cuts, mode)
+    }
+
+    /// Render a 2x2 turnaround sheet tightly framed on `focus_bounds` while preserving
+    /// full-scene depth (`world.all_bounds`) so surrounding backdrops are not clipped.
+    pub fn render_sheet_bounds(
+        &mut self,
+        world: &CompiledWorld,
+        focus_bounds: Aabb,
+        cuts: (Vec3, Vec3),
+        mode: RenderMode,
+    ) -> Result<(RgbImage, f64)> {
         let t0 = Instant::now();
         let full_w = self.width;
         let full_h = self.height;
@@ -887,10 +1016,10 @@ impl WgpuRenderer {
         self.resize(qw, qh);
 
         let views = [
-            View::ortho(world.bounds, View::direction(0.0, 0.0), 1.15),    // Front (+Z)
-            View::ortho(world.bounds, View::direction(90.0, 0.0), 1.15),   // Right (+X)
-            View::ortho(world.bounds, View::direction(0.0, 89.5), 1.15),   // Top (+Y)
-            View::ortho(world.bounds, View::direction(35.0, 22.0), 1.15),  // 3/4 Hero
+            View::ortho_with_all(focus_bounds, world.all_bounds, View::direction(0.0, 0.0), 1.15),    // Front (+Z)
+            View::ortho_with_all(focus_bounds, world.all_bounds, View::direction(90.0, 0.0), 1.15),   // Right (+X)
+            View::ortho_with_all(focus_bounds, world.all_bounds, View::direction(0.0, 89.5), 1.15),   // Top (+Y)
+            View::ortho_with_all(focus_bounds, world.all_bounds, View::direction(35.0, 22.0), 1.15),  // 3/4 Hero
         ];
         let mut sheet = RgbImage::new(qw * 2, qh * 2);
         let offsets = [(0, 0), (qw, 0), (0, qh), (qw, qh)];
@@ -928,12 +1057,36 @@ impl WgpuRenderer {
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let az = (i as f32 / n as f32) * 360.0 + 25.0;
-            let v = View::ortho(world.bounds, View::direction(az, elevation_deg), 1.15);
+            let v = View::ortho_with_all(
+                world.bounds,
+                world.all_bounds,
+                View::direction(az, elevation_deg),
+                1.15,
+            );
             let (img, _) = self.render(world, v, cuts, mode)?;
             out.push(img);
         }
         Ok((out, t0.elapsed().as_secs_f64() * 1000.0))
     }
+}
+
+/// Fit directional sun shadow ortho XY coverage tightly to `world.bounds` (or optional
+/// `sun ... shadow_focus=<group>` / `shadow_extent=<m>`) while extending the shadow frustum
+/// depth range toward the sun to enclose `world.all_bounds` so `bounds=0` roofs/walls cast shadows.
+pub fn compute_sun_shadow_view(world: &CompiledWorld, sun_dir: Vec3) -> View {
+    let focus_bounds = world
+        .sky
+        .shadow_focus
+        .as_deref()
+        .and_then(|prefix| world.bounds_for_prefix(prefix))
+        .unwrap_or(world.bounds);
+    let mut sun_view = View::ortho_with_all(focus_bounds, world.all_bounds, sun_dir, 1.08);
+    if let Some(ext) = world.sky.shadow_extent {
+        if ext.is_finite() && ext > 0.05 {
+            sun_view.span = ext * 0.5;
+        }
+    }
+    sun_view
 }
 
 fn align_256(n: u32) -> u32 {
@@ -951,10 +1104,17 @@ fn create_targets(
     wgpu::Texture,
     wgpu::Texture,
     wgpu::Texture,
+    wgpu::Texture,
+    wgpu::Texture,
 ) {
     let size = wgpu::Extent3d {
         width,
         height,
+        depth_or_array_layers: 1,
+    };
+    let bloom_size = wgpu::Extent3d {
+        width: (width / 2).max(1),
+        height: (height / 2).max(1),
         depth_or_array_layers: 1,
     };
     let depth = dev.create_texture(&wgpu::TextureDescriptor {
@@ -1007,6 +1167,26 @@ fn create_targets(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
+    let bloom_a = dev.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bloom-a"),
+        size: bloom_size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let bloom_b = dev.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bloom-b"),
+        size: bloom_size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
     let out = dev.create_texture(&wgpu::TextureDescriptor {
         label: Some("out-rgba8"),
         size,
@@ -1017,7 +1197,7 @@ fn create_targets(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    (depth, msaa, msaa_gbuf, hdr, gbuf, out)
+    (depth, msaa, msaa_gbuf, hdr, gbuf, bloom_a, bloom_b, out)
 }
 
 fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) -> PackedScene {
@@ -1054,11 +1234,13 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         let inst_start = gpu_instances.len() as u32;
         for &ii in list {
             let inst = &world.instances[ii];
+            let mat = &world.materials[inst.material_id as usize];
             gpu_instances.push(encode_instance(
                 inst.matrix,
                 inst.material_id,
                 ii as u32,
                 inst.mesh_id,
+                inst.ink_enabled && mat.ink_enabled,
             ));
         }
         let (base_v, idx_start, idx_count) = mesh_ranges[mid as usize];
@@ -1074,12 +1256,14 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
     }
     for ii in trans_items {
         let inst = &world.instances[ii];
+        let mat = &world.materials[inst.material_id as usize];
         let inst_start = gpu_instances.len() as u32;
         gpu_instances.push(encode_instance(
             inst.matrix,
             inst.material_id,
             ii as u32,
             inst.mesh_id,
+            inst.ink_enabled && mat.ink_enabled,
         ));
         let (base_v, idx_start, idx_count) = mesh_ranges[inst.mesh_id as usize];
         batches.push(DrawBatch {
@@ -1422,7 +1606,7 @@ pub fn upload_envmap_texture(
     (tex.create_view(&Default::default()), false)
 }
 
-fn encode_instance(mat: Mat4, mat_id: u32, inst_id: u32, mesh_id: u32) -> GpuInstance {
+fn encode_instance(mat: Mat4, mat_id: u32, inst_id: u32, mesh_id: u32, ink_enabled: bool) -> GpuInstance {
     // Store columns of 3x3 + translation in w of m0/m1/m2 (matching `instWorld` in WGSL)
     let c0 = mat.x_axis;
     let c1 = mat.y_axis;
@@ -1432,7 +1616,7 @@ fn encode_instance(mat: Mat4, mat_id: u32, inst_id: u32, mesh_id: u32) -> GpuIns
         m0: [c0.x, c0.y, c0.z, t.x],
         m1: [c1.x, c1.y, c1.z, t.y],
         m2: [c2.x, c2.y, c2.z, t.z],
-        mat_meta: [mat_id, inst_id, mesh_id, 0],
+        mat_meta: [mat_id, inst_id, mesh_id, u32::from(ink_enabled)],
     }
 }
 
@@ -1624,6 +1808,34 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         ],
     });
 
+    let bgl_bloom_prefilter = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("bloom-prefilter-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+
+    let bgl_bloom_blur = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("bloom-blur-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 14,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+
     let bgl_finish = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("finish-bgl"),
         entries: &[
@@ -1667,6 +1879,22 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 14,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 15,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     });
 
@@ -1697,6 +1925,16 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
     let layout_scene = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("scene-pl"),
         bind_group_layouts: &[&bgl_scene],
+        push_constant_ranges: &[],
+    });
+    let layout_bloom_prefilter = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("bloom-prefilter-pl"),
+        bind_group_layouts: &[&bgl_bloom_prefilter],
+        push_constant_ranges: &[],
+    });
+    let layout_bloom_blur = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("bloom-blur-pl"),
+        bind_group_layouts: &[&bgl_bloom_blur],
         push_constant_ranges: &[],
     });
     let layout_finish = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1904,6 +2142,37 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         cache: None,
     });
 
+    let make_bloom_pipe = |label: &str, layout: &wgpu::PipelineLayout, entry: &str| {
+        dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vsFullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(entry),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        })
+    };
+    let bloom_prefilter = make_bloom_pipe("bloom-prefilter", &layout_bloom_prefilter, "fsBloomPrefilter");
+    let bloom_blur_h = make_bloom_pipe("bloom-blur-h", &layout_bloom_blur, "fsBloomBlurH");
+    let bloom_blur_v = make_bloom_pipe("bloom-blur-v", &layout_bloom_blur, "fsBloomBlurV");
+
     let finish = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("finish"),
         layout: Some(&layout_finish),
@@ -1936,9 +2205,14 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         opaque,
         skybox,
         glass,
+        bloom_prefilter,
+        bloom_blur_h,
+        bloom_blur_v,
         finish,
         bgl_shadow,
         bgl_scene,
+        bgl_bloom_prefilter,
+        bgl_bloom_blur,
         bgl_finish,
         bgl_local_shadow,
     }

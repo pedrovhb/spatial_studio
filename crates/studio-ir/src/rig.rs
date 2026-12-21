@@ -563,6 +563,7 @@ pub fn parse_response_ir(stmt: &Statement, env: &EvalContext) -> Result<Response
             "ink_normal_tol" => ir.ink_normal_tol = eval_f32(v, env)?.clamp(1.0, 180.0),
             "hatch_scale" => ir.hatch_scale = eval_f32(v, env)?.clamp(1.0, 128.0),
             "gi_weight" => ir.gi_weight = eval_f32(v, env)?.clamp(0.0, 2.0),
+            "bloom" => ir.bloom = eval_f32(v, env)?.clamp(0.0, 4.0),
             other => {
                 return Err(IrError::Compile(format!(
                     "response line {line}: unknown option '{other}'"

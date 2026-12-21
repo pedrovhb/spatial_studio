@@ -13,7 +13,7 @@ struct BvhNode {
 struct PtTri {
     v0_mat: vec4f, // xyz = v0, w = bitcast<f32>(mat_id)
     e1_pad: vec4f, // xyz = v1 - v0, w = bitcast<f32>(inst_id)
-    e2_pad: vec4f, // xyz = v2 - v0, w = 0
+    e2_pad: vec4f, // xyz = v2 - v0, w = bitcast<f32>(ink_enabled)
     n0_pad: vec4f,
     n1_pad: vec4f,
     n2_pad: vec4f,
@@ -43,7 +43,7 @@ struct PtFrame {
     skyStudio: vec4f,      // rgb = sky color, w = studio_ibl
     envMeta: vec4f,        // x = has_envmap, y = env_exposure, z = env_rot_rad, w = env_bg
     texLinearMask: vec4u,  // 128-bit mask: bit i == 1 -> linear texture
-    cutMin: vec4f,         // xyz = min section cut planes, w = 0
+    cutMin: vec4f,         // xyz = min section cut planes, w = radiance_clamp (<=0 -> 12.0)
     cutMax: vec4f,         // xyz = max section cut planes, w = num_lights
     timeParams: vec4f,     // x = time t, y = pass_mode (0..5), z = full_w, w = full_h
     dimsSppBounces: vec4u, // x = dispatch_w, y = dispatch_h, z = total_spp, w = max_bounces
@@ -153,6 +153,56 @@ fn evalMaterial(
     out.trans = clamp(sanitize1(out.trans), 0.0, 1.0);
     out.ior = clamp(sanitize1(out.ior), 1.0, 2.6);
     out.sss = clamp(sanitize1(out.sss), 0.0, 1.0);
+    return out;
+}
+
+// Lightweight material evaluator for alpha_cut / transmissive shadow rays:
+// only dispatches materials whose procedural WGSL modifies alpha, alpha_cut, or trans.
+fn evalShadowMat(
+    mat_id: u32,
+    mesh_id: u32,
+    in_local: vec3f,
+    in_world: vec3f,
+    in_normal: vec3f,
+    in_uv: vec2f,
+    in_ao: f32,
+    in_curv: f32
+) -> PbrEval {
+    let m = materials[mat_id];
+    let st = mesh_stats[mesh_id];
+    let in_edge = computeEdge(in_curv, st);
+    let in_cavity = computeCavity(in_ao, in_curv, st);
+    let p_base = m.paramMeta.x;
+    var out = PbrEval(
+        m.baseRough.rgb,
+        m.baseRough.w,
+        m.metalEmitAlphaCoat.x,
+        m.metalEmitAlphaCoat.y,
+        m.emitColorHas.rgb,
+        m.emitColorHas.w,
+        m.metalEmitAlphaCoat.z,
+        m.metalEmitAlphaCoat.w,
+        m.coatTransIorSss.x,
+        m.coatTransIorSss.y,
+        m.coatTransIorSss.z,
+        m.coatTransIorSss.w,
+        0.0,
+        m.bumpCutTexPad.x,
+        in_ao,
+        m.bumpCutTexPad.y,
+        vec3f(0.5, 0.5, 1.0),
+        0.0,
+        m.bumpCutTexPad.z
+    );
+    switch mat_id {
+        // SHADOW_MATERIAL_CASES
+        default: {}
+    }
+    out.color = max(sanitize3(out.color), vec3f(0.0));
+    out.alpha = clamp(sanitize1(out.alpha), 0.0, 1.0);
+    out.alpha_cut = clamp(sanitize1(out.alpha_cut), 0.0, 1.0);
+    out.trans = clamp(sanitize1(out.trans), 0.0, 1.0);
+    out.ior = clamp(sanitize1(out.ior), 1.0, 2.6);
     return out;
 }
 
@@ -311,9 +361,11 @@ fn sampleGGX(n: vec3f, rough: f32, r1: f32, r2: f32) -> vec3f {
 struct SurfaceHit {
     pos: vec3f,
     n: vec3f,
+    n_geom: vec3f,
     front: bool,
     mat_id: u32,
     inst_id: u32,
+    ink_enabled: bool,
     pbr: PbrEval,
 }
 
@@ -322,6 +374,7 @@ fn resolveSurface(orig: vec3f, dir: vec3f, hit: Hit) -> SurfaceHit {
     let attr = tri_attrs[hit.tri];
     let mat_id = bitcast<u32>(tri.v0_mat.w);
     let inst_id = bitcast<u32>(tri.e1_pad.w);
+    let ink_enabled = bitcast<u32>(tri.e2_pad.w) != 0u;
     let mesh_id = bitcast<u32>(attr.curv_mesh.w);
     let bw = 1.0 - hit.u - hit.v;
     let uv = tri.uv0_uv1.xy * bw + tri.uv0_uv1.zw * hit.u + tri.uv2_pad.xy * hit.v;
@@ -332,6 +385,7 @@ fn resolveSurface(orig: vec3f, dir: vec3f, hit: Hit) -> SurfaceHit {
     var n = safeNorm3(tri.n0_pad.xyz * bw + tri.n1_pad.xyz * hit.u + tri.n2_pad.xyz * hit.v);
     let front = dot(dir, n) < 0.0;
     if (!front) { n = -n; }
+    let n_geom = n;
     let pos = orig + dir * hit.t;
 
     let pbr = evalMaterial(mat_id, mesh_id, loc, pos, n, uv, ao, curv);
@@ -357,7 +411,135 @@ fn resolveSurface(orig: vec3f, dir: vec3f, hit: Hit) -> SurfaceHit {
         }
     }
 
-    return SurfaceHit(pos, n, front, mat_id, inst_id, pbr);
+    return SurfaceHit(pos, n, n_geom, front, mat_id, inst_id, ink_enabled, pbr);
+}
+
+struct ResolvedTrace {
+    hit: Hit,
+    surf: SurfaceHit,
+}
+
+// Lightweight surface evaluation for alpha_cut / shadow transmittance (no normal maps, tiny switch)
+fn evalShadowHit(orig: vec3f, dir: vec3f, hit: Hit) -> PbrEval {
+    let tri = tris[hit.tri];
+    let attr = tri_attrs[hit.tri];
+    let mat_id = bitcast<u32>(tri.v0_mat.w);
+    let m = materials[mat_id];
+    let mesh_id = bitcast<u32>(attr.curv_mesh.w);
+    if (m.paramMeta.z == 0u) {
+        return PbrEval(
+            m.baseRough.rgb, m.baseRough.w, m.metalEmitAlphaCoat.x, m.metalEmitAlphaCoat.y,
+            m.emitColorHas.rgb, m.emitColorHas.w, m.metalEmitAlphaCoat.z, m.metalEmitAlphaCoat.w,
+            m.coatTransIorSss.x, m.coatTransIorSss.y, m.coatTransIorSss.z, m.coatTransIorSss.w,
+            0.0, m.bumpCutTexPad.x, 1.0, m.bumpCutTexPad.y, vec3f(0.5, 0.5, 1.0), 0.0, m.bumpCutTexPad.z
+        );
+    }
+    let bw = 1.0 - hit.u - hit.v;
+    let uv = tri.uv0_uv1.xy * bw + tri.uv0_uv1.zw * hit.u + tri.uv2_pad.xy * hit.v;
+    let loc = attr.l0_ao0.xyz * bw + attr.l1_ao1.xyz * hit.u + attr.l2_ao2.xyz * hit.v;
+    let ao = attr.l0_ao0.w * bw + attr.l1_ao1.w * hit.u + attr.l2_ao2.w * hit.v;
+    let curv = attr.curv_mesh.x * bw + attr.curv_mesh.y * hit.u + attr.curv_mesh.z * hit.v;
+    var n = safeNorm3(tri.n0_pad.xyz * bw + tri.n1_pad.xyz * hit.u + tri.n2_pad.xyz * hit.v);
+    if (dot(dir, n) >= 0.0) { n = -n; }
+    let pos = orig + dir * hit.t;
+    return evalShadowMat(mat_id, mesh_id, loc, pos, n, uv, ao, curv);
+}
+
+// Primary & bounce ray trace that marches past alpha_cut cutouts (up to 16 skips) using lightweight evalShadowHit,
+// then evaluates full resolveSurface() only ONCE for the final accepted hit.
+fn traceSurfaceRay(orig: vec3f, dir: vec3f, max_t: f32) -> ResolvedTrace {
+    var cur_orig = orig;
+    var rem_t = max_t;
+    var total_t = 0.0;
+    var accepted = Hit(max_t, 0xffffffffu, 0.0, 0.0);
+    for (var skip = 0u; skip < 16u; skip++) {
+        let h = traceRay(cur_orig, dir, rem_t);
+        if (h.tri == 0xffffffffu) {
+            break;
+        }
+        let tri = tris[h.tri];
+        let mat_id = bitcast<u32>(tri.v0_mat.w);
+        let m = materials[mat_id];
+        let might_cut = m.bumpCutTexPad.w > 0.5 || m.bumpCutTexPad.y > 0.0 || m.paramMeta.z > 0u;
+        if (might_cut) {
+            let pbr_s = evalShadowHit(cur_orig, dir, h);
+            if (pbr_s.alpha_cut > 0.0 && pbr_s.alpha < pbr_s.alpha_cut) {
+                let step = h.t + 1e-4;
+                if (step >= rem_t) { break; }
+                cur_orig = cur_orig + dir * step;
+                total_t += step;
+                rem_t -= step;
+                continue;
+            }
+        }
+        accepted = Hit(total_t + h.t, h.tri, h.u, h.v);
+        break;
+    }
+    if (accepted.tri == 0xffffffffu) {
+        var empty_surf: SurfaceHit;
+        return ResolvedTrace(Hit(max_t, 0xffffffffu, 0.0, 0.0), empty_surf);
+    }
+    let surf = resolveSurface(orig, dir, accepted);
+    return ResolvedTrace(accepted, surf);
+}
+
+// Shadow/NEE visibility ray: skips alpha_cut cutouts (up to 16) and attenuates through
+// transmissive glass/water interfaces (up to 8 hits) instead of casting solid black shadows.
+fn traceShadowTransmittance(orig: vec3f, dir: vec3f, max_t: f32) -> vec3f {
+    var cur_orig = orig;
+    var rem_t = max_t;
+    var transmittance = vec3f(1.0);
+    var trans_hits = 0u;
+    for (var skip = 0u; skip < 20u; skip++) {
+        let h = traceRay(cur_orig, dir, rem_t);
+        if (h.tri == 0xffffffffu) {
+            return transmittance;
+        }
+        let tri = tris[h.tri];
+        let mat_id = bitcast<u32>(tri.v0_mat.w);
+        let m = materials[mat_id];
+        // Fast-path opaque non-procedural materials directly to black shadow
+        let might_pass = m.bumpCutTexPad.w > 0.5
+            || m.bumpCutTexPad.y > 0.0
+            || m.coatTransIorSss.y > 0.01
+            || m.paramMeta.z > 0u;
+        if (!might_pass) {
+            return vec3f(0.0);
+        }
+        let pbr_s = evalShadowHit(cur_orig, dir, h);
+        if (pbr_s.alpha_cut > 0.0 && pbr_s.alpha < pbr_s.alpha_cut) {
+            let step = h.t + 1e-4;
+            if (step >= rem_t) { return transmittance; }
+            cur_orig = cur_orig + dir * step;
+            rem_t -= step;
+            continue;
+        }
+        if (pbr_s.trans > 0.01 && trans_hits < 8u) {
+            let bw = 1.0 - h.u - h.v;
+            let n_s = safeNorm3(tri.n0_pad.xyz * bw + tri.n1_pad.xyz * h.u + tri.n2_pad.xyz * h.v);
+            let cosI = clamp(abs(dot(dir, n_s)), 0.0, 1.0);
+            let r0 = (1.0 - pbr_s.ior) / (1.0 + pbr_s.ior);
+            let fresnel = r0 * r0 + (1.0 - r0 * r0) * pow(max(1e-6, 1.0 - cosI), 5.0);
+            let pass_t = mix(vec3f(0.0), mix(vec3f(1.0), pbr_s.color, 0.35), pbr_s.trans)
+                * (1.0 - fresnel * 0.5);
+            transmittance *= pass_t;
+            trans_hits += 1u;
+            if (max(transmittance.x, max(transmittance.y, transmittance.z)) < 0.005) {
+                return vec3f(0.0);
+            }
+            let step = h.t + 2e-4;
+            if (step >= rem_t) { return transmittance; }
+            cur_orig = cur_orig + dir * step;
+            rem_t -= step;
+            continue;
+        }
+        return vec3f(0.0);
+    }
+    return vec3f(0.0);
+}
+
+fn radianceClamp() -> f32 {
+    return select(12.0, frame.cutMin.w, frame.cutMin.w > 0.0);
 }
 
 struct DirectEval {
@@ -375,53 +557,55 @@ fn evalDirectNEE(
     var l_spec = vec3f(0.0);
     var vis_num = 0.0;
     var vis_den = 0.0;
+    let diff_scale = clamp(1.0 - surf.pbr.trans, 0.0, 1.0);
+    let spec_lim = vec3f(max(24.0, radianceClamp()));
 
-    if (surf.pbr.trans < 0.85) {
-        if (frame.sunDirStrength.w > 1e-5) {
-            let sun_dir = safeNorm3(frame.sunDirStrength.xyz + sampleCosHemi(frame.sunDirStrength.xyz, pcg(rng), pcg(rng)) * 0.025);
-            let snl = max(0.0, dot(surf.n, sun_dir));
-            let sun_w = luma3(frame.sunColorAmbient.rgb) * frame.sunDirStrength.w * snl;
-            vis_den += sun_w;
-            if (snl > 0.0) {
-                let sh = traceRay(surf.pos + surf.n * 0.0015, sun_dir, 1e20);
-                if (sh.tri == 0xffffffffu) {
-                    vis_num += sun_w;
-                    let ggx = evalGGXSplit(
-                        surf.n, v_dir, sun_dir,
-                        surf.pbr.color, surf.pbr.rough, surf.pbr.metal,
-                        surf.pbr.coat, surf.pbr.coat_rough, surf.pbr.sss
-                    );
-                    let sun_in = frame.sunColorAmbient.rgb * frame.sunDirStrength.w;
-                    e_dir += sun_in * ggx.diff_irrad;
-                    l_spec += min(sun_in * ggx.spec_rad, vec3f(24.0));
-                }
-            }
-        }
-
-        let nLights = min(u32(frame.cutMax.w), 32u);
-        for (var li = 0u; li < nLights; li++) {
-            let l = frame.lights[li];
-            let delta = l.pos_radius.xyz - surf.pos;
-            let dist = length(delta);
-            if (dist >= l.pos_radius.w) { continue; }
-            let ldir = delta / max(dist, 1e-5);
-            let nl = max(0.0, dot(surf.n, ldir));
-            let atten = evalLightAtten(dist, l.pos_radius.w);
-            let lw = luma3(l.col_power.rgb) * l.col_power.w * atten * nl;
-            vis_den += lw;
-            if (nl <= 0.0) { continue; }
-            let sh = traceRay(surf.pos + surf.n * 0.0015, ldir, max(dist - 0.005, 0.001));
-            if (sh.tri == 0xffffffffu) {
-                vis_num += lw;
+    if (frame.sunDirStrength.w > 1e-5) {
+        let sun_dir = safeNorm3(frame.sunDirStrength.xyz + sampleCosHemi(frame.sunDirStrength.xyz, pcg(rng), pcg(rng)) * 0.025);
+        let snl = max(0.0, dot(surf.n, sun_dir));
+        let sun_w = luma3(frame.sunColorAmbient.rgb) * frame.sunDirStrength.w * snl;
+        vis_den += sun_w;
+        if (snl > 0.0) {
+            let vis_rgb = traceShadowTransmittance(surf.pos + surf.n * 0.0015, sun_dir, 1e20);
+            let vis_l = luma3(vis_rgb);
+            if (vis_l > 1e-4) {
+                vis_num += sun_w * vis_l;
                 let ggx = evalGGXSplit(
-                    surf.n, v_dir, ldir,
+                    surf.n, v_dir, sun_dir,
                     surf.pbr.color, surf.pbr.rough, surf.pbr.metal,
                     surf.pbr.coat, surf.pbr.coat_rough, surf.pbr.sss
                 );
-                let l_in = l.col_power.rgb * l.col_power.w * atten;
-                e_dir += l_in * ggx.diff_irrad;
-                l_spec += min(l_in * ggx.spec_rad, vec3f(24.0));
+                let sun_in = frame.sunColorAmbient.rgb * frame.sunDirStrength.w * vis_rgb;
+                e_dir += sun_in * ggx.diff_irrad * diff_scale;
+                l_spec += min(sun_in * ggx.spec_rad, spec_lim);
             }
+        }
+    }
+
+    let nLights = min(u32(frame.cutMax.w), 32u);
+    for (var li = 0u; li < nLights; li++) {
+        let l = frame.lights[li];
+        let delta = l.pos_radius.xyz - surf.pos;
+        let dist = length(delta);
+        if (dist >= l.pos_radius.w) { continue; }
+        let ldir = delta / max(dist, 1e-5);
+        let nl = max(0.0, dot(surf.n, ldir));
+        let atten = evalLightAtten(dist, l.pos_radius.w);
+        let lw = luma3(l.col_power.rgb) * l.col_power.w * atten * nl;
+        vis_den += lw;
+        if (nl <= 0.0) { continue; }
+        let vis_rgb = traceShadowTransmittance(surf.pos + surf.n * 0.0015, ldir, max(dist - 0.005, 0.001));
+        let vis_l = luma3(vis_rgb);
+        if (vis_l > 1e-4) {
+            vis_num += lw * vis_l;
+            let ggx = evalGGXSplit(
+                surf.n, v_dir, ldir,
+                surf.pbr.color, surf.pbr.rough, surf.pbr.metal,
+                surf.pbr.coat, surf.pbr.coat_rough, surf.pbr.sss
+            );
+            let l_in = l.col_power.rgb * l.col_power.w * atten * vis_rgb;
+            e_dir += l_in * ggx.diff_irrad * diff_scale;
+            l_spec += min(l_in * ggx.spec_rad, spec_lim);
         }
     }
 
@@ -430,34 +614,72 @@ fn evalDirectNEE(
 }
 
 // Unified multi-bounce path integrator:
-//   mode_flag == 0: standard unbiased PBR path from camera
-//   mode_flag == 1: secondary bounce starting at bounce 0 with given start_throughput (for Indirect AOV & Stylized GI/Spec)
+//   pass_mode == 0: standard unbiased PBR path from camera (or secondary bounce when is_camera_primary == false)
+//   pass_mode == 1..5: intrinsic AOV passes on bounce 0 (albedo, normal, direct, shadow, pre-albedo indirect)
 fn traceRadiance(
     start_orig: vec3f,
     start_dir: vec3f,
     start_throughput: vec3f,
     max_b: u32,
     is_camera_primary: bool,
+    pass_mode: i32,
     rng: ptr<function, u32>
 ) -> vec3f {
     var orig = start_orig;
     var dir = start_dir;
     var throughput = start_throughput;
     var rad = vec3f(0.0);
+    let r_clamp = radianceClamp();
 
     for (var bounce = 0u; bounce < max_b; bounce++) {
-        let hit = traceRay(orig, dir, 1e20);
-        if (hit.tri == 0xffffffffu) {
+        let tr = traceSurfaceRay(orig, dir, 1e20);
+        if (tr.hit.tri == 0xffffffffu) {
+            if (bounce == 0u && pass_mode != 0) {
+                if (pass_mode == 2) { return vec3f(0.5, 0.5, 1.0); }
+                if (pass_mode == 4) { return vec3f(1.0); }
+                return vec3f(0.0);
+            }
             rad += throughput * evalSky(dir, is_camera_primary && bounce == 0u);
             break;
         }
-        let surf = resolveSurface(orig, dir, hit);
+        let surf = tr.surf;
         let pbr = surf.pbr;
+
+        if (bounce == 0u && pass_mode != 0) {
+            if (pass_mode == 1) { return pbr.color; }
+            if (pass_mode == 2) { return surf.n * 0.5 + 0.5; }
+            if (pass_mode == 3) {
+                let d_eval = evalDirectNEE(surf, -dir, rng);
+                return min(sanitize3(d_eval.e_direct + d_eval.l_spec_direct), vec3f(r_clamp));
+            }
+            if (pass_mode == 4) {
+                let d_eval = evalDirectNEE(surf, -dir, rng);
+                return vec3f(d_eval.vis_ratio);
+            }
+            // pass_mode == 5: Pre-albedo indirect irradiance (unit primary diffuse throughput)
+            var b_dir = sampleCosHemi(surf.n, pcg(rng), pcg(rng));
+            var b_tp = vec3f(1.0);
+            if (pbr.metal > 0.5) {
+                let cosV = clamp(dot(-dir, surf.n), 0.0, 1.0);
+                let f0_v = mix(vec3f(0.04), pbr.color, pbr.metal);
+                let hvec = sampleGGX(surf.n, pbr.rough, pcg(rng), pcg(rng));
+                let refl = reflect(dir, hvec);
+                if (dot(refl, surf.n) > 0.0) {
+                    b_dir = safeNorm3(refl);
+                    b_tp = f0_v + (vec3f(1.0) - f0_v) * pow(max(1e-6, 1.0 - cosV), 5.0);
+                }
+            }
+            orig = surf.pos + surf.n * 0.0015;
+            dir = b_dir;
+            throughput = b_tp;
+            continue;
+        }
+
         let l_emit = select(pbr.color * pbr.emit, pbr.emit_color, pbr.emit_has_color > 0.5);
         rad += throughput * l_emit;
 
         let direct = evalDirectNEE(surf, -dir, rng);
-        let spec_cap = select(vec3f(6.0), vec3f(24.0), is_camera_primary && bounce == 0u);
+        let spec_cap = select(vec3f(min(6.0, r_clamp)), vec3f(min(24.0, r_clamp * 2.0)), is_camera_primary && bounce == 0u);
         rad += throughput * (pbr.color * (1.0 - pbr.metal) * direct.e_direct + min(direct.l_spec_direct, spec_cap));
 
         if (bounce + 1u >= max_b) { break; }
@@ -497,7 +719,7 @@ fn traceRadiance(
         }
         throughput = min(throughput, vec3f(4.0));
     }
-    return min(sanitize3(rad), vec3f(12.0));
+    return min(sanitize3(rad), vec3f(r_clamp));
 }
 
 fn makeCameraRay(px: f32, py: f32, full_w: f32, full_h: f32) -> array<vec3f, 2> {
@@ -530,6 +752,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let pass_mode = i32(round(frame.timeParams.y));
     let full_w = frame.timeParams.z;
     let full_h = frame.timeParams.w;
+    let eff_max_b = select(max_bounces, max(2u, max_bounces), pass_mode == 5);
 
     var batch_val = vec3f(0.0);
     for (var s = 0u; s < batch_spp; s++) {
@@ -538,45 +761,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let jx = pcg(&rng);
         let jy = pcg(&rng);
         let ray = makeCameraRay(f32(gid.x) + jx, f32(gid.y) + jy, full_w, full_h);
-
-        if (pass_mode == 0) {
-            batch_val += traceRadiance(ray[0], ray[1], vec3f(1.0), max_bounces, true, &rng);
-        } else {
-            let hit = traceRay(ray[0], ray[1], 1e20);
-            if (hit.tri == 0xffffffffu) {
-                if (pass_mode == 2) { batch_val += vec3f(0.5, 0.5, 1.0); }
-                else if (pass_mode == 4) { batch_val += vec3f(1.0); }
-                continue;
-            }
-            let surf = resolveSurface(ray[0], ray[1], hit);
-            if (pass_mode == 1) {
-                batch_val += surf.pbr.color;
-            } else if (pass_mode == 2) {
-                batch_val += surf.n * 0.5 + 0.5;
-            } else if (pass_mode == 3) {
-                let d_eval = evalDirectNEE(surf, -ray[1], &rng);
-                batch_val += min(sanitize3(d_eval.e_direct + d_eval.l_spec_direct), vec3f(12.0));
-            } else if (pass_mode == 4) {
-                let d_eval = evalDirectNEE(surf, -ray[1], &rng);
-                batch_val += vec3f(d_eval.vis_ratio);
-            } else if (pass_mode == 5) {
-                // Pre-albedo indirect irradiance: unit primary diffuse throughput (never divides by albedo!)
-                let rem_b = max(1u, select(1u, max_bounces - 1u, max_bounces > 1u));
-                var b_dir = sampleCosHemi(surf.n, pcg(&rng), pcg(&rng));
-                var b_tp = vec3f(1.0);
-                if (surf.pbr.metal > 0.5) {
-                    let cosV = clamp(dot(-ray[1], surf.n), 0.0, 1.0);
-                    let f0_v = mix(vec3f(0.04), surf.pbr.color, surf.pbr.metal);
-                    let hvec = sampleGGX(surf.n, surf.pbr.rough, pcg(&rng), pcg(&rng));
-                    let refl = reflect(ray[1], hvec);
-                    if (dot(refl, surf.n) > 0.0) {
-                        b_dir = safeNorm3(refl);
-                        b_tp = f0_v + (vec3f(1.0) - f0_v) * pow(max(1e-6, 1.0 - cosV), 5.0);
-                    }
-                }
-                batch_val += traceRadiance(surf.pos + surf.n * 0.0015, b_dir, b_tp, rem_b, false, &rng);
-            }
-        }
+        batch_val += traceRadiance(ray[0], ray[1], vec3f(1.0), eff_max_b, true, pass_mode, &rng);
     }
 
     let pix = gid.y * dw + gid.x;
@@ -597,6 +782,7 @@ fn main_stylized(@builtin(global_invocation_id) gid: vec3u) {
     let max_bounces = frame.dimsSppBounces.w;
     let full_w = frame.timeParams.z;
     let full_h = frame.timeParams.w;
+    let r_clamp = radianceClamp();
 
     let gx = gid.x;
     let gy = gid.y + row_offset;
@@ -604,7 +790,8 @@ fn main_stylized(@builtin(global_invocation_id) gid: vec3u) {
     let ray = makeCameraRay(f32(gx) + 0.5, f32(gy) + 0.5, full_w, full_h);
     let orig0 = ray[0];
     let dir0 = ray[1];
-    let hit0 = traceRay(orig0, dir0, 1e20);
+    let tr0 = traceSurfaceRay(orig0, dir0, 1e20);
+    let hit0 = tr0.hit;
 
     if (hit0.tri == 0xffffffffu) {
         if (sample_offset == 0u) {
@@ -619,17 +806,21 @@ fn main_stylized(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
 
-    let surf0 = resolveSurface(orig0, dir0, hit0);
+    let surf0 = tr0.surf;
     let pbr0 = surf0.pbr;
     let l_emit0 = select(pbr0.color * pbr0.emit, pbr0.emit_color, pbr0.emit_has_color > 0.5);
 
     if (sample_offset == 0u) {
-        let oct_n = octEncode(surf0.n);
-        let mat_f = f32((surf0.mat_id % 254u) + 1u) / 255.0;
-        let inst_f = f32(((surf0.inst_id * 73u + 17u) % 254u) + 1u) / 255.0;
         accum[base_idx + 0u] = vec4f(pbr0.color, pbr0.metal);
         accum[base_idx + 4u] = vec4f(l_emit0, hit0.t);
-        accum[base_idx + 5u] = vec4f(oct_n.x, oct_n.y, mat_f, inst_f);
+        if (surf0.ink_enabled) {
+            let oct_n = octEncode(surf0.n_geom);
+            let mat_f = f32((surf0.mat_id % 254u) + 1u) / 255.0;
+            let inst_f = f32(((surf0.inst_id * 73u + 17u) % 254u) + 1u) / 255.0;
+            accum[base_idx + 5u] = vec4f(oct_n.x, oct_n.y, mat_f, inst_f);
+        } else {
+            accum[base_idx + 5u] = vec4f(0.5, 0.5, 0.0, 1.0);
+        }
     }
 
     var sum_ed = vec3f(0.0);
@@ -659,7 +850,7 @@ fn main_stylized(@builtin(global_invocation_id) gid: vec3u) {
                 if (br == 0u) {
                     if (pbr0.trans < 0.85) {
                         sec_dir = sampleCosHemi(surf0.n, pcg(&rng), pcg(&rng));
-                        sec_tp = vec3f(1.0); // Unit primary diffuse throughput -> NEVER divides by albedo!
+                        sec_tp = vec3f(1.0 - pbr0.trans); // Pre-albedo diffuse throughput
                         branch_on = true;
                     }
                 } else if (pbr0.trans > 0.2) {
@@ -690,7 +881,7 @@ fn main_stylized(@builtin(global_invocation_id) gid: vec3u) {
                 }
 
                 if (branch_on) {
-                    let sec_rad = traceRadiance(sec_orig, sec_dir, sec_tp, rem_b, false, &rng);
+                    let sec_rad = traceRadiance(sec_orig, sec_dir, sec_tp, rem_b, false, 0, &rng);
                     if (br == 0u) {
                         sum_ei += sec_rad;
                     } else {
@@ -700,7 +891,7 @@ fn main_stylized(@builtin(global_invocation_id) gid: vec3u) {
             }
         }
 
-        sum_ls += min(sanitize3(ls_sample), vec3f(12.0));
+        sum_ls += min(sanitize3(ls_sample), vec3f(r_clamp));
     }
 
     let p1 = accum[base_idx + 1u];

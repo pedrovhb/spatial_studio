@@ -18,9 +18,10 @@ use studio_geom::sdf::{polygonize_sdf, NoiseKind, SdfNode};
 use studio_geom::subd::{build_subd_loft_cage, mirror_cage, subdivide_catmull_clark, ControlCage};
 use studio_lang::wgsl::hex_to_linear_rgb;
 use studio_lang::{
-    eval_expr, parse_attach_words, parse_expr, parse_fn_decl, parse_let_binding, parse_place_words,
-    parse_program, parse_project_call, parse_rig_stmt, parse_seat_words, parse_span_words,
-    EvalContext, Expr, Project, Statement, Value,
+    eval_expr, eval_expr_with_locals, parse_attach_words, parse_expr, parse_fn_stmt,
+    parse_let_binding, parse_mat_header, parse_place_words, parse_program_with_line_offset,
+    parse_project_call, parse_rig_stmt, parse_scene_header, parse_seat_words, parse_span_words,
+    parse_tuple_target, EvalContext, Expr, Project, Statement, Value,
 };
 
 use crate::material::compile_material_with_inheritance;
@@ -32,8 +33,8 @@ use crate::ports::{
 use crate::query::CameraSpec;
 use crate::rig::{parse_response_ir, parse_rig_block, resolve_rig, RigSpec};
 use crate::{
-    CompiledWorld, ContactKind, ContactLink, EnvMapHdr, InstanceIr, IrError, JointSpec, LightIr,
-    MaterialIr, ResponseIr, Result, SkyIr, TimelineIr, TransformNode, VerifyConfig,
+    AllowRule, CompiledWorld, ContactKind, ContactLink, EnvMapHdr, InstanceIr, IrError, JointSpec,
+    LightIr, MaterialIr, ResponseIr, Result, SkyIr, TimelineIr, TransformNode, VerifyConfig,
 };
 
 /// Optional compilation mode knobs (e.g., fast geometry-only compilation for `spatial-studio check`).
@@ -164,14 +165,18 @@ impl SceneCompiler {
         // 1. Incrementally parse only definitions whose source text changed
         let mut defs: BTreeMap<String, Statement> = BTreeMap::new();
         for (name, src) in &project.sources {
-            let hash = blake3::hash(src.as_bytes()).to_hex().to_string();
+            let base_line = project.start_lines.get(name).copied().unwrap_or(1);
+            let hash = format!(
+                "{base_line}:{}",
+                blake3::hash(src.as_bytes()).to_hex()
+            );
             if let Some((cached_hash, cached_stmt)) = self.ast_cache.get(name) {
                 if cached_hash == &hash {
                     defs.insert(name.clone(), cached_stmt.clone());
                     continue;
                 }
             }
-            let parsed = parse_program(src)?;
+            let parsed = parse_program_with_line_offset(src, base_line)?;
             let top = parsed
                 .into_iter()
                 .next()
@@ -186,6 +191,7 @@ impl SceneCompiler {
 
         // 1.5 Evaluate top-level `const` / `let` constants, `fn` pure helper functions, `verify`, `rig`, and `response`
         let mut base_env = EvalContext::default();
+        base_env.set("t", Value::Num(time as f64));
         let mut globals_hasher = blake3::Hasher::new();
         let mut verify_config: Option<VerifyConfig> = None;
         let mut rig_defs: HashMap<String, RigSpec> = HashMap::new();
@@ -197,16 +203,37 @@ impl SceneCompiler {
                     "const" | "let" => {
                         let (var, rhs) = parse_let_or_assign_rhs(&stmt.words)?;
                         let v = eval_expr(&parse_expr(&rhs)?, &base_env)?;
-                        base_env.set(var, v);
                         globals_hasher.update(project.sources[name].as_bytes());
+                        globals_hasher.update(format!("{v:?}").as_bytes());
+                        if let Some(names) = parse_tuple_target(&var) {
+                            match (names.len(), &v) {
+                                (2, Value::Vec2([a, b])) => {
+                                    base_env.set(names[0].clone(), Value::Num(*a));
+                                    base_env.set(names[1].clone(), Value::Num(*b));
+                                }
+                                (3, Value::Vec3([a, b, c])) => {
+                                    base_env.set(names[0].clone(), Value::Num(*a));
+                                    base_env.set(names[1].clone(), Value::Num(*b));
+                                    base_env.set(names[2].clone(), Value::Num(*c));
+                                }
+                                _ => {
+                                    return Err(IrError::Compile(format!(
+                                        "tuple destructuring '{var}' mismatch for value {v:?}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            base_env.set(var, v);
+                        }
                     }
                     "fn" => {
-                        let (fname, ufn) = parse_fn_decl(&stmt.words)?;
+                        let (fname, ufn) = parse_fn_stmt(stmt)?;
                         base_env.set_fn(fname, ufn);
                         globals_hasher.update(project.sources[name].as_bytes());
                     }
                     "verify" => {
-                        verify_config = Some(parse_verify_block(stmt, &base_env)?);
+                        let cfg = verify_config.get_or_insert_with(VerifyConfig::default);
+                        parse_verify_block_into(cfg, stmt, &base_env)?;
                     }
                     "rig" => {
                         let ruse = parse_rig_stmt(stmt)?;
@@ -309,13 +336,19 @@ impl SceneCompiler {
             }
         }
 
-        // 3. Compile materials (`mat`) with `extends` inheritance, layered weathering & `mat_params` hoisting
+        // 3. Compile concrete (non-parameterized) materials (`mat`) with `extends` inheritance,
+        // layered weathering & `mat_params` hoisting. Parameterized `mat name(params)` templates
+        // are instantiated and memoized deterministically on demand during expansion.
         let mut materials: Vec<MaterialIr> = Vec::new();
         let mut mat_map: HashMap<String, u32> = HashMap::new();
         let mut mat_params: Vec<[f32; 4]> = Vec::new();
         for name in &project.order {
             if let Some(stmt) = defs.get(name) {
                 if stmt.op == "mat" {
+                    let header = parse_mat_header(stmt)?;
+                    if !header.params.is_empty() {
+                        continue;
+                    }
                     let id = materials.len() as u32;
                     let mut mat =
                         compile_material_with_inheritance(id, name, &defs, &tex_map, &base_env)?;
@@ -343,16 +376,23 @@ impl SceneCompiler {
         let mut contact_links: Vec<ContactLink> = Vec::new();
         let mut lights: Vec<LightIr> = Vec::new();
         let mut camera: Option<CameraSpec> = None;
+        let mut cameras: BTreeMap<String, CameraSpec> = BTreeMap::new();
+        let mut handles_by_path: BTreeMap<String, PlacedHandle> = BTreeMap::new();
         let mut sky = SkyIr::default();
         let mut timeline = TimelineIr::default();
         let mut pending_rigs: Vec<RigSpec> = Vec::new();
         let mut explicit_sun_authored = false;
         let mut rig_warnings: Vec<String> = Vec::new();
+        let mut auto_ignore_within: Vec<String> = Vec::new();
 
         let target_stmt = defs[screen].clone();
         if target_stmt.op == "mat" {
             sky.studio_ibl = true;
-            let mat_id = mat_map[screen];
+            let &mat_id = mat_map.get(screen).ok_or_else(|| {
+                IrError::Compile(format!(
+                    "cannot preview parameterized material template '{screen}' directly; instantiate it inside a scene"
+                ))
+            })?;
             let sphere = self.get_or_build_mesh("preview_mat_sphere", &mut stats, || {
                 make_ball(0.25, 0.25, 0.25, 48)
             })?;
@@ -365,6 +405,10 @@ impl SceneCompiler {
                 material_id: mat_id,
                 path: "preview:1".into(),
                 include_in_bounds: true,
+                include_in_verify: true,
+                allow_floating: false,
+                def_instance: None,
+                ink_enabled: true,
                 node_id: 0,
             });
         } else if target_stmt.op == "tex" || target_stmt.op == "image" {
@@ -393,6 +437,10 @@ impl SceneCompiler {
                 material_id: mat_id,
                 path: "tex_quad:1".into(),
                 include_in_bounds: true,
+                include_in_verify: true,
+                allow_floating: false,
+                def_instance: None,
+                ink_enabled: true,
                 node_id: 0,
             });
         } else {
@@ -411,8 +459,10 @@ impl SceneCompiler {
             let mut state = ExpandState {
                 compiler: self,
                 defs: &defs,
+                base_env: &base_env,
                 materials: &mut materials,
                 mat_map: &mut mat_map,
+                mat_params: &mut mat_params,
                 tex_map: &tex_map,
                 textures: &textures,
                 meshes: &mut meshes,
@@ -421,34 +471,71 @@ impl SceneCompiler {
                 nodes: &mut nodes,
                 contact_links: &mut contact_links,
                 verify_config: &mut verify_config,
+                auto_ignore_within: &mut auto_ignore_within,
                 lights: &mut lights,
                 camera: &mut camera,
+                cameras: &mut cameras,
+                handles_by_path: &mut handles_by_path,
                 sky: &mut sky,
                 response: &mut response,
                 rig_defs: &rig_defs,
                 pending_rigs: &mut pending_rigs,
+                rig_warnings: &mut rig_warnings,
                 explicit_sun_authored: &mut explicit_sun_authored,
                 timeline: &mut timeline,
                 stats: &mut stats,
                 stack: Vec::new(),
                 work: 0,
-                include_in_bounds: true,
+                scope_flags: ScopeFlags::default(),
+                current_def_instance: None,
                 skip_ao_bake: options.skip_ao_bake,
                 current_node: 0,
                 active_joint_delta: Mat4::IDENTITY,
                 active_joint_node: None,
                 paint_stack: Vec::new(),
                 target_bvh_cache: HashMap::new(),
+                scope_inst_starts: vec![0],
             };
             let mut root_scope = SpatialScope::default();
-            state.expand_def(
-                screen,
-                &BTreeMap::new(),
-                Mat4::IDENTITY,
-                "",
-                &env,
-                &mut root_scope,
-            )?;
+            if target_stmt.op == "scene" {
+                let chain = resolve_scene_chain(screen, &defs)?;
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for (sname, sstmt) in chain {
+                    let prev_rig_count = state.pending_rigs.len();
+                    state.stack.push(sname.clone());
+                    state.scope_inst_starts.push(state.instances.len());
+                    let body = sstmt.block_stmts()?.to_vec();
+                    let res = state.run_block(
+                        &body,
+                        &mut env,
+                        &mut root_scope,
+                        Mat4::IDENTITY,
+                        "",
+                        &mut counts,
+                    );
+                    state.scope_inst_starts.pop();
+                    state.stack.pop();
+                    res?;
+                    // If a child scene authored its own `rig`, override inherited parent rigs cleanly.
+                    if state.pending_rigs.len() > prev_rig_count && prev_rig_count > 0 {
+                        state.pending_rigs.drain(0..prev_rig_count);
+                    }
+                }
+            } else {
+                state.expand_def(
+                    screen,
+                    &BTreeMap::new(),
+                    Mat4::IDENTITY,
+                    "",
+                    &env,
+                    &mut root_scope,
+                )?;
+            }
+        }
+
+        if !auto_ignore_within.is_empty() {
+            let cfg = verify_config.get_or_insert_with(VerifyConfig::default);
+            cfg.ignore_within_globs.extend(auto_ignore_within);
         }
 
         if instances.is_empty() {
@@ -542,11 +629,13 @@ impl SceneCompiler {
             verify_config,
             lights,
             camera,
+            cameras,
             sky,
             response,
             rig_warnings,
             timeline,
             bounds,
+            all_bounds,
             triangle_count: tri_count,
             stats,
             ir_hash,
@@ -601,6 +690,48 @@ fn register_mesh(
     id
 }
 
+/// Resolve transitive `scene <child> extends <parent>` inheritance chain `[root, ..., leaf]`
+/// with cycle and depth validation.
+fn resolve_scene_chain<'a>(
+    name: &str,
+    defs: &'a BTreeMap<String, Statement>,
+) -> Result<Vec<(String, &'a Statement)>> {
+    const MAX_SCENE_EXTENDS_DEPTH: usize = 8;
+    let mut chain = Vec::new();
+    let mut visited = Vec::new();
+    let mut cur = name.to_string();
+    loop {
+        if visited.contains(&cur) {
+            return Err(IrError::Compile(format!(
+                "cyclic 'scene extends' inheritance detected involving '{cur}'"
+            )));
+        }
+        if visited.len() > MAX_SCENE_EXTENDS_DEPTH {
+            return Err(IrError::Compile(format!(
+                "scene inheritance depth exceeds max {MAX_SCENE_EXTENDS_DEPTH} at '{cur}'"
+            )));
+        }
+        let stmt = defs.get(&cur).ok_or_else(|| {
+            IrError::Compile(format!("scene '{name}': unknown parent scene '{cur}'"))
+        })?;
+        if stmt.op != "scene" {
+            return Err(IrError::Compile(format!(
+                "scene '{name}': parent '{cur}' is not a scene"
+            )));
+        }
+        visited.push(cur.clone());
+        let header = parse_scene_header(stmt)?;
+        chain.push((cur, stmt));
+        if let Some(parent) = header.parent {
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
 fn collect_geom_texture_names(defs: &BTreeMap<String, Statement>, screen: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     // If the target screen itself is a tex/image preview, keep it
@@ -645,28 +776,117 @@ fn collect_geom_texture_names(defs: &BTreeMap<String, Statement>, screen: &str) 
     out
 }
 
-fn parse_verify_block(stmt: &Statement, env: &EvalContext) -> Result<VerifyConfig> {
-    let mut cfg = VerifyConfig::default();
+fn parse_verify_block_into(
+    cfg: &mut VerifyConfig,
+    stmt: &Statement,
+    env: &EvalContext,
+) -> Result<()> {
     let (_, opts) = stmt.split_fields();
     for (k, v) in opts {
-        apply_verify_kv(&mut cfg, k, v, env)?;
+        apply_verify_kv(cfg, k, v, env)?;
     }
     if let Some(ref block) = stmt.block {
         for s in &block.statements {
-            let raw_k = s.op.trim_end_matches(':');
-            let (k, val_str) = if let Some((k0, v0)) = split_inline_assign(raw_k) {
+            let op = s.op.trim_end_matches(':');
+            match op {
+                "allow" | "allow_overlap" => {
+                    parse_verify_allow_rule(cfg, &s.words, env)?;
+                    continue;
+                }
+                "ignore" => {
+                    if !s.words.is_empty() {
+                        let g = strip_quotes(&s.words.join(" "))
+                            .trim_end_matches(',')
+                            .trim()
+                            .to_string();
+                        if !g.is_empty() {
+                            cfg.ignore_globs.push(g);
+                        }
+                    }
+                    continue;
+                }
+                "ignore_within" => {
+                    if !s.words.is_empty() {
+                        let g = strip_quotes(&s.words.join(" "))
+                            .trim_end_matches(',')
+                            .trim()
+                            .to_string();
+                        if !g.is_empty() {
+                            cfg.ignore_within_globs.push(g);
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let (k, val_str) = if let Some((k0, v0)) = split_inline_assign(op) {
                 (k0.trim_end_matches(':'), v0.trim_end_matches(',').to_string())
             } else if s.words.first().map(|w| w.as_str()) == Some("=") && s.words.len() >= 2 {
-                (raw_k, s.words[1..].join(" ").trim_end_matches(',').to_string())
+                (op, s.words[1..].join(" ").trim_end_matches(',').to_string())
             } else if !s.words.is_empty() {
-                (raw_k, s.words.join(" ").trim_end_matches(',').to_string())
+                (op, s.words.join(" ").trim_end_matches(',').to_string())
             } else {
                 continue;
             };
-            apply_verify_kv(&mut cfg, k, &val_str, env)?;
+            apply_verify_kv(cfg, k, &val_str, env)?;
         }
     }
-    Ok(cfg)
+    Ok(())
+}
+
+fn parse_verify_allow_rule(
+    cfg: &mut VerifyConfig,
+    words: &[String],
+    env: &EvalContext,
+) -> Result<()> {
+    // Supports:
+    // - `allow <globA> <-> <globB> [max_mm=N]`
+    // - `allow "<globA>" in "<globB>" [max_mm=N]`
+    // - `allow_overlap <globA> <globB> [max_mm=N]`
+    let mut pos: Vec<String> = Vec::new();
+    let mut max_mm: Option<f32> = None;
+    for raw in words {
+        let w = raw.trim().trim_end_matches(',');
+        if w.is_empty() || w == "<->" || w == "in" || w == "with" {
+            continue;
+        }
+        if let Some((k, v)) = split_inline_assign(w) {
+            if k == "max_mm" {
+                max_mm = Some(eval_num(v, env)?.max(0.0));
+                continue;
+            } else if k == "max" || k == "max_m" {
+                max_mm = Some(eval_num(v, env)?.max(0.0) * 1000.0);
+                continue;
+            }
+        }
+        if let Some(idx) = w.find("<->") {
+            let a = strip_quotes(&w[..idx]).trim();
+            let b = strip_quotes(&w[idx + 3..]).trim();
+            if !a.is_empty() {
+                pos.push(a.to_string());
+            }
+            if !b.is_empty() {
+                pos.push(b.to_string());
+            }
+            continue;
+        }
+        let cleaned = strip_quotes(w).trim();
+        if !cleaned.is_empty() {
+            pos.push(cleaned.to_string());
+        }
+    }
+    if pos.len() < 2 {
+        return Err(IrError::Compile(format!(
+            "verify allow rule expects two path globs (e.g. `allow \"a/*\" <-> \"b/*\" [max_mm=5]`), got: {}",
+            words.join(" ")
+        )));
+    }
+    cfg.allow_rules.push(AllowRule {
+        glob_a: pos[0].clone(),
+        glob_b: pos[1].clone(),
+        max_mm,
+    });
+    Ok(())
 }
 
 fn apply_verify_kv(cfg: &mut VerifyConfig, key: &str, val: &str, env: &EvalContext) -> Result<()> {
@@ -717,6 +937,71 @@ fn parse_let_or_assign_rhs(words: &[String]) -> Result<(String, String)> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScopeFlags {
+    include_in_bounds: bool,
+    include_in_verify: bool,
+    allow_floating: bool,
+    ink_enabled: bool,
+}
+
+impl Default for ScopeFlags {
+    fn default() -> Self {
+        Self {
+            include_in_bounds: true,
+            include_in_verify: true,
+            allow_floating: false,
+            ink_enabled: true,
+        }
+    }
+}
+
+fn resolve_scope_flags(
+    base: ScopeFlags,
+    opts: &[(&str, &str)],
+    env: &EvalContext,
+    scope: &SpatialScope,
+) -> Result<(ScopeFlags, bool)> {
+    let mut flags = base;
+    let mut overlap_ok = false;
+    // `bounds=0|1` is backward-compatible shorthand setting both `frame` and `verify`
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "bounds") {
+        let b = eval_num_scoped(v, env, scope)? != 0.0;
+        flags.include_in_bounds = b;
+        flags.include_in_verify = b;
+    }
+    // Orthogonal overrides `frame=0|1` and `verify=0|1` take precedence over `bounds`
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "frame") {
+        flags.include_in_bounds = eval_num_scoped(v, env, scope)? != 0.0;
+    }
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "verify") {
+        flags.include_in_verify = eval_num_scoped(v, env, scope)? != 0.0;
+    }
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "floating") {
+        let low = strip_quotes(v).trim().to_ascii_lowercase();
+        flags.allow_floating = match low.as_str() {
+            "ok" | "allow" | "true" | "yes" | "on" => true,
+            "no" | "false" | "off" => false,
+            _ => eval_num_scoped(v, env, scope)? != 0.0,
+        };
+    }
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "ink") {
+        let low = strip_quotes(v).trim().to_ascii_lowercase();
+        flags.ink_enabled = match low.as_str() {
+            "off" | "false" | "no" | "none" => false,
+            "on" | "true" | "yes" => true,
+            _ => eval_num_scoped(v, env, scope)? != 0.0,
+        };
+    }
+    if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "overlap") {
+        let low = strip_quotes(v).trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "ok" | "allow" | "ignore" | "true" | "1") {
+            overlap_ok = true;
+        }
+    }
+    Ok((flags, overlap_ok))
+}
+
 #[derive(Debug, Clone)]
 struct PartInst {
     mesh: Arc<Mesh>,
@@ -724,6 +1009,9 @@ struct PartInst {
     material_id: u32,
     rel_path: String,
     include_in_bounds: bool,
+    include_in_verify: bool,
+    allow_floating: bool,
+    ink_enabled: bool,
     local_node_id: usize,
 }
 
@@ -731,22 +1019,153 @@ struct PartInst {
 struct PartValue {
     name: String,
     instances: Vec<PartInst>,
+    lights: Vec<LightIr>,
     nodes: Vec<TransformNode>,
     contact_links: Vec<ContactLink>,
     bounds: Aabb,
     ports: BTreeMap<String, PortFrame>,
 }
 
+/// Discrete Rotation Minimizing Frame (RMF) centerline curve attached to `span` handles.
+#[derive(Debug, Clone)]
+struct CurveData {
+    points: Vec<Vec3>,
+    tangents: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    bitangents: Vec<Vec3>,
+}
+
+impl CurveData {
+    fn from_points(points: Vec<Vec3>, up_hint: Option<Vec3>) -> Self {
+        let n = points.len();
+        if n == 0 {
+            return Self {
+                points: vec![Vec3::ZERO, Vec3::X],
+                tangents: vec![Vec3::X, Vec3::X],
+                normals: vec![Vec3::Y, Vec3::Y],
+                bitangents: vec![Vec3::NEG_Z, Vec3::NEG_Z],
+            };
+        }
+        if n == 1 {
+            let p = points[0];
+            return Self {
+                points: vec![p, p],
+                tangents: vec![Vec3::X, Vec3::X],
+                normals: vec![Vec3::Y, Vec3::Y],
+                bitangents: vec![Vec3::NEG_Z, Vec3::NEG_Z],
+            };
+        }
+        let mut tangents = Vec::with_capacity(n);
+        for i in 0..n {
+            let d = if i == 0 {
+                points[1] - points[0]
+            } else if i + 1 == n {
+                points[n - 1] - points[n - 2]
+            } else {
+                points[i + 1] - points[i - 1]
+            };
+            let t = if d.length_squared() > 1e-12 {
+                d.normalize()
+            } else if i > 0 {
+                tangents[i - 1]
+            } else {
+                Vec3::X
+            };
+            tangents.push(t);
+        }
+        let t0 = tangents[0];
+        let hint = up_hint.unwrap_or(Vec3::Y);
+        let mut n0 = hint - t0 * hint.dot(t0);
+        if n0.length_squared() < 1e-8 {
+            let alt = if t0.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            n0 = alt - t0 * alt.dot(t0);
+        }
+        let n0 = n0.normalize_or_zero();
+        let mut normals = Vec::with_capacity(n);
+        normals.push(n0);
+        for i in 0..(n - 1) {
+            let v1 = points[i + 1] - points[i];
+            let c1 = v1.length_squared();
+            let mut n_next = if c1 > 1e-12 {
+                let n_l = normals[i] - (2.0 / c1) * v1.dot(normals[i]) * v1;
+                let t_l = tangents[i] - (2.0 / c1) * v1.dot(tangents[i]) * v1;
+                let v2 = tangents[i + 1] - t_l;
+                let c2 = v2.length_squared();
+                if c2 > 1e-12 {
+                    n_l - (2.0 / c2) * v2.dot(n_l) * v2
+                } else {
+                    n_l
+                }
+            } else {
+                normals[i]
+            };
+            let ti = tangents[i + 1];
+            n_next = n_next - ti * n_next.dot(ti);
+            if n_next.length_squared() < 1e-8 {
+                let alt = if ti.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                n_next = alt - ti * alt.dot(ti);
+            }
+            normals.push(n_next.normalize_or_zero());
+        }
+        let mut bitangents = Vec::with_capacity(n);
+        for i in 0..n {
+            // PortFrame convention: t x b = n  =>  b = n x t
+            bitangents.push(normals[i].cross(tangents[i]).normalize_or_zero());
+        }
+        Self {
+            points,
+            tangents,
+            normals,
+            bitangents,
+        }
+    }
+
+    fn sample_point(&self, u: f32) -> Vec3 {
+        let u = u.clamp(0.0, 1.0);
+        let segs = (self.points.len().saturating_sub(1)).max(1);
+        let s = u * segs as f32;
+        let idx = (s.floor() as usize).min(segs - 1);
+        let frac = (s - idx as f32).clamp(0.0, 1.0);
+        self.points[idx].lerp(self.points[idx + 1], frac)
+    }
+
+    fn sample_frame(&self, u: f32, source_node: Option<usize>) -> PortFrame {
+        let u = u.clamp(0.0, 1.0);
+        let segs = (self.points.len().saturating_sub(1)).max(1);
+        let s = u * segs as f32;
+        let idx = (s.floor() as usize).min(segs - 1);
+        let frac = (s - idx as f32).clamp(0.0, 1.0);
+        let p = self.points[idx].lerp(self.points[idx + 1], frac);
+        let mut t = self.tangents[idx].lerp(self.tangents[idx + 1], frac);
+        if t.length_squared() < 1e-10 {
+            t = self.tangents[idx];
+        } else {
+            t = t.normalize();
+        }
+        let mut n = self.normals[idx].lerp(self.normals[idx + 1], frac);
+        n = n - t * n.dot(t);
+        if n.length_squared() < 1e-10 {
+            let alt = if t.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            n = (alt - t * alt.dot(t)).normalize_or_zero();
+        } else {
+            n = n.normalize();
+        }
+        let mut pf = PortFrame::from_origin_normal_tangent(p, n, Some(t), PortSnapKind::Analytic);
+        pf.source_node = source_node;
+        pf
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PlacedHandle {
     name: String,
-    #[allow(dead_code)]
     path: String,
     node_id: usize,
     world_xform: Mat4,
     bounds: Aabb,
     instance_indices: Vec<usize>,
     ports: BTreeMap<String, PortFrame>,
+    curve: Option<CurveData>,
 }
 
 #[derive(Debug, Clone)]
@@ -765,15 +1184,19 @@ enum PaintLayer {
 struct SpatialScope {
     parts: BTreeMap<String, PartValue>,
     handles: BTreeMap<String, PlacedHandle>,
+    handle_lists: BTreeMap<String, Vec<PlacedHandle>>,
     frames: BTreeMap<String, FrameBinding>,
     declared_ports: BTreeMap<String, PortFrame>,
+    last_emitted_handle: Option<PlacedHandle>,
 }
 
 struct ExpandState<'a> {
     compiler: &'a mut SceneCompiler,
     defs: &'a BTreeMap<String, Statement>,
+    base_env: &'a EvalContext,
     materials: &'a mut Vec<MaterialIr>,
     mat_map: &'a mut HashMap<String, u32>,
+    mat_params: &'a mut Vec<[f32; 4]>,
     tex_map: &'a HashMap<String, u32>,
     textures: &'a [Arc<Texture2d>],
     meshes: &'a mut Vec<Arc<Mesh>>,
@@ -782,24 +1205,30 @@ struct ExpandState<'a> {
     nodes: &'a mut Vec<TransformNode>,
     contact_links: &'a mut Vec<ContactLink>,
     verify_config: &'a mut Option<VerifyConfig>,
+    auto_ignore_within: &'a mut Vec<String>,
     lights: &'a mut Vec<LightIr>,
     camera: &'a mut Option<CameraSpec>,
+    cameras: &'a mut BTreeMap<String, CameraSpec>,
+    handles_by_path: &'a mut BTreeMap<String, PlacedHandle>,
     sky: &'a mut SkyIr,
     response: &'a mut ResponseIr,
     rig_defs: &'a HashMap<String, RigSpec>,
     pending_rigs: &'a mut Vec<RigSpec>,
+    rig_warnings: &'a mut Vec<String>,
     explicit_sun_authored: &'a mut bool,
     timeline: &'a mut TimelineIr,
     stats: &'a mut CompileStats,
     stack: Vec<String>,
     work: usize,
-    include_in_bounds: bool,
+    scope_flags: ScopeFlags,
+    current_def_instance: Option<String>,
     skip_ao_bake: bool,
     current_node: usize,
     active_joint_delta: Mat4,
     active_joint_node: Option<usize>,
     paint_stack: Vec<PaintLayer>,
     target_bvh_cache: HashMap<(String, usize), Bvh>,
+    scope_inst_starts: Vec<usize>,
 }
 
 fn is_shape_op(op: &str) -> bool {
@@ -867,6 +1296,67 @@ fn parse_def_call_or_header(tok: &str) -> (String, Vec<(String, String)>) {
     (s.to_string(), Vec::new())
 }
 
+fn path_segments_match(full_path: &str, query: &str) -> bool {
+    let q = query.trim().trim_matches('/');
+    if q.is_empty() {
+        return false;
+    }
+    let f = full_path.trim().trim_matches('/');
+    if f == q {
+        return true;
+    }
+    let q_segs: Vec<&str> = q.split('/').filter(|s| !s.is_empty()).collect();
+    let f_segs: Vec<&str> = f.split('/').filter(|s| !s.is_empty()).collect();
+    if f_segs.len() != q_segs.len() {
+        return false;
+    }
+    for (qs, fs) in q_segs.iter().zip(f_segs.iter()) {
+        if *qs == "*" {
+            continue;
+        }
+        if qs.contains(':') {
+            if qs != fs {
+                return false;
+            }
+        } else {
+            let base = fs.split(':').next().unwrap_or(fs);
+            if base != *qs {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn path_segments_prefix_match(full_path: &str, query: &str) -> bool {
+    let q = query.trim().trim_matches('/');
+    if q.is_empty() {
+        return false;
+    }
+    let f = full_path.trim().trim_matches('/');
+    let q_segs: Vec<&str> = q.split('/').filter(|s| !s.is_empty()).collect();
+    let f_segs: Vec<&str> = f.split('/').filter(|s| !s.is_empty()).collect();
+    if f_segs.len() < q_segs.len() {
+        return false;
+    }
+    for (qs, fs) in q_segs.iter().zip(f_segs.iter()) {
+        if *qs == "*" {
+            continue;
+        }
+        if qs.contains(':') {
+            if qs != fs {
+                return false;
+            }
+        } else {
+            let base = fs.split(':').next().unwrap_or(fs);
+            if base != *qs {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl<'a> ExpandState<'a> {
     fn spend(&mut self, amount: usize) -> Result<()> {
         self.work += amount;
@@ -876,6 +1366,126 @@ impl<'a> ExpandState<'a> {
             ));
         }
         Ok(())
+    }
+
+    fn register_handle(&mut self, h: &PlacedHandle) {
+        if !h.path.is_empty() {
+            self.handles_by_path.insert(h.path.clone(), h.clone());
+        }
+    }
+
+    fn find_handle_by_path(&self, query: &str) -> Option<PlacedHandle> {
+        let q = query.trim().trim_matches('/');
+        if let Some(h) = self.handles_by_path.get(q) {
+            return Some(h.clone());
+        }
+        if let Some((_, h)) = self
+            .handles_by_path
+            .iter()
+            .rev()
+            .find(|(p, _)| path_segments_match(p, q))
+        {
+            return Some(h.clone());
+        }
+        // Fallback: synthesize handle from emitted instances matching path prefix
+        let mut indices = Vec::new();
+        let mut bounds = Aabb::empty();
+        let mut first_node = 0usize;
+        let mut first_mat = Mat4::IDENTITY;
+        for (idx, inst) in self.instances.iter().enumerate() {
+            if path_segments_match(&inst.path, q) || path_segments_prefix_match(&inst.path, q) {
+                if indices.is_empty() {
+                    first_node = inst.node_id;
+                    first_mat = inst.matrix;
+                }
+                bounds.expand_aabb(inst.world_bounds);
+                indices.push(idx);
+            }
+        }
+        if indices.is_empty() || !bounds.is_valid() {
+            return None;
+        }
+        let mut ports = canonical_ports_for_aabb(bounds);
+        for pf in ports.values_mut() {
+            pf.source_node = Some(first_node);
+        }
+        Some(PlacedHandle {
+            name: q.rsplit('/').next().unwrap_or(q).to_string(),
+            path: q.to_string(),
+            node_id: first_node,
+            world_xform: first_mat,
+            bounds,
+            instance_indices: indices,
+            ports,
+            curve: None,
+        })
+    }
+
+    fn resolve_handle_expr(
+        &self,
+        expr: &Expr,
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<PlacedHandle> {
+        match expr {
+            Expr::Ident(name) => scope.handles.get(name.as_str()).cloned().ok_or_else(|| {
+                IrError::Compile(format!("unknown handle '{name}'"))
+            }),
+            Expr::Index(base, idx_expr) => {
+                if let Expr::Ident(list_name) = base.as_ref() {
+                    let list = scope.handle_lists.get(list_name.as_str()).ok_or_else(|| {
+                        IrError::Compile(format!("unknown handle list '{list_name}'"))
+                    })?;
+                    let idx_rew = rewrite_spatial_expr_full(
+                        (**idx_expr).clone(),
+                        env,
+                        scope,
+                        Some(self),
+                    );
+                    let raw_idx = eval_expr(&idx_rew, env)?.as_num()?.round() as isize;
+                    if raw_idx < 0 || (raw_idx as usize) >= list.len() {
+                        return Err(IrError::Compile(format!(
+                            "handle list '{list_name}' index {raw_idx} out of bounds (len={})",
+                            list.len()
+                        )));
+                    }
+                    Ok(list[raw_idx as usize].clone())
+                } else {
+                    Err(IrError::Compile(
+                        "indexing '[...]' is only supported on handle lists or indexed ports".into(),
+                    ))
+                }
+            }
+            Expr::Call(fname, args) if fname == "port" && args.len() == 1 => {
+                let arg_rew =
+                    rewrite_spatial_expr_full(args[0].clone(), env, scope, Some(self));
+                let path_val = eval_expr(&arg_rew, env)?;
+                let path_s = path_val.as_str()?;
+                self.find_handle_by_path(path_s).ok_or_else(|| {
+                    IrError::Compile(format!("port(\"{path_s}\"): no emitted instance matched path"))
+                })
+            }
+            _ => Err(IrError::Compile(
+                "expression does not resolve to a placed handle".into(),
+            )),
+        }
+    }
+
+    fn resolve_port_decl_name(
+        &self,
+        raw: &str,
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<String> {
+        if let Some(lb) = raw.find('[') {
+            if raw.ends_with(']') && lb > 0 {
+                let base = &raw[..lb];
+                let idx_s = &raw[lb + 1..raw.len() - 1];
+                let idx = self.eval_scoped_num(idx_s, env, scope)?.round() as i64;
+                return Ok(format!("{base}[{idx}]"));
+            }
+        }
+        Ok(raw.to_string())
     }
 
     fn apply_paint_stack(&self, mut mat_id: u32) -> u32 {
@@ -932,8 +1542,18 @@ impl<'a> ExpandState<'a> {
             return;
         }
         // Keep link registration bounded for very large assemblies while covering all touching pairs
-        for &a in a_list.iter().take(64) {
-            for &b in b_list.iter().take(64) {
+        // (allow up to 2048 links per call so single spans targeting large handles don't drop links).
+        let (take_a, take_b) = if a_list.len().saturating_mul(b_list.len()) <= 2048 {
+            (a_list.len(), b_list.len())
+        } else if a_list.len() <= 16 {
+            (a_list.len(), (2048 / a_list.len().max(1)).min(b_list.len()))
+        } else if b_list.len() <= 16 {
+            ((2048 / b_list.len().max(1)).min(a_list.len()), b_list.len())
+        } else {
+            (64, 64)
+        };
+        for &a in a_list.iter().take(take_a) {
+            for &b in b_list.iter().take(take_b) {
                 if a != b {
                     self.contact_links.push(ContactLink {
                         inst_a: a,
@@ -947,7 +1567,199 @@ impl<'a> ExpandState<'a> {
 
     fn eval_scoped_value(&self, expr_str: &str, env: &EvalContext, scope: &SpatialScope) -> Result<Value> {
         let parsed = parse_expr(expr_str)?;
-        let rewritten = rewrite_spatial_expr(parsed, scope);
+        let rewritten = rewrite_spatial_expr_full(parsed, env, scope, Some(self));
+        Ok(eval_expr(&rewritten, env)?)
+    }
+
+    fn instantiate_param_mat(
+        &mut self,
+        mat_name: &str,
+        args: &[Expr],
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<String> {
+        let stmt = self
+            .defs
+            .get(mat_name)
+            .ok_or_else(|| IrError::Compile(format!("unknown material template '{mat_name}'")))?;
+        let header = parse_mat_header(stmt)?;
+        let mut bound: BTreeMap<String, Value> = BTreeMap::new();
+        let mut pos_idx = 0usize;
+        for a in args {
+            match a {
+                Expr::KwArg(k, v_expr) => {
+                    if !header.params.iter().any(|p| p.name == *k) {
+                        return Err(IrError::Compile(format!(
+                            "mat '{mat_name}': unknown parameter '{k}'"
+                        )));
+                    }
+                    let v_rew = self.resolve_mat_calls_in_expr((**v_expr).clone(), env, scope)?;
+                    let v_rew = rewrite_spatial_expr_full(v_rew, env, scope, Some(self));
+                    let val = eval_expr(&v_rew, env)?;
+                    bound.insert(k.clone(), val);
+                }
+                other => {
+                    let param = header.params.get(pos_idx).ok_or_else(|| {
+                        IrError::Compile(format!(
+                            "mat '{mat_name}': too many positional arguments (expected at most {})",
+                            header.params.len()
+                        ))
+                    })?;
+                    let v_rew = self.resolve_mat_calls_in_expr(other.clone(), env, scope)?;
+                    let v_rew = rewrite_spatial_expr_full(v_rew, env, scope, Some(self));
+                    let val = eval_expr(&v_rew, env)?;
+                    bound.insert(param.name.clone(), val);
+                    pos_idx += 1;
+                }
+            }
+        }
+        let mut mat_env = self.base_env.clone();
+        let mut key_hasher = blake3::Hasher::new();
+        key_hasher.update(mat_name.as_bytes());
+        key_hasher.update(b"|");
+        for param in &header.params {
+            let val = if let Some(v) = bound.get(&param.name) {
+                v.clone()
+            } else if let Some(ref def_s) = param.default {
+                eval_expr(&parse_expr(def_s)?, &mat_env)?
+            } else {
+                return Err(IrError::Compile(format!(
+                    "mat '{mat_name}': missing required parameter '{}'",
+                    param.name
+                )));
+            };
+            key_hasher.update(param.name.as_bytes());
+            key_hasher.update(b"=");
+            match &val {
+                Value::Num(n) => {
+                    let cn = if *n == 0.0 { 0.0f64 } else { *n };
+                    key_hasher.update(b"N");
+                    key_hasher.update(&cn.to_bits().to_le_bytes());
+                }
+                Value::Str(s) => {
+                    key_hasher.update(b"S");
+                    key_hasher.update(s.as_bytes());
+                }
+                Value::Vec2(v) => {
+                    key_hasher.update(b"2");
+                    for c in v {
+                        let cn = if *c == 0.0 { 0.0f64 } else { *c };
+                        key_hasher.update(&cn.to_bits().to_le_bytes());
+                    }
+                }
+                Value::Vec3(v) => {
+                    key_hasher.update(b"3");
+                    for c in v {
+                        let cn = if *c == 0.0 { 0.0f64 } else { *c };
+                        key_hasher.update(&cn.to_bits().to_le_bytes());
+                    }
+                }
+            }
+            key_hasher.update(b";");
+            mat_env.set(param.name.clone(), val);
+        }
+        let hash_hex = key_hasher.finalize().to_hex().to_string();
+        let key = format!("__matinst_{mat_name}_{}", &hash_hex[..16]);
+        if !self.mat_map.contains_key(&key) {
+            let id = self.materials.len() as u32;
+            let mut mat =
+                compile_material_with_inheritance(id, mat_name, self.defs, self.tex_map, &mat_env)?;
+            mat.name = key.clone();
+            mat.param_offset = self.mat_params.len() as u32;
+            self.mat_params.extend_from_slice(&mat.param_slots);
+            self.mat_map.insert(key.clone(), id);
+            self.materials.push(mat);
+        }
+        Ok(key)
+    }
+
+    fn resolve_mat_calls_in_expr(
+        &mut self,
+        expr: Expr,
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<Expr> {
+        match expr {
+            Expr::Call(name, args) => {
+                // Fast-path `pick(idx, opt0, opt1, ...)` so only the chosen parameterized material is instantiated!
+                if name == "pick" && args.len() >= 2 {
+                    let idx_rew = self.resolve_mat_calls_in_expr(args[0].clone(), env, scope)?;
+                    let idx_rew = rewrite_spatial_expr_full(idx_rew, env, scope, Some(self));
+                    if let Ok(idx_val) = eval_expr(&idx_rew, env) {
+                        if let Ok(idx_num) = idx_val.as_num() {
+                            let n = (args.len() - 1) as isize;
+                            let k = (idx_num.round() as isize).rem_euclid(n) as usize;
+                            return self.resolve_mat_calls_in_expr(args[1 + k].clone(), env, scope);
+                        }
+                    }
+                }
+                // Check if `name` is a parameterized `mat` template
+                if let Some(stmt) = self.defs.get(&name) {
+                    if stmt.op == "mat" {
+                        let header = parse_mat_header(stmt)?;
+                        if !header.params.is_empty() {
+                            let key = self.instantiate_param_mat(&name, &args, env, scope)?;
+                            return Ok(Expr::Str(key));
+                        }
+                    }
+                }
+                let mut new_args = Vec::with_capacity(args.len());
+                for a in args {
+                    new_args.push(self.resolve_mat_calls_in_expr(a, env, scope)?);
+                }
+                Ok(Expr::Call(name, new_args))
+            }
+            Expr::Tuple2(a, b) => Ok(Expr::Tuple2(
+                Box::new(self.resolve_mat_calls_in_expr(*a, env, scope)?),
+                Box::new(self.resolve_mat_calls_in_expr(*b, env, scope)?),
+            )),
+            Expr::Tuple3(a, b, c) => Ok(Expr::Tuple3(
+                Box::new(self.resolve_mat_calls_in_expr(*a, env, scope)?),
+                Box::new(self.resolve_mat_calls_in_expr(*b, env, scope)?),
+                Box::new(self.resolve_mat_calls_in_expr(*c, env, scope)?),
+            )),
+            Expr::Field(b, f) => Ok(Expr::Field(
+                Box::new(self.resolve_mat_calls_in_expr(*b, env, scope)?),
+                f,
+            )),
+            Expr::Index(b, i) => Ok(Expr::Index(
+                Box::new(self.resolve_mat_calls_in_expr(*b, env, scope)?),
+                Box::new(self.resolve_mat_calls_in_expr(*i, env, scope)?),
+            )),
+            Expr::MethodCall(b, m, args) => {
+                let b2 = Box::new(self.resolve_mat_calls_in_expr(*b, env, scope)?);
+                let mut a2 = Vec::with_capacity(args.len());
+                for a in args {
+                    a2.push(self.resolve_mat_calls_in_expr(a, env, scope)?);
+                }
+                Ok(Expr::MethodCall(b2, m, a2))
+            }
+            Expr::KwArg(k, v) => Ok(Expr::KwArg(
+                k,
+                Box::new(self.resolve_mat_calls_in_expr(*v, env, scope)?),
+            )),
+            Expr::Unary(op, inner) => Ok(Expr::Unary(
+                op,
+                Box::new(self.resolve_mat_calls_in_expr(*inner, env, scope)?),
+            )),
+            Expr::Binary(op, l, r) => Ok(Expr::Binary(
+                op,
+                Box::new(self.resolve_mat_calls_in_expr(*l, env, scope)?),
+                Box::new(self.resolve_mat_calls_in_expr(*r, env, scope)?),
+            )),
+            other => Ok(other),
+        }
+    }
+
+    fn eval_scoped_value_with_mats(
+        &mut self,
+        expr_str: &str,
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<Value> {
+        let parsed = parse_expr(expr_str)?;
+        let mat_resolved = self.resolve_mat_calls_in_expr(parsed, env, scope)?;
+        let rewritten = rewrite_spatial_expr_full(mat_resolved, env, scope, Some(self));
         Ok(eval_expr(&rewritten, env)?)
     }
 
@@ -973,8 +1785,13 @@ impl<'a> ExpandState<'a> {
         Ok(Vec3::new(arr[0] as f32, arr[1] as f32, arr[2] as f32))
     }
 
-    fn resolve_mat(&mut self, token: &str, env: &EvalContext) -> Result<u32> {
-        let val = eval_expr(&parse_expr(token)?, env)?;
+    fn resolve_mat_scoped(
+        &mut self,
+        token: &str,
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<u32> {
+        let val = self.eval_scoped_value_with_mats(token, env, scope)?;
         let s = val.as_str()?;
         if let Some(&id) = self.mat_map.get(s) {
             return Ok(id);
@@ -1012,28 +1829,47 @@ impl<'a> ExpandState<'a> {
             .ok_or_else(|| IrError::Compile(format!("unknown definition '{name}'")))?
             .clone();
         let mut env = base_env.clone();
-        if stmt.op == "def" {
+        let is_def = stmt.op == "def";
+        if is_def {
             // Support both `def Foo(a=1, b=2)` and `def Foo a=1 b=2`
             if let Some(first_word) = stmt.words.first() {
                 let (_, paren_defaults) = parse_def_call_or_header(first_word);
                 for (k, v) in paren_defaults {
-                    let default = eval_expr(&parse_expr(&v)?, &env)?;
-                    let chosen = overrides.get(&k).cloned().unwrap_or(default);
+                    let chosen = if let Some(ov) = overrides.get(&k) {
+                        ov.clone()
+                    } else {
+                        self.eval_scoped_value_with_mats(&v, &env, scope)?
+                    };
                     env.set(k, chosen);
                 }
             }
             let (_, header_opts) = stmt.split_fields();
             for (k, v) in header_opts {
-                let default = eval_expr(&parse_expr(v)?, &env)?;
-                let chosen = overrides.get(k).cloned().unwrap_or(default);
+                let chosen = if let Some(ov) = overrides.get(k) {
+                    ov.clone()
+                } else {
+                    self.eval_scoped_value_with_mats(v, &env, scope)?
+                };
                 env.set(k, chosen);
             }
         }
+        let prev_def_instance = self.current_def_instance.clone();
+        if is_def {
+            let def_path = if prefix.is_empty() {
+                format!("{name}:root")
+            } else {
+                prefix.to_string()
+            };
+            self.current_def_instance = Some(def_path);
+        }
         self.stack.push(name.to_string());
+        self.scope_inst_starts.push(self.instances.len());
         let body = stmt.block_stmts()?.to_vec();
         let mut counts: HashMap<String, usize> = HashMap::new();
         let res = self.run_block(&body, &mut env, scope, parent, prefix, &mut counts);
+        self.scope_inst_starts.pop();
         self.stack.pop();
+        self.current_def_instance = prev_def_instance;
         res
     }
 
@@ -1053,11 +1889,12 @@ impl<'a> ExpandState<'a> {
         matrix: Mat4,
         mat_id: u32,
         path: String,
-        include_in_bounds: bool,
+        flags: ScopeFlags,
     ) -> Result<()> {
         let eff_mat = self.apply_paint_stack(mat_id);
         let nid = self.current_node;
-        self.push_instance_raw(mesh, matrix, eff_mat, path, include_in_bounds, nid)
+        let def_inst = self.current_def_instance.clone();
+        self.push_instance_raw(mesh, matrix, eff_mat, path, flags, def_inst, nid)
     }
 
     fn push_instance_raw(
@@ -1066,7 +1903,8 @@ impl<'a> ExpandState<'a> {
         matrix: Mat4,
         mat_id: u32,
         path: String,
-        include_in_bounds: bool,
+        flags: ScopeFlags,
+        def_instance: Option<String>,
         node_id: usize,
     ) -> Result<()> {
         if self.instances.len() >= 50_000 {
@@ -1074,6 +1912,11 @@ impl<'a> ExpandState<'a> {
         }
         let world_bounds = transform_aabb(mesh.bounds, matrix);
         let mesh_id = register_mesh(self.meshes, self.mesh_id_map, &mesh);
+        let mat_ink = self
+            .materials
+            .get(mat_id as usize)
+            .map(|m| m.ink_enabled)
+            .unwrap_or(true);
         self.instances.push(InstanceIr {
             mesh_id,
             mesh,
@@ -1081,14 +1924,18 @@ impl<'a> ExpandState<'a> {
             material_id: mat_id,
             path,
             world_bounds,
-            include_in_bounds,
+            include_in_bounds: flags.include_in_bounds,
+            include_in_verify: flags.include_in_verify,
+            allow_floating: flags.allow_floating,
+            def_instance,
+            ink_enabled: flags.ink_enabled && mat_ink,
             node_id,
         });
         Ok(())
     }
 
     /// Capture geometry generated by a closure into an isolated unemitted `PartValue`
-    /// without leaving any instances, nodes, or contact links in the active world.
+    /// without leaving any instances, lights, nodes, or contact links in the active world.
     fn capture_part<F>(
         &mut self,
         part_name: &str,
@@ -1099,13 +1946,15 @@ impl<'a> ExpandState<'a> {
         F: FnOnce(&mut Self, &mut SpatialScope) -> Result<()>,
     {
         let saved_inst_len = self.instances.len();
+        let saved_lights_len = self.lights.len();
         let saved_node_len = self.nodes.len();
         let saved_links_len = self.contact_links.len();
         let saved_cur_node = self.current_node;
         let saved_joint_delta = self.active_joint_delta;
         let saved_joint_node = self.active_joint_node;
         let saved_paint = std::mem::take(&mut self.paint_stack);
-        let saved_bounds = self.include_in_bounds;
+        let saved_flags = self.scope_flags;
+        let saved_def_inst = self.current_def_instance.take();
 
         // Add temporary part-local root node
         let part_root_id = self.add_node(
@@ -1118,26 +1967,33 @@ impl<'a> ExpandState<'a> {
         self.current_node = part_root_id;
         self.active_joint_delta = Mat4::IDENTITY;
         self.active_joint_node = None;
-        self.include_in_bounds = true;
+        self.scope_flags = ScopeFlags::default();
+        self.scope_inst_starts.push(saved_inst_len);
 
         let mut part_scope = SpatialScope::default();
         let res = f(self, &mut part_scope);
 
         // Drain everything produced during capture and restore outer state
+        self.scope_inst_starts.pop();
         let drained_insts: Vec<InstanceIr> = self.instances.drain(saved_inst_len..).collect();
+        let drained_lights: Vec<LightIr> = self.lights.drain(saved_lights_len..).collect();
         let drained_nodes: Vec<TransformNode> = self.nodes.drain(saved_node_len..).collect();
         let drained_links: Vec<ContactLink> = self.contact_links.drain(saved_links_len..).collect();
         self.current_node = saved_cur_node;
         self.active_joint_delta = saved_joint_delta;
         self.active_joint_node = saved_joint_node;
         self.paint_stack = saved_paint;
-        self.include_in_bounds = saved_bounds;
+        self.scope_flags = saved_flags;
+        self.current_def_instance = saved_def_inst;
 
         res?;
 
-        if drained_insts.is_empty() {
+        if drained_insts.is_empty()
+            && drained_lights.is_empty()
+            && part_scope.declared_ports.is_empty()
+        {
             return Err(IrError::Compile(format!(
-                "part '{part_name}' produced no geometry"
+                "part '{part_name}' produced no geometry, lights, or ports"
             )));
         }
 
@@ -1161,8 +2017,23 @@ impl<'a> ExpandState<'a> {
                 material_id: inst.material_id,
                 rel_path: inst.path,
                 include_in_bounds: inst.include_in_bounds,
+                include_in_verify: inst.include_in_verify,
+                allow_floating: inst.allow_floating,
+                ink_enabled: inst.ink_enabled,
                 local_node_id: local_nid,
             });
+        }
+        if part_insts.is_empty() {
+            // Lights-only or ports-only part: give a degenerate valid AABB around lights/ports/origin
+            for l in &drained_lights {
+                bounds.expand_point(Vec3::from_array(l.position));
+            }
+            for pf in part_scope.declared_ports.values() {
+                bounds.expand_point(pf.p);
+            }
+            if !bounds.is_valid() {
+                bounds = Aabb::from_min_max(Vec3::ZERO, Vec3::ZERO);
+            }
         }
 
         // Re-index captured contact links
@@ -1211,6 +2082,7 @@ impl<'a> ExpandState<'a> {
         Ok(PartValue {
             name: part_name.to_string(),
             instances: part_insts,
+            lights: drained_lights,
             nodes: local_nodes,
             contact_links: local_links,
             bounds,
@@ -1219,7 +2091,7 @@ impl<'a> ExpandState<'a> {
     }
 
     /// Emit a `PartValue` into the scene at `world_xform`, attached to kinematic `kinematic_parent`,
-    /// stamped with the CURRENT lexical `prefix`, `paint_stack`, and `stmt_bounds`.
+    /// stamped with the CURRENT lexical `prefix`, `paint_stack`, and `stmt_flags`.
     fn emit_part_value(
         &mut self,
         part: &PartValue,
@@ -1228,7 +2100,8 @@ impl<'a> ExpandState<'a> {
         kinematic_parent: usize,
         prefix: &str,
         counts: &mut HashMap<String, usize>,
-        stmt_bounds: bool,
+        stmt_flags: ScopeFlags,
+        overlap_ok: bool,
     ) -> Result<PlacedHandle> {
         let parent_world = self
             .nodes
@@ -1281,11 +2154,21 @@ impl<'a> ExpandState<'a> {
         }
         let placed_root_node = node_remap[0];
 
-        // Emit instances using lexical prefix, paint_stack, and stmt_bounds
+        // Emit instances using lexical prefix, paint_stack, and stmt_flags
         let base_path = Self::next_path(prefix, counts, handle_name);
+        if overlap_ok {
+            self.auto_ignore_within.push(format!("/{base_path}"));
+        }
         let inst_start = self.instances.len();
         let mut emitted_indices = Vec::with_capacity(part.instances.len());
         let mut world_bounds = Aabb::empty();
+        // Multi-instance part (e.g. from `place Def` / `attach Def` / `seat Def`) shares this
+        // placed instance as its enclosing `def_instance` for `ignore_same_parent`.
+        let part_def_inst = if part.instances.len() > 1 {
+            Some(base_path.clone())
+        } else {
+            self.current_def_instance.clone()
+        };
 
         for pinst in &part.instances {
             let inst_mat = world_xform * pinst.local_matrix;
@@ -1299,18 +2182,45 @@ impl<'a> ExpandState<'a> {
                 format!("{base_path}/{}", pinst.rel_path)
             };
             let eff_mat = self.apply_paint_stack(pinst.material_id);
-            let eff_bounds = stmt_bounds && pinst.include_in_bounds;
+            let eff_flags = ScopeFlags {
+                include_in_bounds: stmt_flags.include_in_bounds && pinst.include_in_bounds,
+                include_in_verify: stmt_flags.include_in_verify && pinst.include_in_verify,
+                allow_floating: stmt_flags.allow_floating || pinst.allow_floating,
+                ink_enabled: stmt_flags.ink_enabled && pinst.ink_enabled,
+            };
             let idx = self.instances.len();
             self.push_instance_raw(
                 Arc::clone(&pinst.mesh),
                 inst_mat,
                 eff_mat,
                 inst_path,
-                eff_bounds,
+                eff_flags,
+                part_def_inst.clone(),
                 inst_node,
             )?;
             world_bounds.expand_aabb(self.instances[idx].world_bounds);
             emitted_indices.push(idx);
+        }
+
+        // Emit any lights captured inside this part, transformed into world space
+        for l in &part.lights {
+            if self.lights.len() >= 32 {
+                return Err(IrError::Compile("at most 32 local lights per view".into()));
+            }
+            let wpos = world_xform.transform_point3(Vec3::from_array(l.position));
+            self.lights.push(LightIr {
+                position: wpos.to_array(),
+                color: l.color,
+                radius: l.radius,
+                power: l.power,
+                cast_shadow: l.cast_shadow,
+            });
+            if emitted_indices.is_empty() {
+                world_bounds.expand_point(wpos);
+            }
+        }
+        if !world_bounds.is_valid() {
+            world_bounds = transform_aabb(part.bounds, world_xform);
         }
 
         // Remap internal contact links
@@ -1335,7 +2245,7 @@ impl<'a> ExpandState<'a> {
             world_ports.insert(k.clone(), tf);
         }
 
-        Ok(PlacedHandle {
+        let handle = PlacedHandle {
             name: handle_name.to_string(),
             path: base_path,
             node_id: placed_root_node,
@@ -1343,7 +2253,10 @@ impl<'a> ExpandState<'a> {
             bounds: world_bounds,
             instance_indices: emitted_indices,
             ports: world_ports,
-        })
+            curve: None,
+        };
+        self.register_handle(&handle);
+        Ok(handle)
     }
 
     /// Resolve a `PartValue` from either a `let`-bound part in `scope.parts` or a `def` name / call `Def(k=v)`.
@@ -1362,7 +2275,7 @@ impl<'a> ExpandState<'a> {
             if def_stmt.op == "def" {
                 let mut overrides = BTreeMap::new();
                 for (k, v) in paren_opts {
-                    overrides.insert(k, self.eval_scoped_value(&v, env, scope)?);
+                    overrides.insert(k, self.eval_scoped_value_with_mats(&v, env, scope)?);
                 }
                 for &(k, v) in extra_opts {
                     if !matches!(
@@ -1374,6 +2287,11 @@ impl<'a> ExpandState<'a> {
                             | "ry"
                             | "rz"
                             | "bounds"
+                            | "frame"
+                            | "verify"
+                            | "floating"
+                            | "overlap"
+                            | "ink"
                             | "align"
                             | "spin"
                             | "twist"
@@ -1386,9 +2304,11 @@ impl<'a> ExpandState<'a> {
                             | "sink"
                             | "clear"
                             | "max_dist"
-                            | "overlap"
                     ) {
-                        overrides.insert(k.to_string(), self.eval_scoped_value(v, env, scope)?);
+                        overrides.insert(
+                            k.to_string(),
+                            self.eval_scoped_value_with_mats(v, env, scope)?,
+                        );
                     }
                 }
                 let env_clone = env.clone();
@@ -1403,33 +2323,114 @@ impl<'a> ExpandState<'a> {
         )))
     }
 
-    /// Resolve a port reference (`handle.port`, `group/joint.port`, or `frame_var`) into
+    /// Resolve a port reference (`handle.port`, `mods[k].port`, `m.jack[k]`, `mods[i].jack[k]`,
+    /// `port("...").face`, `rope.frame(u)`, `group/joint.port`, or `frame_var`) into
     /// `(PortFrame, target_instance_indices, optional_parent_world_xform)`.
     fn resolve_port_target(
         &self,
         tok: &str,
+        env: &EvalContext,
         scope: &SpatialScope,
     ) -> Result<(PortFrame, Vec<usize>, Option<Mat4>)> {
+        let tok = tok.trim();
         if let Some(fb) = scope.frames.get(tok) {
             return Ok((fb.frame, fb.target_instances.clone(), None));
         }
-        if let Some(dot) = tok.rfind('.') {
-            let base = &tok[..dot];
-            let port_name = &tok[dot + 1..];
-            if let Some(handle) = scope.handles.get(base) {
-                let frame = handle.ports.get(port_name).copied().ok_or_else(|| {
-                    IrError::Compile(format!(
-                        "handle '{}' has no port '{}' (available: {:?})",
-                        base,
-                        port_name,
-                        handle.ports.keys().collect::<Vec<_>>()
-                    ))
-                })?;
-                return Ok((
-                    frame,
-                    handle.instance_indices.clone(),
-                    Some(handle.world_xform),
-                ));
+        // Legacy slash-qualified handle name (e.g., `group/sub.port` or `group/sub.jack[k]`)
+        if tok.contains('/') && !tok.contains('"') && !tok.contains('\'') {
+            if let Some(dot) = tok.rfind('.') {
+                let base = &tok[..dot];
+                let raw_port = &tok[dot + 1..];
+                if let Some(handle) = scope.handles.get(base) {
+                    let port_name = self.resolve_port_decl_name(raw_port, env, scope)?;
+                    let frame = handle.ports.get(&port_name).copied().ok_or_else(|| {
+                        IrError::Compile(format!(
+                            "handle '{}' has no port '{}' (available: {:?})",
+                            base,
+                            port_name,
+                            handle.ports.keys().collect::<Vec<_>>()
+                        ))
+                    })?;
+                    return Ok((
+                        frame,
+                        handle.instance_indices.clone(),
+                        Some(handle.world_xform),
+                    ));
+                }
+            }
+        }
+        // General expression-based port / frame resolution
+        if let Ok(parsed) = parse_expr(tok) {
+            match parsed {
+                Expr::MethodCall(base, ref method, ref args)
+                    if method == "frame" && args.len() == 1 =>
+                {
+                    if let Ok(handle) = self.resolve_handle_expr(&base, env, scope) {
+                        let curve = handle.curve.as_ref().ok_or_else(|| {
+                            IrError::Compile(format!(
+                                "handle '{}' has no curve data for .frame(u) (only 'span' handles carry curves)",
+                                handle.name
+                            ))
+                        })?;
+                        let u_rew =
+                            rewrite_spatial_expr_full(args[0].clone(), env, scope, Some(self));
+                        let u = eval_expr(&u_rew, env)?.as_num()? as f32;
+                        return Ok((
+                            curve.sample_frame(u, Some(handle.node_id)),
+                            handle.instance_indices.clone(),
+                            Some(handle.world_xform),
+                        ));
+                    }
+                }
+                Expr::Index(base, idx_expr) => {
+                    let idx_rew =
+                        rewrite_spatial_expr_full((*idx_expr).clone(), env, scope, Some(self));
+                    let k = eval_expr(&idx_rew, env)?.as_num()?.round() as i64;
+                    match *base {
+                        Expr::Field(h_expr, port_base) => {
+                            let handle = self.resolve_handle_expr(&h_expr, env, scope)?;
+                            let key = format!("{port_base}[{k}]");
+                            let frame = handle.ports.get(&key).copied().ok_or_else(|| {
+                                IrError::Compile(format!(
+                                    "handle '{}' has no indexed port '{}' (available: {:?})",
+                                    handle.name,
+                                    key,
+                                    handle.ports.keys().collect::<Vec<_>>()
+                                ))
+                            })?;
+                            return Ok((
+                                frame,
+                                handle.instance_indices.clone(),
+                                Some(handle.world_xform),
+                            ));
+                        }
+                        Expr::Ident(port_base) => {
+                            let key = format!("{port_base}[{k}]");
+                            if let Some(fb) = scope.frames.get(&key) {
+                                return Ok((fb.frame, fb.target_instances.clone(), None));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Expr::Field(h_expr, port_name) => {
+                    if let Ok(handle) = self.resolve_handle_expr(&h_expr, env, scope) {
+                        let frame = handle.ports.get(&port_name).copied().ok_or_else(|| {
+                            IrError::Compile(format!(
+                                "handle '{}' has no port '{}' (available: {:?})",
+                                handle.name,
+                                port_name,
+                                handle.ports.keys().collect::<Vec<_>>()
+                            ))
+                        })?;
+                        return Ok((
+                            frame,
+                            handle.instance_indices.clone(),
+                            Some(handle.world_xform),
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
         Err(IrError::Compile(format!(
@@ -1437,14 +2438,24 @@ impl<'a> ExpandState<'a> {
         )))
     }
 
-    /// Collect scene instance indices matching a target selector (placed handle name, `"scene"`,
-    /// or path tag prefix).
-    fn collect_target_instances(&self, target: &str, scope: &SpatialScope) -> Vec<usize> {
+    /// Collect scene instance indices matching a target selector (placed handle name, handle list
+    /// element `mods[k]`, `port("...")`, `"scene"`, or path tag prefix).
+    fn collect_target_instances(
+        &self,
+        target: &str,
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Vec<usize> {
         if target == "scene" {
             return (0..self.instances.len()).collect();
         }
         if let Some(handle) = scope.handles.get(target) {
             return handle.instance_indices.clone();
+        }
+        if let Ok(parsed) = parse_expr(target) {
+            if let Ok(handle) = self.resolve_handle_expr(&parsed, env, scope) {
+                return handle.instance_indices;
+            }
         }
         let mut out = Vec::new();
         for (idx, inst) in self.instances.iter().enumerate() {
@@ -1479,7 +2490,7 @@ impl<'a> ExpandState<'a> {
         let call = parse_project_call(expr_str)?;
         let origin = self.eval_scoped_vec3(&call.origin_expr, env, scope)?;
         let dir = self.eval_scoped_vec3(&call.dir_expr, env, scope)?;
-        let target_indices = self.collect_target_instances(&call.target_expr, scope);
+        let target_indices = self.collect_target_instances(&call.target_expr, env, scope);
         if target_indices.is_empty() {
             return Err(IrError::Compile(format!(
                 "project(): target '{}' matched no placed geometry",
@@ -1531,9 +2542,7 @@ impl<'a> ExpandState<'a> {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let stmt_bounds =
-            opt_num(&opt_refs, "bounds", if self.include_in_bounds { 1.0 } else { 0.0 }, env)?
-                != 0.0;
+        let (stmt_flags, overlap_ok) = resolve_scope_flags(self.scope_flags, &opt_refs, env, scope)?;
         let local = parse_transform_mat_scoped(&pos_refs, &opt_refs, self, env, scope)?;
         let part = self.resolve_part_value(&spec.part_expr, &opt_refs, env, scope)?;
         let hname = bind_name.unwrap_or(&part.name);
@@ -1544,7 +2553,8 @@ impl<'a> ExpandState<'a> {
             self.current_node,
             prefix,
             counts,
-            stmt_bounds,
+            stmt_flags,
+            overlap_ok,
         )
     }
 
@@ -1564,18 +2574,17 @@ impl<'a> ExpandState<'a> {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let stmt_bounds =
-            opt_num(&opt_refs, "bounds", if self.include_in_bounds { 1.0 } else { 0.0 }, env)?
-                != 0.0;
+        let (stmt_flags, overlap_ok) = resolve_scope_flags(self.scope_flags, &opt_refs, env, scope)?;
 
-        let (part_ref, child_port_name) = if let Some(dot) = spec.part_port.rfind('.') {
+        let (part_ref, raw_child_port) = if let Some(dot) = spec.part_port.rfind('.') {
             (&spec.part_port[..dot], &spec.part_port[dot + 1..])
         } else {
             (spec.part_port.as_str(), "bottom")
         };
+        let child_port_name = self.resolve_port_decl_name(raw_child_port, env, scope)?;
 
         let part = self.resolve_part_value(part_ref, &opt_refs, env, scope)?;
-        let child_port = part.ports.get(child_port_name).copied().ok_or_else(|| {
+        let child_port = part.ports.get(&child_port_name).copied().ok_or_else(|| {
             IrError::Compile(format!(
                 "attach: part '{}' has no port '{}' (available: {:?})",
                 part.name,
@@ -1585,7 +2594,7 @@ impl<'a> ExpandState<'a> {
         })?;
 
         let (mut target_port, target_insts, target_xform_opt) =
-            self.resolve_port_target(&spec.target_port, scope)?;
+            self.resolve_port_target(&spec.target_port, env, scope)?;
 
         // Determine kinematic parent node and whether active enclosing `joint` rotation applies:
         // If we are currently inside a `joint` block AND `target_port` was created OUTSIDE
@@ -1635,8 +2644,9 @@ impl<'a> ExpandState<'a> {
         } else {
             Vec3::ZERO
         };
-        let inherit_scale = opt_num(&opt_refs, "inherit_scale", 0.0, env)? != 0.0;
-        let explicit_scale = opt_num(&opt_refs, "s", 1.0, env)?;
+        let inherit_scale =
+            opt_num_scoped(&opt_refs, "inherit_scale", 0.0, env, scope)? != 0.0;
+        let explicit_scale = opt_num_scoped(&opt_refs, "s", 1.0, env, scope)?;
 
         let parent_scale = if inherit_scale {
             target_xform_opt
@@ -1665,7 +2675,8 @@ impl<'a> ExpandState<'a> {
             kinematic_parent,
             prefix,
             counts,
-            stmt_bounds,
+            stmt_flags,
+            overlap_ok,
         )?;
         self.register_contact_links(&handle.instance_indices, &target_insts, ContactKind::Attach);
         Ok(handle)
@@ -1678,6 +2689,7 @@ impl<'a> ExpandState<'a> {
         bind_name: Option<&str>,
         env: &EvalContext,
         scope: &SpatialScope,
+        parent: Mat4,
         prefix: &str,
         counts: &mut HashMap<String, usize>,
     ) -> Result<PlacedHandle> {
@@ -1687,31 +2699,51 @@ impl<'a> ExpandState<'a> {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let stmt_bounds =
-            opt_num(&opt_refs, "bounds", if self.include_in_bounds { 1.0 } else { 0.0 }, env)?
-                != 0.0;
+        let (stmt_flags, overlap_ok) = resolve_scope_flags(self.scope_flags, &opt_refs, env, scope)?;
 
-        let (mut frame_a, insts_a, _) = self.resolve_port_target(&spec.from_frame, scope)?;
-        let (mut frame_b, insts_b, _) = self.resolve_port_target(&spec.to_frame, scope)?;
+        let resolve_endpoint = |tok: &str| -> Result<(PortFrame, Vec<usize>, bool)> {
+            if let Ok((f, insts, _)) = self.resolve_port_target(tok, env, scope) {
+                Ok((f, insts, false))
+            } else if let Ok(local_p) = self.eval_scoped_vec3(tok, env, scope) {
+                let world_p = parent.transform_point3(local_p);
+                let frame = PortFrame::from_origin_normal_tangent(
+                    world_p,
+                    Vec3::Y,
+                    None,
+                    PortSnapKind::Explicit,
+                )
+                .with_node(self.current_node);
+                Ok((frame, Vec::new(), true))
+            } else {
+                Err(IrError::Compile(format!(
+                    "span endpoint '{tok}' is neither a known port/frame nor a 3D point expression"
+                )))
+            }
+        };
+
+        let (mut frame_a, insts_a, is_pt_a) = resolve_endpoint(&spec.from_frame)?;
+        let (mut frame_b, insts_b, is_pt_b) = resolve_endpoint(&spec.to_frame)?;
         if let Some(active_j) = self.active_joint_node {
-            if !frame_a
-                .source_node
-                .map(|sn| self.is_node_descendant_of(sn, active_j))
-                .unwrap_or(false)
+            if !is_pt_a
+                && !frame_a
+                    .source_node
+                    .map(|sn| self.is_node_descendant_of(sn, active_j))
+                    .unwrap_or(false)
             {
                 frame_a = frame_a.transform(self.active_joint_delta);
             }
-            if !frame_b
-                .source_node
-                .map(|sn| self.is_node_descendant_of(sn, active_j))
-                .unwrap_or(false)
+            if !is_pt_b
+                && !frame_b
+                    .source_node
+                    .map(|sn| self.is_node_descendant_of(sn, active_j))
+                    .unwrap_or(false)
             {
                 frame_b = frame_b.transform(self.active_joint_delta);
             }
         }
 
-        let pad_a = opt_num(&opt_refs, "pad_a", 0.0, env)?;
-        let pad_b = opt_num(&opt_refs, "pad_b", 0.0, env)?;
+        let pad_a = opt_num_scoped(&opt_refs, "pad_a", 0.0, env, scope)?;
+        let pad_b = opt_num_scoped(&opt_refs, "pad_b", 0.0, env, scope)?;
         let p_a = frame_a.p + frame_a.n * pad_a;
         let p_b = frame_b.p + frame_b.n * pad_b;
         let v = p_b - p_a;
@@ -1733,38 +2765,52 @@ impl<'a> ExpandState<'a> {
         let kind_str = spec.kind.as_str();
         let handle = if matches!(kind_str, "rod" | "cyl" | "beam" | "catenary" | "tube") {
             let mat_id = if !spec.mat.is_empty() {
-                self.resolve_mat(&spec.mat, env)?
+                self.resolve_mat_scoped(&spec.mat, env, scope)?
             } else {
                 0
             };
-            let segs = opt_num(&opt_refs, "segs", 16.0, env)?.round().clamp(3.0, 128.0) as usize;
-            let bevel = opt_num(&opt_refs, "bevel", 0.0, env)?.max(0.0);
-            let sharp = opt_num(&opt_refs, "sharp", 50.0, env)?;
+            let segs = opt_num_scoped(&opt_refs, "segs", 16.0, env, scope)?
+                .round()
+                .clamp(3.0, 128.0) as usize;
+            let bevel = opt_num_scoped(&opt_refs, "bevel", 0.0, env, scope)?.max(0.0);
+            let sharp = opt_num_scoped(&opt_refs, "sharp", 50.0, env, scope)?;
 
-            let (mesh, world_xform) = match kind_str {
+            let (mesh, world_xform, curve_pts) = match kind_str {
                 "rod" | "cyl" => {
-                    let r = opt_num(&opt_refs, "r", 0.01, env)?;
-                    let r2 = opt_num(&opt_refs, "r2", r, env)?;
+                    let r = opt_num_scoped(&opt_refs, "r", 0.01, env, scope)?;
+                    let r2 = opt_num_scoped(&opt_refs, "r2", r, env, scope)?;
                     let (frame, slen) = endpoint_frame(p_a, p_b)?;
                     let key = format!("span_rod:{r:.5}:{slen:.5}:{r2:.5}:{bevel:.5}:{segs}:{sharp:.1}");
                     let m = self.compiler.get_or_build_mesh(&key, self.stats, || {
                         make_cyl(r, slen, r2, bevel, segs, sharp)
                     })?;
-                    (m, frame)
+                    let cpts: Vec<Vec3> = (0..=16)
+                        .map(|i| p_a.lerp(p_b, i as f32 / 16.0))
+                        .collect();
+                    (m, frame, cpts)
                 }
                 "beam" => {
-                    let w = opt_num(&opt_refs, "w", 0.02, env)?;
-                    let h = opt_num(&opt_refs, "h", w, env)?;
+                    let w = opt_num_scoped(&opt_refs, "w", 0.02, env, scope)?;
+                    let h = opt_num_scoped(&opt_refs, "h", w, env, scope)?;
                     let (frame, slen) = endpoint_frame(p_a, p_b)?;
                     let key = format!("span_beam:{w:.5}:{slen:.5}:{h:.5}:{bevel:.5}:{sharp:.1}");
                     let m = self.compiler.get_or_build_mesh(&key, self.stats, || {
                         make_box(w, slen, h, bevel, 2, sharp)
                     })?;
-                    (m, frame)
+                    let cpts: Vec<Vec3> = (0..=16)
+                        .map(|i| p_a.lerp(p_b, i as f32 / 16.0))
+                        .collect();
+                    (m, frame, cpts)
                 }
                 "catenary" | "tube" => {
-                    let r = opt_num(&opt_refs, "r", 0.008, env)?;
-                    let sag = opt_num(&opt_refs, "sag", if kind_str == "catenary" { len * 0.08 } else { 0.0 }, env)?;
+                    let r = opt_num_scoped(&opt_refs, "r", 0.008, env, scope)?;
+                    let sag = opt_num_scoped(
+                        &opt_refs,
+                        "sag",
+                        if kind_str == "catenary" { len * 0.08 } else { 0.0 },
+                        env,
+                        scope,
+                    )?;
                     let key = blake3::hash(
                         format!("span_cat:{p_a:?}:{p_b:?}:{sag:.5}:{r:.5}:{segs}").as_bytes(),
                     )
@@ -1773,7 +2819,18 @@ impl<'a> ExpandState<'a> {
                     let m = self.compiler.get_or_build_mesh(&key, self.stats, || {
                         make_catenary(p_a, p_b, r, sag, segs, 12)
                     })?;
-                    (m, Mat4::IDENTITY)
+                    // Exact centerline formula matching `studio_geom::primitives::make_catenary`
+                    let cat_segs = segs.clamp(6, 128);
+                    let k = 2.2f32;
+                    let cpts: Vec<Vec3> = (0..=cat_segs)
+                        .map(|i| {
+                            let u = i as f32 / cat_segs as f32;
+                            let s = 2.0 * u - 1.0;
+                            let droop = ((k * s).cosh() - k.cosh()) / (1.0 - k.cosh());
+                            p_a.lerp(p_b, u) - Vec3::Y * (sag * droop)
+                        })
+                        .collect();
+                    (m, Mat4::IDENTITY, cpts)
                 }
                 _ => unreachable!(),
             };
@@ -1787,25 +2844,37 @@ impl<'a> ExpandState<'a> {
             );
             let path = Self::next_path(prefix, counts, hname);
             let eff_mat = self.apply_paint_stack(mat_id);
+            let def_inst = self.current_def_instance.clone();
             let idx = self.instances.len();
-            self.push_instance_raw(Arc::clone(&mesh), world_xform, eff_mat, path.clone(), stmt_bounds, node_id)?;
+            self.push_instance_raw(
+                Arc::clone(&mesh),
+                world_xform,
+                eff_mat,
+                path.clone(),
+                stmt_flags,
+                def_inst,
+                node_id,
+            )?;
             let wb = self.instances[idx].world_bounds;
             let mut ports = canonical_ports_for_aabb(wb);
             let dir_u = v / len;
+            let t_a_hint = if is_pt_a { None } else { Some(frame_a.t) };
+            let t_b_hint = if is_pt_b { None } else { Some(frame_b.t) };
             ports.insert(
                 "start".to_string(),
-                PortFrame::from_origin_normal_tangent(p_a, -dir_u, Some(frame_a.t), PortSnapKind::Analytic)
+                PortFrame::from_origin_normal_tangent(p_a, -dir_u, t_a_hint, PortSnapKind::Analytic)
                     .with_node(node_id),
             );
             ports.insert(
                 "end".to_string(),
-                PortFrame::from_origin_normal_tangent(p_b, dir_u, Some(frame_b.t), PortSnapKind::Analytic)
+                PortFrame::from_origin_normal_tangent(p_b, dir_u, t_b_hint, PortSnapKind::Analytic)
                     .with_node(node_id),
             );
             for pf in ports.values_mut() {
                 pf.source_node = Some(node_id);
             }
-            PlacedHandle {
+            let curve = CurveData::from_points(curve_pts, Some(Vec3::Y));
+            let h = PlacedHandle {
                 name: hname.to_string(),
                 path,
                 node_id,
@@ -1813,7 +2882,10 @@ impl<'a> ExpandState<'a> {
                 bounds: wb,
                 instance_indices: vec![idx],
                 ports,
-            }
+                curve: Some(curve),
+            };
+            self.register_handle(&h);
+            h
         } else {
             // Part-template span (`span my_strut from a to b [axis=y] [scale=axial|uniform|none] [roll=0]`)
             let part = self.resolve_part_value(&spec.kind, &opt_refs, env, scope)?;
@@ -1827,7 +2899,7 @@ impl<'a> ExpandState<'a> {
                 .find(|(k, _)| *k == "scale")
                 .map(|(_, v)| *v)
                 .unwrap_or("axial");
-            let roll_deg = opt_num(&opt_refs, "roll", 0.0, env)?;
+            let roll_deg = opt_num_scoped(&opt_refs, "roll", 0.0, env, scope)?;
 
             let ext = part.bounds.extent();
             let part_len = match axis_opt {
@@ -1838,7 +2910,7 @@ impl<'a> ExpandState<'a> {
             .max(1e-4);
 
             let u = v / len;
-            let t_proj = orthogonalize_tangent(u, Some(frame_a.t));
+            let t_proj = orthogonalize_tangent(u, if is_pt_a { None } else { Some(frame_a.t) });
             let b_ax = u.cross(t_proj).normalize();
             let r_roll = Mat3::from_axis_angle(u, roll_deg.to_radians());
             let t_rot = r_roll * t_proj;
@@ -1873,15 +2945,22 @@ impl<'a> ExpandState<'a> {
                 * Mat4::from_scale(scale_vec)
                 * Mat4::from_translation(-c_part);
 
-            self.emit_part_value(
+            let mut h = self.emit_part_value(
                 &part,
                 hname,
                 world_xform,
                 kinematic_parent,
                 prefix,
                 counts,
-                stmt_bounds,
-            )?
+                stmt_flags,
+                overlap_ok,
+            )?;
+            let cpts: Vec<Vec3> = (0..=16)
+                .map(|i| p_a.lerp(p_b, i as f32 / 16.0))
+                .collect();
+            h.curve = Some(CurveData::from_points(cpts, Some(Vec3::Y)));
+            self.register_handle(&h);
+            h
         };
 
         self.register_contact_links(&handle.instance_indices, &insts_a, ContactKind::Span);
@@ -1907,12 +2986,10 @@ impl<'a> ExpandState<'a> {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let stmt_bounds =
-            opt_num(&opt_refs, "bounds", if self.include_in_bounds { 1.0 } else { 0.0 }, env)?
-                != 0.0;
+        let (stmt_flags, overlap_ok) = resolve_scope_flags(self.scope_flags, &opt_refs, env, scope)?;
 
         let part = self.resolve_part_value(&spec.part_expr, &opt_refs, env, scope)?;
-        let target_indices = self.collect_target_instances(&spec.target_expr, scope);
+        let target_indices = self.collect_target_instances(&spec.target_expr, env, scope);
         if target_indices.is_empty() {
             return Err(IrError::Compile(format!(
                 "seat: target '{}' matched no previously placed geometry",
@@ -1930,18 +3007,25 @@ impl<'a> ExpandState<'a> {
             .find(|(k, _)| *k == "align")
             .map(|(_, v)| *v == "normal")
             .unwrap_or(false);
-        let max_tilt = opt_num(&opt_refs, "max_tilt", 45.0, env)?;
-        let recess = opt_num(&opt_refs, "recess", 0.0, env)?
-            + opt_num(&opt_refs, "sink", 0.0, env)?
-            - opt_num(&opt_refs, "clear", 0.0, env)?;
-        let max_dist = opt_num(&opt_refs, "max_dist", 10.0, env)?.max(0.05);
+        let max_tilt = opt_num_scoped(&opt_refs, "max_tilt", 45.0, env, scope)?;
+        let recess = opt_num_scoped(&opt_refs, "recess", 0.0, env, scope)?
+            + opt_num_scoped(&opt_refs, "sink", 0.0, env, scope)?
+            - opt_num_scoped(&opt_refs, "clear", 0.0, env, scope)?;
+        let max_dist = opt_num_scoped(&opt_refs, "max_dist", 10.0, env, scope)?.max(0.05);
+        let at_opt = opt_refs.iter().find(|(k, _)| *k == "at").map(|(_, v)| *v);
 
         let target_bvh = self.get_or_build_target_bvh(&spec.target_expr, &target_indices);
 
-        // Compute initial child world pose: if no explicit (x, y, z) position was supplied,
-        // horizontally center over target bounds so unpositioned `seat Transit on board` lands on the target.
+        // Compute initial child world pose:
+        // - If explicit positional coords are provided, use `parent * transform(pos, rot/scale)`.
+        // - Otherwise, preserve enclosing `parent` transform (or `at=(x, z)` / `at=(x, y, z)` option)
+        //   laterally perpendicular to `d_hat` (only defaulting laterally to target center when
+        //   `parent == Mat4::IDENTITY` and no `at=` option is given), and lift cleanly along `-d_hat`
+        //   using projected half-extents along `d_hat` + 0.15 m margin (never full AABB diagonal!).
         let init_local = if pos_refs.is_empty() {
-            let rot_scale = parse_rot_scale(&opt_refs, env)?;
+            let rot_scale = parse_rot_scale_scoped(&opt_refs, self, env, scope)?;
+            let parent_lin = Mat4::from_mat3(Mat3::from_mat4(parent));
+            let lin = parent_lin * rot_scale;
             let t_bounds = target_bvh.bounds();
             let tc = t_bounds.center();
             let d_hat = if dir.length_squared() > 1e-12 {
@@ -1949,10 +3033,50 @@ impl<'a> ExpandState<'a> {
             } else {
                 -Vec3::Y
             };
-            // Position centered laterally on target, lifted cleanly on approach side `-d_hat`
-            let diag = t_bounds.extent().length().max(0.2);
-            let start_pos = tc - d_hat * (diag + part.bounds.extent().length() * 0.5 + 0.1);
-            Mat4::from_translation(start_pos) * rot_scale
+            let t_ext = t_bounds.extent();
+            let t_half =
+                0.5 * (d_hat.x.abs() * t_ext.x + d_hat.y.abs() * t_ext.y + d_hat.z.abs() * t_ext.z);
+            let c_aabb = transform_aabb(part.bounds, lin);
+            let c_ext = c_aabb.extent();
+            let c_half =
+                0.5 * (d_hat.x.abs() * c_ext.x + d_hat.y.abs() * c_ext.y + d_hat.z.abs() * c_ext.z);
+            let c_center = c_aabb.center();
+            let c_center_d = c_center.dot(d_hat);
+
+            let (lat_perp, cancel_child_lat) = if let Some(at_raw) = at_opt {
+                let trimmed = at_raw
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')');
+                let parts = split_top_level(trimmed, b',');
+                let local_at = if parts.len() == 2 {
+                    Vec3::new(
+                        self.eval_scoped_num(parts[0].trim(), env, scope)?,
+                        0.0,
+                        self.eval_scoped_num(parts[1].trim(), env, scope)?,
+                    )
+                } else {
+                    self.eval_scoped_vec3(at_raw, env, scope)?
+                };
+                let world_at = parent.transform_point3(local_at);
+                let delta = world_at - tc;
+                (delta - d_hat * delta.dot(d_hat), false)
+            } else if parent != Mat4::IDENTITY {
+                let world_origin = parent.transform_point3(Vec3::ZERO);
+                let delta = world_origin - tc;
+                (delta - d_hat * delta.dot(d_hat), false)
+            } else {
+                (Vec3::ZERO, true)
+            };
+
+            let child_lat_adj = if cancel_child_lat {
+                c_center - d_hat * c_center_d
+            } else {
+                Vec3::ZERO
+            };
+            let start_pos =
+                tc + lat_perp - child_lat_adj - d_hat * (t_half + c_half + 0.15 + c_center_d);
+            Mat4::from_translation(start_pos) * lin
         } else {
             parent * parse_transform_mat_scoped(&pos_refs, &opt_refs, self, env, scope)?
         };
@@ -1993,7 +3117,8 @@ impl<'a> ExpandState<'a> {
             kinematic_parent,
             prefix,
             counts,
-            stmt_bounds,
+            stmt_flags,
+            overlap_ok,
         )?;
         self.register_contact_links(&handle.instance_indices, &target_indices, ContactKind::Seat);
         Ok(handle)
@@ -2007,16 +3132,18 @@ impl<'a> ExpandState<'a> {
         parent: Mat4,
     ) -> Result<()> {
         // Forms:
-        // 1. `port name = frame_expr`
-        // 2. `port name at x y z n nx ny nz [t tx ty tz]`
-        // 3. `port name on target dir dx dy dz`
+        // 1. `port name = frame_expr` / `port name = project(...)` (and `port name[k] = ...`)
+        // 2. `port name = (x, y, z) [n=(nx,ny,nz)] [t=(tx,ty,tz)]`
+        // 3. `port name = bounds.<top|bottom|front|back|left|right|center>`
+        // 4. `port name at x y z n nx ny nz [t tx ty tz]`
+        // 5. `port name on target dir dx dy dz`
         let words = &stmt.words;
         if words.is_empty() {
             return Err(IrError::Compile("port requires a name and frame definition".into()));
         }
         // Check `port name at ...` or `port name on ...`
         if words.len() >= 3 && words[1] == "at" {
-            let pname = words[0].clone();
+            let pname = self.resolve_port_decl_name(&words[0], env, scope)?;
             let rest = &words[2..];
             let n_pos = rest
                 .iter()
@@ -2084,7 +3211,7 @@ impl<'a> ExpandState<'a> {
         }
 
         if words.len() >= 4 && words[1] == "on" {
-            let pname = words[0].clone();
+            let pname = self.resolve_port_decl_name(&words[0], env, scope)?;
             let target = &words[2];
             let dir_idx = words
                 .iter()
@@ -2102,7 +3229,7 @@ impl<'a> ExpandState<'a> {
             } else {
                 return Err(IrError::Compile("port dir expects Vec3 or dx dy dz".into()));
             };
-            let target_indices = self.collect_target_instances(target, scope);
+            let target_indices = self.collect_target_instances(target, env, scope);
             if target_indices.is_empty() {
                 return Err(IrError::Compile(format!(
                     "port '{pname}': target '{target}' matched no geometry"
@@ -2135,27 +3262,115 @@ impl<'a> ExpandState<'a> {
             return Ok(());
         }
 
-        // Standard `port name = frame_expr`
+        // Standard `port name = ...` or `port name[k] = ...`
         let lb = parse_let_binding(stmt)?;
+        let resolved_name = self.resolve_port_decl_name(&lb.name, env, scope)?;
         let rhs_joined = lb.rhs_words.join(" ");
         let (frame, target_insts) = if rhs_joined.trim().starts_with("project(") {
             let fb = self.eval_project_binding(&rhs_joined, env, scope)?;
             (fb.frame, fb.target_instances)
-        } else if lb.rhs_words.len() == 1 {
-            let (mut f, insts, _) = self.resolve_port_target(&lb.rhs_words[0], scope)?;
-            if f.source_node.is_none() {
-                f.source_node = Some(self.current_node);
-            }
-            (f, insts)
         } else {
-            return Err(IrError::Compile(format!(
-                "port '{}': expected frame reference or project(...), got '{rhs_joined}'",
-                lb.name
-            )));
+            // Separate positional words from optional `n=...` / `t=...` keyword opts
+            let mut pos_words: Vec<&str> = Vec::new();
+            let mut n_opt: Option<&str> = None;
+            let mut t_opt: Option<&str> = None;
+            for w in &lb.rhs_words {
+                if let Some((k, v)) = split_inline_assign(w) {
+                    if k == "n" && !v.is_empty() {
+                        n_opt = Some(v);
+                        continue;
+                    } else if k == "t" && !v.is_empty() {
+                        t_opt = Some(v);
+                        continue;
+                    }
+                }
+                pos_words.push(w.as_str());
+            }
+
+            if pos_words.len() == 1 && n_opt.is_none() && t_opt.is_none() {
+                let single = pos_words[0];
+                if let Some(face) = single.strip_prefix("bounds.") {
+                    let scope_start = self.scope_inst_starts.last().copied().unwrap_or(0);
+                    let mut aabb = Aabb::empty();
+                    for inst in &self.instances[scope_start..] {
+                        aabb.expand_aabb(inst.world_bounds);
+                    }
+                    if !aabb.is_valid() {
+                        return Err(IrError::Compile(format!(
+                            "port '{resolved_name}': bounds.{face} requires geometry to be emitted before the port declaration"
+                        )));
+                    }
+                    let mut pmap = canonical_ports_for_aabb(aabb);
+                    let pf = pmap.remove(face).ok_or_else(|| {
+                        IrError::Compile(format!(
+                            "port '{resolved_name}': unknown bounds face '{face}' (expected top|bottom|front|back|left|right|center)"
+                        ))
+                    })?;
+                    (pf.with_node(self.current_node), Vec::new())
+                } else if let Ok((mut f, insts, _)) = self.resolve_port_target(single, env, scope) {
+                    if f.source_node.is_none() {
+                        f.source_node = Some(self.current_node);
+                    }
+                    (f, insts)
+                } else {
+                    let p_vec = self.eval_scoped_vec3(single, env, scope).map_err(|_| {
+                        IrError::Compile(format!(
+                            "port '{resolved_name}': expected frame reference, bounds.<face>, project(...), or (x, y, z) point, got '{rhs_joined}'"
+                        ))
+                    })?;
+                    let local_frame = PortFrame::from_origin_normal_tangent(
+                        p_vec,
+                        Vec3::Y,
+                        None,
+                        PortSnapKind::Explicit,
+                    );
+                    (local_frame.transform(parent).with_node(self.current_node), Vec::new())
+                }
+            } else if n_opt.is_none() && t_opt.is_none() && self.resolve_port_target(&rhs_joined, env, scope).is_ok() {
+                let (mut f, insts, _) = self.resolve_port_target(&rhs_joined, env, scope)?;
+                if f.source_node.is_none() {
+                    f.source_node = Some(self.current_node);
+                }
+                (f, insts)
+            } else if pos_words.len() == 1 || pos_words.len() == 3 {
+                let p_vec = if pos_words.len() == 1 {
+                    self.eval_scoped_vec3(pos_words[0], env, scope)?
+                } else {
+                    Vec3::new(
+                        self.eval_scoped_num(pos_words[0], env, scope)?,
+                        self.eval_scoped_num(pos_words[1], env, scope)?,
+                        self.eval_scoped_num(pos_words[2], env, scope)?,
+                    )
+                };
+                let n_vec = if let Some(ns) = n_opt {
+                    self.eval_scoped_vec3(ns, env, scope)?
+                } else {
+                    Vec3::Y
+                };
+                if n_vec.length_squared() < 1e-12 {
+                    return Err(IrError::Compile("port normal must be non-zero".into()));
+                }
+                let t_hint = if let Some(ts) = t_opt {
+                    Some(self.eval_scoped_vec3(ts, env, scope)?)
+                } else {
+                    None
+                };
+                let local_frame = PortFrame::from_origin_normal_tangent(
+                    p_vec,
+                    n_vec,
+                    t_hint,
+                    PortSnapKind::Explicit,
+                );
+                (local_frame.transform(parent).with_node(self.current_node), Vec::new())
+            } else {
+                return Err(IrError::Compile(format!(
+                    "port '{resolved_name}': expected frame reference, bounds.<face>, project(...), or (x, y, z) [n=...] [t=...], got '{rhs_joined}'"
+                )));
+            }
         };
-        scope.declared_ports.insert(lb.name.clone(), frame);
+        scope.declared_ports.insert(resolved_name.clone(), frame);
         scope.frames.insert(
-            lb.name,
+            resolved_name,
             FrameBinding {
                 frame,
                 target_instances: target_insts,
@@ -2176,7 +3391,94 @@ impl<'a> ExpandState<'a> {
         let lb = parse_let_binding(stmt)?;
         let first = lb.rhs_words.first().map(|s| s.as_str()).unwrap_or("");
 
+        // Tuple destructuring: `let (x, y) = f(t)` or `let (x, y, z) = g(t)`
+        if let Some(vars) = parse_tuple_target(&lb.name) {
+            let rhs_joined = lb.rhs_words.join(" ");
+            let val = self.eval_scoped_value_with_mats(&rhs_joined, env, scope)?;
+            match (vars.len(), val) {
+                (2, Value::Vec2([a, b])) => {
+                    env.set(vars[0].clone(), Value::Num(a));
+                    env.set(vars[1].clone(), Value::Num(b));
+                    return Ok(());
+                }
+                (2, Value::Vec3([a, b, _])) => {
+                    env.set(vars[0].clone(), Value::Num(a));
+                    env.set(vars[1].clone(), Value::Num(b));
+                    return Ok(());
+                }
+                (3, Value::Vec3([a, b, c])) => {
+                    env.set(vars[0].clone(), Value::Num(a));
+                    env.set(vars[1].clone(), Value::Num(b));
+                    env.set(vars[2].clone(), Value::Num(c));
+                    return Ok(());
+                }
+                (k, other) => {
+                    return Err(IrError::Compile(format!(
+                        "cannot destructure {other:?} into {k}-tuple '{}'",
+                        lb.name
+                    )));
+                }
+            }
+        }
+
         match first {
+            "for" => {
+                let syn = Statement {
+                    op: "for".to_string(),
+                    words: lb.rhs_words[1..].to_vec(),
+                    block: lb.block.clone(),
+                    span: stmt.span,
+                };
+                let (for_args, for_opts) = syn.split_fields();
+                let prev_flags = self.scope_flags;
+                let (stmt_flags, _) = resolve_scope_flags(prev_flags, &for_opts, env, scope)?;
+                let pairs = parse_for_pairs(&for_args)?;
+                let body = syn.block_stmts()?.to_vec();
+                let mut collected = Vec::new();
+                self.scope_flags = stmt_flags;
+                let res = self.run_for_pairs_collect(
+                    &pairs,
+                    &body,
+                    env,
+                    scope,
+                    parent,
+                    prefix,
+                    counts,
+                    Some(&mut collected),
+                );
+                self.scope_flags = prev_flags;
+                res?;
+                scope.handle_lists.insert(lb.name, collected);
+                return Ok(());
+            }
+            "along" => {
+                let syn = Statement {
+                    op: "along".to_string(),
+                    words: lb.rhs_words[1..].to_vec(),
+                    block: lb.block.clone(),
+                    span: stmt.span,
+                };
+                let (along_args, along_opts) = syn.split_fields();
+                let prev_flags = self.scope_flags;
+                let (stmt_flags, _) = resolve_scope_flags(prev_flags, &along_opts, env, scope)?;
+                let mut collected = Vec::new();
+                self.scope_flags = stmt_flags;
+                let res = self.exec_along_stmt(
+                    &syn,
+                    &along_args,
+                    &along_opts,
+                    env,
+                    scope,
+                    parent,
+                    prefix,
+                    counts,
+                    Some(&mut collected),
+                );
+                self.scope_flags = prev_flags;
+                res?;
+                scope.handle_lists.insert(lb.name, collected);
+                return Ok(());
+            }
             "place" => {
                 let h = self.exec_place_stmt(
                     &lb.rhs_words[1..],
@@ -2188,6 +3490,7 @@ impl<'a> ExpandState<'a> {
                     prefix,
                     counts,
                 )?;
+                scope.last_emitted_handle = Some(h.clone());
                 scope.handles.insert(lb.name, h);
                 return Ok(());
             }
@@ -2201,6 +3504,7 @@ impl<'a> ExpandState<'a> {
                     prefix,
                     counts,
                 )?;
+                scope.last_emitted_handle = Some(h.clone());
                 scope.handles.insert(lb.name, h);
                 return Ok(());
             }
@@ -2211,9 +3515,11 @@ impl<'a> ExpandState<'a> {
                     Some(&lb.name),
                     env,
                     scope,
+                    parent,
                     prefix,
                     counts,
                 )?;
+                scope.last_emitted_handle = Some(h.clone());
                 scope.handles.insert(lb.name, h);
                 return Ok(());
             }
@@ -2228,6 +3534,7 @@ impl<'a> ExpandState<'a> {
                     prefix,
                     counts,
                 )?;
+                scope.last_emitted_handle = Some(h.clone());
                 scope.handles.insert(lb.name, h);
                 return Ok(());
             }
@@ -2284,11 +3591,14 @@ impl<'a> ExpandState<'a> {
             {
                 let mut overrides = BTreeMap::new();
                 for (k, v) in paren_opts {
-                    overrides.insert(k, self.eval_scoped_value(&v, env, scope)?);
+                    overrides.insert(k, self.eval_scoped_value_with_mats(&v, env, scope)?);
                 }
                 for w in &lb.rhs_words[1..] {
                     if let Some((k, v)) = split_inline_assign(w) {
-                        overrides.insert(k.to_string(), self.eval_scoped_value(v, env, scope)?);
+                        overrides.insert(
+                            k.to_string(),
+                            self.eval_scoped_value_with_mats(v, env, scope)?,
+                        );
                     }
                 }
                 let env_clone = env.clone();
@@ -2307,22 +3617,30 @@ impl<'a> ExpandState<'a> {
             return Ok(());
         }
 
-        // Check frame alias `let f = base.top` or `let f = other_frame`
-        if lb.rhs_words.len() == 1 {
-            if let Ok((frame, target_insts, _)) = self.resolve_port_target(&lb.rhs_words[0], scope) {
-                scope.frames.insert(
-                    lb.name,
-                    FrameBinding {
-                        frame,
-                        target_instances: target_insts,
-                    },
-                );
-                return Ok(());
+        // Check frame alias `let f = base.top`, `let f = mods[i].jack[k]`, `let f = rope.frame(u)`, or `let f = other_frame`
+        if let Ok((frame, target_insts, _)) = self.resolve_port_target(&rhs_joined, env, scope) {
+            scope.frames.insert(
+                lb.name,
+                FrameBinding {
+                    frame,
+                    target_instances: target_insts,
+                },
+            );
+            return Ok(());
+        }
+
+        // Check handle alias `let m = mods[k]` or `let m = port("...")`
+        if let Ok(parsed) = parse_expr(&rhs_joined) {
+            if matches!(parsed, Expr::Index(_, _) | Expr::Call(_, _)) {
+                if let Ok(h) = self.resolve_handle_expr(&parsed, env, scope) {
+                    scope.handles.insert(lb.name, h);
+                    return Ok(());
+                }
             }
         }
 
-        // Standard scalar / string / Vec3 expression binding (with spatial field resolution!)
-        let v = self.eval_scoped_value(&rhs_joined, env, scope)?;
+        // Standard scalar / string / Vec2 / Vec3 / parameterized-mat expression binding
+        let v = self.eval_scoped_value_with_mats(&rhs_joined, env, scope)?;
         env.set(lb.name, v);
         Ok(())
     }
@@ -2412,34 +3730,49 @@ impl<'a> ExpandState<'a> {
     ) -> Result<()> {
         let (args, opts) = stmt.split_fields();
         let op = stmt.op.as_str();
-        let prev_bounds = self.include_in_bounds;
-        let stmt_bounds = opt_num(&opts, "bounds", if prev_bounds { 1.0 } else { 0.0 }, env)? != 0.0;
+        let prev_flags = self.scope_flags;
+        let (stmt_flags, overlap_ok) = resolve_scope_flags(prev_flags, &opts, env, scope)?;
+
+        if let Some(bloom_rhs) = op.strip_prefix("bloom=") {
+            self.response.bloom = eval_num_scoped(bloom_rhs.trim_end_matches(','), env, scope)?.max(0.0);
+            return Ok(());
+        }
 
         match op {
             "let" => {
                 return self.exec_let_stmt(stmt, env, scope, parent, prefix, counts);
             }
+            "fn" => {
+                let (fname, uf) = parse_fn_stmt(stmt)?;
+                env.set_fn(fname, uf);
+                return Ok(());
+            }
             "place" => {
-                self.exec_place_stmt(&stmt.words, stmt.span.line, None, env, scope, parent, prefix, counts)?;
+                let h = self.exec_place_stmt(&stmt.words, stmt.span.line, None, env, scope, parent, prefix, counts)?;
+                scope.last_emitted_handle = Some(h);
                 return Ok(());
             }
             "attach" => {
-                self.exec_attach_stmt(&stmt.words, stmt.span.line, None, env, scope, prefix, counts)?;
+                let h = self.exec_attach_stmt(&stmt.words, stmt.span.line, None, env, scope, prefix, counts)?;
+                scope.last_emitted_handle = Some(h);
                 return Ok(());
             }
             "span" => {
-                self.exec_span_stmt(&stmt.words, stmt.span.line, None, env, scope, prefix, counts)?;
+                let h = self.exec_span_stmt(&stmt.words, stmt.span.line, None, env, scope, parent, prefix, counts)?;
+                scope.last_emitted_handle = Some(h);
                 return Ok(());
             }
             "seat" => {
-                self.exec_seat_stmt(&stmt.words, stmt.span.line, None, env, scope, parent, prefix, counts)?;
+                let h = self.exec_seat_stmt(&stmt.words, stmt.span.line, None, env, scope, parent, prefix, counts)?;
+                scope.last_emitted_handle = Some(h);
                 return Ok(());
             }
             "port" => {
                 return self.exec_port_decl(stmt, env, scope, parent);
             }
             "verify" => {
-                *self.verify_config = Some(parse_verify_block(stmt, env)?);
+                let cfg = self.verify_config.get_or_insert_with(VerifyConfig::default);
+                parse_verify_block_into(cfg, stmt, env)?;
                 return Ok(());
             }
             "rig" => {
@@ -2466,23 +3799,69 @@ impl<'a> ExpandState<'a> {
                 *self.response = parse_response_ir(stmt, env)?;
                 return Ok(());
             }
+            "bloom" => {
+                let val = if let Some(first) = args.first() {
+                    eval_num_scoped(first, env, scope)?
+                } else if let Some((_, v)) = opts
+                    .iter()
+                    .find(|(k, _)| matches!(*k, "strength" | "amount" | "intensity" | "bloom"))
+                {
+                    eval_num_scoped(v, env, scope)?
+                } else {
+                    1.0
+                };
+                self.response.bloom = val.max(0.0);
+                return Ok(());
+            }
             "for" => {
                 let pairs = parse_for_pairs(&args)?;
                 let body = stmt.block_stmts()?.to_vec();
-                self.include_in_bounds = stmt_bounds;
-                let res = self.run_for_pairs(&pairs, &body, env, scope, parent, prefix, counts);
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = stmt_flags;
+                let res = self.run_for_pairs_collect(&pairs, &body, env, scope, parent, prefix, counts, None);
+                self.scope_flags = prev_flags;
+                return res;
+            }
+            "along" => {
+                self.scope_flags = stmt_flags;
+                let res = self.exec_along_stmt(stmt, &args, &opts, env, scope, parent, prefix, counts, None);
+                self.scope_flags = prev_flags;
                 return res;
             }
             "at" => {
-                let local = parse_transform_mat_scoped(&args, &opts, self, env, scope)?;
+                let world_xform = if args.len() == 1 {
+                    if let Ok((mut pf, _, _)) = self.resolve_port_target(args[0], env, scope) {
+                        if let Some(active_j) = self.active_joint_node {
+                            let in_joint = pf
+                                .source_node
+                                .map(|sn| self.is_node_descendant_of(sn, active_j))
+                                .unwrap_or(false);
+                            if !in_joint {
+                                pf = pf.transform(self.active_joint_delta);
+                            }
+                        }
+                        // Right-handed Y-up basis: +X = t, +Y = n, +Z = -b (det = +1 since t x b = n)
+                        let basis = Mat3::from_cols(pf.t, pf.n, -pf.b);
+                        let extra = parse_rot_scale_scoped(&opts, self, env, scope)?;
+                        Mat4::from_translation(pf.p) * Mat4::from_mat3(basis) * extra
+                    } else {
+                        let local = parse_transform_mat_scoped(&args, &opts, self, env, scope)?;
+                        parent * local
+                    }
+                } else {
+                    let local = parse_transform_mat_scoped(&args, &opts, self, env, scope)?;
+                    parent * local
+                };
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
-                self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, &mut child_scope, parent * local, prefix, counts);
-                self.include_in_bounds = prev_bounds;
+                child_scope.last_emitted_handle = None;
+                self.scope_flags = stmt_flags;
+                let res = self.run_block(&body, &mut child_env, &mut child_scope, world_xform, prefix, counts);
+                self.scope_flags = prev_flags;
                 res?;
+                if let Some(h) = child_scope.last_emitted_handle {
+                    scope.last_emitted_handle = Some(h);
+                }
                 // Propagate handles & declared ports out of `at` blocks
                 for (k, v) in child_scope.handles {
                     if !scope.handles.contains_key(&k) {
@@ -2495,13 +3874,16 @@ impl<'a> ExpandState<'a> {
                 return Ok(());
             }
             "group" => {
-                // `group name [tx ty tz] [rx= ry= rz= s= sx= sy= sz= bounds=0|1] { ... }`
+                // `group name [tx ty tz] [rx= ry= rz= s= sx= sy= sz= bounds=0|1 frame=0|1 verify=0|1 overlap=ok floating=ok ink=0|1] { ... }`
                 let gname = args
                     .first()
                     .ok_or_else(|| IrError::Compile("group requires a name".into()))?;
                 let local = parse_transform_mat_scoped(&args[1..], &opts, self, env, scope)?;
                 let body = stmt.block_stmts()?.to_vec();
                 let path = Self::next_path(prefix, counts, gname);
+                if overlap_ok {
+                    self.auto_ignore_within.push(format!("/{path}"));
+                }
                 let start_idx = self.instances.len();
                 let world_xform = parent * local;
                 let group_node = self.add_node(
@@ -2516,8 +3898,10 @@ impl<'a> ExpandState<'a> {
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
                 child_scope.declared_ports.clear();
+                child_scope.last_emitted_handle = None;
                 let mut sub_counts = HashMap::new();
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
+                self.scope_inst_starts.push(start_idx);
                 let res = self.run_block(
                     &body,
                     &mut child_env,
@@ -2526,7 +3910,8 @@ impl<'a> ExpandState<'a> {
                     &path,
                     &mut sub_counts,
                 );
-                self.include_in_bounds = prev_bounds;
+                self.scope_inst_starts.pop();
+                self.scope_flags = prev_flags;
                 self.current_node = prev_node;
                 res?;
 
@@ -2543,18 +3928,19 @@ impl<'a> ExpandState<'a> {
                 for (pk, pf) in &child_scope.declared_ports {
                     g_ports.insert(pk.clone(), *pf);
                 }
-                scope.handles.insert(
-                    (*gname).to_string(),
-                    PlacedHandle {
-                        name: (*gname).to_string(),
-                        path,
-                        node_id: group_node,
-                        world_xform,
-                        bounds: g_bounds,
-                        instance_indices: inst_indices,
-                        ports: g_ports,
-                    },
-                );
+                let gh = PlacedHandle {
+                    name: (*gname).to_string(),
+                    path,
+                    node_id: group_node,
+                    world_xform,
+                    bounds: g_bounds,
+                    instance_indices: inst_indices,
+                    ports: g_ports,
+                    curve: None,
+                };
+                self.register_handle(&gh);
+                scope.last_emitted_handle = Some(gh.clone());
+                scope.handles.insert((*gname).to_string(), gh);
                 for (sub_k, sub_h) in child_scope.handles {
                     if !scope.handles.contains_key(&sub_k) {
                         scope
@@ -2581,24 +3967,28 @@ impl<'a> ExpandState<'a> {
                     let mappings = parse_paint_remaps(&args)?;
                     let mut id_map: HashMap<u32, u32> = HashMap::new();
                     for (from_tok, to_tok) in mappings {
-                        let from_id = self.resolve_mat(&from_tok, env)?;
-                        let to_id = self.resolve_mat(&to_tok, env)?;
+                        let from_id = self.resolve_mat_scoped(&from_tok, env, scope)?;
+                        let to_id = self.resolve_mat_scoped(&to_tok, env, scope)?;
                         id_map.insert(from_id, to_id);
                     }
                     PaintLayer::Remap(id_map)
                 } else {
-                    let mat_id = self.resolve_mat(args[0], env)?;
+                    let mat_id = self.resolve_mat_scoped(args[0], env, scope)?;
                     PaintLayer::ReplaceAll(mat_id)
                 };
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
+                child_scope.last_emitted_handle = None;
                 self.paint_stack.push(layer);
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let res = self.run_block(&body, &mut child_env, &mut child_scope, parent, prefix, counts);
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 self.paint_stack.pop();
                 res?;
+                if let Some(h) = child_scope.last_emitted_handle {
+                    scope.last_emitted_handle = Some(h);
+                }
                 // Propagate handles & declared ports created inside `paint` so outer statements can reference them
                 for (k, v) in child_scope.handles {
                     if !scope.handles.contains_key(&k) {
@@ -2613,7 +4003,7 @@ impl<'a> ExpandState<'a> {
             "mirror" => {
                 // `mirror [x|y|z|xy|xz|yz] [keep=1] { ... }`
                 let spec = args.first().copied().unwrap_or("x");
-                let keep = opt_num(&opts, "keep", 1.0, env)? != 0.0;
+                let keep = opt_num_scoped(&opts, "keep", 1.0, env, scope)? != 0.0;
                 let mut axes = Vec::new();
                 if spec.contains('x') { axes.push(Vec3::new(-1.0, 1.0, 1.0)); }
                 if spec.contains('y') { axes.push(Vec3::new(1.0, -1.0, 1.0)); }
@@ -2628,7 +4018,7 @@ impl<'a> ExpandState<'a> {
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
                 let orig_handle_keys: HashSet<String> = scope.handles.keys().cloned().collect();
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let res = self.run_block(
                     &body,
                     &mut child_env,
@@ -2637,7 +4027,7 @@ impl<'a> ExpandState<'a> {
                     prefix,
                     counts,
                 );
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 res?;
                 let mut current: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 let mut cur_handles: Vec<(String, PlacedHandle)> = child_scope
@@ -2671,6 +4061,10 @@ impl<'a> ExpandState<'a> {
                             material_id: inst.material_id,
                             path: format!("{}_m{}", inst.path, ax_idx + 1),
                             include_in_bounds: inst.include_in_bounds,
+                            include_in_verify: inst.include_in_verify,
+                            allow_floating: inst.allow_floating,
+                            def_instance: inst.def_instance.clone(),
+                            ink_enabled: inst.ink_enabled,
                             node_id: inst.node_id,
                         });
                     }
@@ -2704,7 +4098,13 @@ impl<'a> ExpandState<'a> {
                         parent * inst.matrix,
                         inst.material_id,
                         inst.path,
-                        inst.include_in_bounds,
+                        ScopeFlags {
+                            include_in_bounds: inst.include_in_bounds,
+                            include_in_verify: inst.include_in_verify,
+                            allow_floating: inst.allow_floating,
+                            ink_enabled: inst.ink_enabled,
+                        },
+                        inst.def_instance,
                         self.current_node,
                     )?;
                 }
@@ -2719,24 +4119,26 @@ impl<'a> ExpandState<'a> {
                         .map(|(pk, pf)| (pk, pf.transform(parent).with_node(self.current_node)))
                         .collect();
                     hh.instance_indices = all_new.clone();
+                    self.register_handle(&hh);
                     scope.handles.insert(hk, hh);
                 }
                 return Ok(());
             }
             "radial" => {
                 // `radial N [r=0 start=0 span=360 axis=y face=1] { ... }`
-                let count = eval_num(
+                let count = eval_num_scoped(
                     args.first().ok_or_else(|| IrError::Compile("radial requires count N".into()))?,
                     env,
+                    scope,
                 )?
                 .round() as i32;
                 if !(1..=2048).contains(&count) {
                     return Err(IrError::Compile("radial count must be 1..2048".into()));
                 }
-                let radius = opt_num(&opts, "r", 0.0, env)?;
-                let start_deg = opt_num(&opts, "start", 0.0, env)?;
-                let span_deg = opt_num(&opts, "span", 360.0, env)?;
-                let face = opt_num(&opts, "face", 1.0, env)? != 0.0;
+                let radius = opt_num_scoped(&opts, "r", 0.0, env, scope)?;
+                let start_deg = opt_num_scoped(&opts, "start", 0.0, env, scope)?;
+                let span_deg = opt_num_scoped(&opts, "span", 360.0, env, scope)?;
+                let face = opt_num_scoped(&opts, "face", 1.0, env, scope)? != 0.0;
                 let axis = opts
                     .iter()
                     .find(|(k, _)| *k == "axis")
@@ -2748,7 +4150,7 @@ impl<'a> ExpandState<'a> {
                 } else {
                     (count - 1) as f32
                 };
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let mut run_res = Ok(());
                 for i in 0..count {
                     if let Err(e) = self.spend(1) {
@@ -2789,47 +4191,51 @@ impl<'a> ExpandState<'a> {
                     child_env.set("a", Value::Num(ang_deg as f64));
                     child_env.set("u", Value::Num(frac as f64));
                     let mut child_scope = scope.clone();
+                    child_scope.declared_ports.clear();
                     if let Err(e) = self.run_block(&body, &mut child_env, &mut child_scope, parent * local, prefix, counts) {
                         run_res = Err(e);
                         break;
                     }
+                    for (pk, pf) in child_scope.declared_ports {
+                        scope.declared_ports.insert(pk, pf);
+                    }
                 }
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 return run_res;
             }
             "grid" => {
                 // `grid nx nz [dx=1 dz=1 centered=1] { ... }` or `grid nx ny nz [dx=1 dy=1 dz=1 centered=1] { ... }`
                 let (nx, ny, nz) = match args.len() {
                     2 => (
-                        eval_num(args[0], env)?.round() as i32,
+                        eval_num_scoped(args[0], env, scope)?.round() as i32,
                         1,
-                        eval_num(args[1], env)?.round() as i32,
+                        eval_num_scoped(args[1], env, scope)?.round() as i32,
                     ),
                     3 => (
-                        eval_num(args[0], env)?.round() as i32,
-                        eval_num(args[1], env)?.round() as i32,
-                        eval_num(args[2], env)?.round() as i32,
+                        eval_num_scoped(args[0], env, scope)?.round() as i32,
+                        eval_num_scoped(args[1], env, scope)?.round() as i32,
+                        eval_num_scoped(args[2], env, scope)?.round() as i32,
                     ),
                     _ => {
-                        return Err(IrError::Compile(
-                            "grid expects `grid nx nz [dx=.. dz=..]` or `grid nx ny nz [dx=.. dy=.. dz=..]`"
-                                .into(),
-                        ))
+                        return Err(IrError::Compile(format!(
+                            "grid expects `grid nx nz [dx=.. dz=..]` or `grid nx ny nz [dx=.. dy=.. dz=..]`{}",
+                            positional_split_hint(&args)
+                        )))
                     }
                 };
                 if nx < 1 || ny < 1 || nz < 1 || (nx as i64 * ny as i64 * nz as i64) > 10_000 {
                     return Err(IrError::Compile("grid cell count must be 1..10000".into()));
                 }
-                let dx = opt_num(&opts, "dx", 1.0, env)?;
-                let dy = opt_num(&opts, "dy", 1.0, env)?;
-                let dz = opt_num(&opts, "dz", 1.0, env)?;
-                let centered = opt_num(&opts, "centered", 1.0, env)? != 0.0;
+                let dx = opt_num_scoped(&opts, "dx", 1.0, env, scope)?;
+                let dy = opt_num_scoped(&opts, "dy", 1.0, env, scope)?;
+                let dz = opt_num_scoped(&opts, "dz", 1.0, env, scope)?;
+                let centered = opt_num_scoped(&opts, "centered", 1.0, env, scope)? != 0.0;
                 let ox = if centered { (nx - 1) as f32 * 0.5 } else { 0.0 };
                 let oy = if centered { (ny - 1) as f32 * 0.5 } else { 0.0 };
                 let oz = if centered { (nz - 1) as f32 * 0.5 } else { 0.0 };
                 let body = stmt.block_stmts()?.to_vec();
                 let mut lin = 0i32;
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let mut run_res = Ok(());
                 'grid_outer: for iy in 0..ny {
                     for iz in 0..nz {
@@ -2849,21 +4255,30 @@ impl<'a> ExpandState<'a> {
                             child_env.set("iz", Value::Num(iz as f64));
                             child_env.set("i", Value::Num(lin as f64));
                             let mut child_scope = scope.clone();
+                            child_scope.declared_ports.clear();
                             if let Err(e) = self.run_block(&body, &mut child_env, &mut child_scope, parent * tr, prefix, counts) {
                                 run_res = Err(e);
                                 break 'grid_outer;
+                            }
+                            for (pk, pf) in child_scope.declared_ports {
+                                scope.declared_ports.insert(pk, pf);
                             }
                             lin += 1;
                         }
                     }
                 }
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 return run_res;
             }
             "joint" => {
                 // Supports BOTH:
                 // v1: `joint name px py pz ax ay az angle_expr [local=0|1] { ... }`
                 // v2: `joint name at <port_or_vec3> axis=(ax,ay,az) angle=<expr> [local=0|1] { ... }`
+                let inv_parent = if Mat3::from_mat4(parent).determinant().abs() > 1e-12 {
+                    parent.inverse()
+                } else {
+                    Mat4::IDENTITY
+                };
                 let (jname, pivot, axis, ang, local_frame, angle_expr_opt) = if args.len() == 8 {
                     let jname = args[0];
                     let pivot = Vec3::new(
@@ -2878,33 +4293,30 @@ impl<'a> ExpandState<'a> {
                     )
                     .normalize_or_zero();
                     let ang = self.eval_scoped_num(args[7], env, scope)?.to_radians();
-                    let local_frame = opt_num(&opts, "local", 0.0, env)? != 0.0;
+                    let local_frame = opt_num_scoped(&opts, "local", 0.0, env, scope)? != 0.0;
                     (jname, pivot, axis, ang, local_frame, Some(args[7]))
                 } else if !args.is_empty()
                     && (args.get(1) == Some(&"at") || opts.iter().any(|(k, _)| *k == "axis" || *k == "angle"))
                 {
                     let jname = args[0];
-                    let pivot_world = if args.get(1) == Some(&"at") && args.len() >= 3 {
-                        if let Ok((pf, _, _)) = self.resolve_port_target(args[2], scope) {
-                            pf.p
+                    // B3 fix: port targets (`pf.p`) are in world space and convert to parent-local
+                    // via `inv_parent`, whereas literal `(x, y, z)` / expressions are already in
+                    // parent-local coordinates (consistent with v1 `joint` and child geometry).
+                    let pivot = if args.get(1) == Some(&"at") && args.len() >= 3 {
+                        if let Ok((pf, _, _)) = self.resolve_port_target(args[2], env, scope) {
+                            inv_parent.transform_point3(pf.p)
                         } else {
                             self.eval_scoped_vec3(args[2], env, scope)?
                         }
                     } else if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "at" || *k == "pivot") {
-                        if let Ok((pf, _, _)) = self.resolve_port_target(v, scope) {
-                            pf.p
+                        if let Ok((pf, _, _)) = self.resolve_port_target(v, env, scope) {
+                            inv_parent.transform_point3(pf.p)
                         } else {
                             self.eval_scoped_vec3(v, env, scope)?
                         }
                     } else {
                         Vec3::ZERO
                     };
-                    let inv_parent = if Mat3::from_mat4(parent).determinant().abs() > 1e-12 {
-                        parent.inverse()
-                    } else {
-                        Mat4::IDENTITY
-                    };
-                    let pivot = inv_parent.transform_point3(pivot_world);
                     let axis_v = if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "axis") {
                         self.eval_scoped_vec3(v, env, scope)?
                     } else {
@@ -2917,12 +4329,13 @@ impl<'a> ExpandState<'a> {
                     } else {
                         0.0
                     };
-                    let local_frame = opt_num(&opts, "local", 0.0, env)? != 0.0;
+                    let local_frame = opt_num_scoped(&opts, "local", 0.0, env, scope)? != 0.0;
                     (jname, pivot, axis_v, ang_deg.to_radians(), local_frame, angle_expr_opt)
                 } else {
-                    return Err(IrError::Compile(
-                        "joint expects: joint name px py pz ax ay az angle [local=1] { ... } OR joint name at <port> axis=(ax,ay,az) angle=<deg> { ... }".into(),
-                    ));
+                    return Err(IrError::Compile(format!(
+                        "joint expects: joint name px py pz ax ay az angle [local=1] {{ ... }} OR joint name at <port_or_vec3> axis=(ax,ay,az) angle=<deg> {{ ... }}{}",
+                        positional_split_hint(&args)
+                    )));
                 };
 
                 // Deterministically sample `(time_s, angle_rad)` keyframes over `[0, timeline.duration]`
@@ -2963,18 +4376,21 @@ impl<'a> ExpandState<'a> {
                     }
                 };
 
+                let rot_around_pivot = if axis.length_squared() > 0.5 {
+                    Mat4::from_translation(pivot)
+                        * Mat4::from_axis_angle(axis, ang)
+                        * Mat4::from_translation(-pivot)
+                } else {
+                    Mat4::IDENTITY
+                };
                 let rot = if local_frame {
                     if axis.length_squared() > 0.5 {
                         Mat4::from_translation(pivot) * Mat4::from_axis_angle(axis, ang)
                     } else {
                         Mat4::from_translation(pivot)
                     }
-                } else if axis.length_squared() > 0.5 {
-                    Mat4::from_translation(pivot)
-                        * Mat4::from_axis_angle(axis, ang)
-                        * Mat4::from_translation(-pivot)
                 } else {
-                    Mat4::IDENTITY
+                    rot_around_pivot
                 };
 
                 let world_xform = parent * rot;
@@ -2993,13 +4409,9 @@ impl<'a> ExpandState<'a> {
                     world_xform,
                 );
 
-                // World-space rotation delta introduced by this joint (for attaching to pre-joint ports inside the joint)
-                let inv_parent = if Mat3::from_mat4(parent).determinant().abs() > 1e-12 {
-                    parent.inverse()
-                } else {
-                    Mat4::IDENTITY
-                };
-                let this_joint_delta = parent * rot * inv_parent;
+                // World-space rotation delta around the joint pivot (for attaching to pre-joint ports
+                // inside the joint without double-offsetting when `local=1`)
+                let this_joint_delta = parent * rot_around_pivot * inv_parent;
 
                 let prev_node = self.current_node;
                 let prev_jdelta = self.active_joint_delta;
@@ -3011,11 +4423,16 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let path = Self::next_path(prefix, counts, jname);
+                if overlap_ok {
+                    self.auto_ignore_within.push(format!("/{path}"));
+                }
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
                 child_scope.declared_ports.clear();
+                child_scope.last_emitted_handle = None;
                 let mut sub_counts = HashMap::new();
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
+                self.scope_inst_starts.push(start_idx);
                 let res = self.run_block(
                     &body,
                     &mut child_env,
@@ -3024,7 +4441,8 @@ impl<'a> ExpandState<'a> {
                     &path,
                     &mut sub_counts,
                 );
-                self.include_in_bounds = prev_bounds;
+                self.scope_inst_starts.pop();
+                self.scope_flags = prev_flags;
                 self.current_node = prev_node;
                 self.active_joint_delta = prev_jdelta;
                 self.active_joint_node = prev_jnode;
@@ -3047,18 +4465,19 @@ impl<'a> ExpandState<'a> {
                     }
                     j_ports.insert(pk, pf);
                 }
-                scope.handles.insert(
-                    jname.to_string(),
-                    PlacedHandle {
-                        name: jname.to_string(),
-                        path,
-                        node_id: joint_node,
-                        world_xform,
-                        bounds: j_bounds,
-                        instance_indices: inst_indices,
-                        ports: j_ports,
-                    },
-                );
+                let jh = PlacedHandle {
+                    name: jname.to_string(),
+                    path,
+                    node_id: joint_node,
+                    world_xform,
+                    bounds: j_bounds,
+                    instance_indices: inst_indices,
+                    ports: j_ports,
+                    curve: None,
+                };
+                self.register_handle(&jh);
+                scope.last_emitted_handle = Some(jh.clone());
+                scope.handles.insert(jname.to_string(), jh);
                 for (sub_k, sub_h) in child_scope.handles {
                     if !scope.handles.contains_key(&sub_k) {
                         scope.handles.insert(format!("{jname}/{sub_k}"), sub_h);
@@ -3066,11 +4485,59 @@ impl<'a> ExpandState<'a> {
                 }
                 return Ok(());
             }
-            "camera" if args.len() == 6 || args.len() == 7 => {
-                let eye = [eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?];
-                let target = [eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?];
-                let fov = if args.len() == 7 { eval_num(args[6], env)? } else { 42.0 };
-                *self.camera = Some(CameraSpec { eye, target, fov: fov.clamp(5.0, 150.0) });
+            "camera" if args.len() == 6 || args.len() == 7 || args.len() == 8 => {
+                // Unnamed: `camera ex ey ez tx ty tz [fov] [near=...] [far=...]`
+                // Named:   `camera <name> ex ey ez tx ty tz [fov] [near=...] [far=...]`
+                let (cam_name, coord_args): (Option<String>, &[&str]) = if args.len() == 8 {
+                    (Some(strip_quotes(args[0]).to_string()), &args[1..])
+                } else if args.len() == 7 {
+                    if self.eval_scoped_num(args[0], env, scope).is_ok() {
+                        (None, &args[..])
+                    } else {
+                        (Some(strip_quotes(args[0]).to_string()), &args[1..])
+                    }
+                } else {
+                    (None, &args[..])
+                };
+                let eye = [
+                    self.eval_scoped_num(coord_args[0], env, scope)?,
+                    self.eval_scoped_num(coord_args[1], env, scope)?,
+                    self.eval_scoped_num(coord_args[2], env, scope)?,
+                ];
+                let target = [
+                    self.eval_scoped_num(coord_args[3], env, scope)?,
+                    self.eval_scoped_num(coord_args[4], env, scope)?,
+                    self.eval_scoped_num(coord_args[5], env, scope)?,
+                ];
+                let fov = if coord_args.len() == 7 {
+                    self.eval_scoped_num(coord_args[6], env, scope)?
+                } else {
+                    42.0
+                };
+                let near = opts
+                    .iter()
+                    .find(|(k, _)| *k == "near")
+                    .map(|(_, v)| self.eval_scoped_num(v, env, scope))
+                    .transpose()?
+                    .map(|v| v.max(1e-4));
+                let far = opts
+                    .iter()
+                    .find(|(k, _)| *k == "far")
+                    .map(|(_, v)| self.eval_scoped_num(v, env, scope))
+                    .transpose()?
+                    .map(|v| v.max(0.1));
+                let spec = CameraSpec {
+                    eye,
+                    target,
+                    fov: fov.clamp(5.0, 150.0),
+                    near,
+                    far,
+                };
+                if let Some(name) = cam_name {
+                    self.cameras.insert(name, spec);
+                } else {
+                    *self.camera = Some(spec);
+                }
                 return Ok(());
             }
             "sky" if args.len() <= 3 => {
@@ -3078,26 +4545,26 @@ impl<'a> ExpandState<'a> {
                     self.sky.color = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
                 }
                 if args.len() >= 2 {
-                    self.sky.ambient = eval_num(args[1], env)?.max(0.0);
+                    self.sky.ambient = eval_num_scoped(args[1], env, scope)?.max(0.0);
                 }
                 if args.len() >= 3 {
-                    self.sky.fog = eval_num(args[2], env)?.max(0.0);
+                    self.sky.fog = eval_num_scoped(args[2], env, scope)?.max(0.0);
                 }
                 for (k, v) in &opts {
                     let clean_v = v.trim_end_matches(',');
                     match *k {
-                        "studio" => self.sky.studio_ibl = eval_num(clean_v, env)? != 0.0,
+                        "studio" => self.sky.studio_ibl = eval_num_scoped(clean_v, env, scope)? != 0.0,
                         "envmap" | "hdri" => {
                             let s = strip_quotes(clean_v);
                             if !s.is_empty() {
                                 self.sky.envmap_path = Some(s.to_string());
                             }
                         }
-                        "env_exposure" => self.sky.env_exposure = eval_num(clean_v, env)?.max(0.0),
-                        "env_rot" => self.sky.env_rot = eval_num(clean_v, env)?,
-                        "env_bg" => self.sky.env_bg = eval_num(clean_v, env)? != 0.0,
-                        "ambient" => self.sky.ambient = eval_num(clean_v, env)?.max(0.0),
-                        "fog" => self.sky.fog = eval_num(clean_v, env)?.max(0.0),
+                        "env_exposure" => self.sky.env_exposure = eval_num_scoped(clean_v, env, scope)?.max(0.0),
+                        "env_rot" => self.sky.env_rot = eval_num_scoped(clean_v, env, scope)?,
+                        "env_bg" => self.sky.env_bg = eval_num_scoped(clean_v, env, scope)? != 0.0,
+                        "ambient" => self.sky.ambient = eval_num_scoped(clean_v, env, scope)?.max(0.0),
+                        "fog" => self.sky.fog = eval_num_scoped(clean_v, env, scope)?.max(0.0),
                         _ => {}
                     }
                 }
@@ -3120,18 +4587,18 @@ impl<'a> ExpandState<'a> {
                                 self.sky.color = hex_to_linear_rgb(strip_quotes(&val_str))
                                     .map_err(studio_lang::LangError::from)?;
                             }
-                            "ambient" => self.sky.ambient = eval_num(&val_str, env)?.max(0.0),
-                            "fog" => self.sky.fog = eval_num(&val_str, env)?.max(0.0),
-                            "studio" => self.sky.studio_ibl = eval_num(&val_str, env)? != 0.0,
+                            "ambient" => self.sky.ambient = eval_num_scoped(&val_str, env, scope)?.max(0.0),
+                            "fog" => self.sky.fog = eval_num_scoped(&val_str, env, scope)?.max(0.0),
+                            "studio" => self.sky.studio_ibl = eval_num_scoped(&val_str, env, scope)? != 0.0,
                             "envmap" | "hdri" => {
                                 let p = strip_quotes(&val_str);
                                 if !p.is_empty() {
                                     self.sky.envmap_path = Some(p.to_string());
                                 }
                             }
-                            "env_exposure" => self.sky.env_exposure = eval_num(&val_str, env)?.max(0.0),
-                            "env_rot" => self.sky.env_rot = eval_num(&val_str, env)?,
-                            "env_bg" => self.sky.env_bg = eval_num(&val_str, env)? != 0.0,
+                            "env_exposure" => self.sky.env_exposure = eval_num_scoped(&val_str, env, scope)?.max(0.0),
+                            "env_rot" => self.sky.env_rot = eval_num_scoped(&val_str, env, scope)?,
+                            "env_bg" => self.sky.env_bg = eval_num_scoped(&val_str, env, scope)? != 0.0,
                             other => {
                                 return Err(IrError::Compile(format!("sky: unknown field '{other}'")));
                             }
@@ -3143,31 +4610,74 @@ impl<'a> ExpandState<'a> {
             "sun" if args.len() == 5 => {
                 *self.explicit_sun_authored = true;
                 self.sky.sun_color = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
-                self.sky.sun_strength = eval_num(args[1], env)?.max(0.0);
-                let d = Vec3::new(eval_num(args[2], env)?, eval_num(args[3], env)?, eval_num(args[4], env)?)
-                    .normalize_or_zero();
+                self.sky.sun_strength = eval_num_scoped(args[1], env, scope)?.max(0.0);
+                let d = Vec3::new(
+                    eval_num_scoped(args[2], env, scope)?,
+                    eval_num_scoped(args[3], env, scope)?,
+                    eval_num_scoped(args[4], env, scope)?,
+                )
+                .normalize_or_zero();
                 if d.length_squared() < 1e-6 {
                     return Err(IrError::Compile("sun direction must be nonzero".into()));
                 }
                 self.sky.sun_dir = d.to_array();
+                if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "shadow_extent") {
+                    self.sky.shadow_extent = Some(eval_num_scoped(v, env, scope)?.max(0.1));
+                }
+                if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "shadow_focus") {
+                    let s = strip_quotes(v).trim();
+                    if !s.is_empty() {
+                        self.sky.shadow_focus = Some(s.to_string());
+                    }
+                }
                 return Ok(());
             }
-            "light" if args.len() == 5 || args.len() == 6 => {
+            "light" if args.len() == 4 || args.len() == 5 || args.len() == 6 => {
                 if self.lights.len() >= 32 {
                     return Err(IrError::Compile("at most 32 local lights per view".into()));
                 }
                 let col = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
                 let pos = parent.transform_point3(Vec3::new(
-                    eval_num(args[1], env)?,
-                    eval_num(args[2], env)?,
-                    eval_num(args[3], env)?,
+                    eval_num_scoped(args[1], env, scope)?,
+                    eval_num_scoped(args[2], env, scope)?,
+                    eval_num_scoped(args[3], env, scope)?,
                 ));
-                let radius = eval_num(args[4], env)?.max(0.01);
-                let power = if args.len() == 6 { eval_num(args[5], env)?.max(0.0) } else { 3.0 };
+                let range_opt = opts
+                    .iter()
+                    .find(|(k, _)| *k == "range" || *k == "radius")
+                    .map(|(_, v)| eval_num_scoped(v, env, scope))
+                    .transpose()?;
+                let radius = if args.len() >= 5 {
+                    range_opt.unwrap_or(eval_num_scoped(args[4], env, scope)?)
+                } else if let Some(r) = range_opt {
+                    r
+                } else {
+                    return Err(IrError::Compile(
+                        "light expects a 5th positional range/radius or `range=<m>` option (e.g. `light #ffd090 x y z 6.0 3.0` or `light #ffd090 x y z range=6.0 power=3.0`)".into(),
+                    ));
+                };
+                let radius = radius.max(0.01);
+                if radius <= 0.05 {
+                    self.rig_warnings.push(format!(
+                        "light at ({:.2}, {:.2}, {:.2}) has very small range={:.3} m (light attenuates to 0 at distance >= range; use range=3..12 for room/street illumination)",
+                        pos.x, pos.y, pos.z, radius
+                    ));
+                }
+                let power_opt = opts
+                    .iter()
+                    .find(|(k, _)| *k == "power")
+                    .map(|(_, v)| eval_num_scoped(v, env, scope))
+                    .transpose()?;
+                let power = if args.len() == 6 {
+                    power_opt.unwrap_or(eval_num_scoped(args[5], env, scope)?)
+                } else {
+                    power_opt.unwrap_or(3.0)
+                }
+                .max(0.0);
                 let cast_shadow = opts
                     .iter()
                     .find(|(k, _)| *k == "shadow")
-                    .map(|(_, v)| eval_num(v, env).unwrap_or(1.0) != 0.0)
+                    .map(|(_, v)| eval_num_scoped(v, env, scope).unwrap_or(1.0) != 0.0)
                     .unwrap_or(true);
                 self.lights.push(LightIr {
                     position: pos.to_array(),
@@ -3180,7 +4690,7 @@ impl<'a> ExpandState<'a> {
             }
             "timeline" => {
                 for (k, v) in &opts {
-                    let n = eval_num(v, env)?;
+                    let n = eval_num_scoped(v, env, scope)?;
                     match *k {
                         "duration" => self.timeline.duration = n.max(0.1),
                         "fps" => self.timeline.fps = n.clamp(1.0, 60.0),
@@ -3197,26 +4707,36 @@ impl<'a> ExpandState<'a> {
                 if args.is_empty() {
                     return Err(IrError::Compile(format!("{op} requires a material and geometry args")));
                 }
-                let mat_id = self.resolve_mat(args[0], env)?;
-                let (mesh, local_pose) = self.build_shape(op, &args[1..], &opts, env)?;
+                let mat_id = self.resolve_mat_scoped(args[0], env, scope)?;
+                let (mesh, local_pose) = self.build_shape(op, &args[1..], &opts, env, scope)?;
                 let path = Self::next_path(prefix, counts, op);
-                return self.push_instance(mesh, parent * local_pose, mat_id, path, stmt_bounds);
+                return self.push_instance(mesh, parent * local_pose, mat_id, path, stmt_flags);
             }
             "surface" => {
-                // `surface M nu nv x_expr y_expr z_expr [thickness=0] [back_mat=M2] [sharp=85]`
-                if args.len() != 6 {
-                    return Err(IrError::Compile(
-                        "surface requires: surface M nu nv x_expr y_expr z_expr".into(),
-                    ));
+                // Forms:
+                // 1. `surface M nu nv x_expr y_expr z_expr [thickness=0] [back_mat=M2] [sharp=85]`
+                // 2. `surface M nu nv [thickness=0] [back_mat=M2] [sharp=85] { let ...; let x = ...; let y = ...; let z = ... }`
+                if args.len() != 6 && !(args.len() == 3 && stmt.block.is_some()) {
+                    return Err(IrError::Compile(format!(
+                        "surface requires: surface M nu nv x_expr y_expr z_expr OR surface M nu nv {{ let ... }} (got {} args){}",
+                        args.len(),
+                        positional_split_hint(&args)
+                    )));
                 }
-                let mat_id = self.resolve_mat(args[0], env)?;
-                let thickness = opt_num(&opts, "thickness", 0.0, env)?;
-                let sharp = opt_num(&opts, "sharp", 85.0, env)?;
+                let mat_id = self.resolve_mat_scoped(args[0], env, scope)?;
+                let thickness = opt_num_scoped(&opts, "thickness", 0.0, env, scope)?;
+                let sharp = opt_num_scoped(&opts, "sharp", 85.0, env, scope)?;
                 let back_mat_name = opts
                     .iter()
                     .find(|(k, _)| *k == "back_mat")
                     .map(|(_, v)| *v);
-                let (base_mesh, local_pose) = self.build_shape("surface", &args[1..], &opts, env)?;
+                let block_slice = if stmt.block.is_some() {
+                    Some(stmt.block_stmts()?)
+                } else {
+                    None
+                };
+                let (base_mesh, local_pose) =
+                    self.build_surface_mesh(&args[1..], &opts, block_slice, env, scope)?;
                 let path = Self::next_path(prefix, counts, "surface");
                 let xform = parent * local_pose;
 
@@ -3233,7 +4753,7 @@ impl<'a> ExpandState<'a> {
                 };
 
                 if let Some(bm_name) = back_mat_name {
-                    let back_mat_id = self.resolve_mat(bm_name, env)?;
+                    let back_mat_id = self.resolve_mat_scoped(bm_name, env, scope)?;
                     let t = if thickness.abs() < 1e-6 { 0.004 } else { thickness };
                     let pair_hash = blake3::hash(
                         format!("surf_split:{base_hash}:{t:.5}:{sharp:.1}").as_bytes(),
@@ -3262,13 +4782,13 @@ impl<'a> ExpandState<'a> {
                             .get_or_build_mesh(&back_key, self.stats, || unreachable!())?;
                         (f_arc, b_arc)
                     };
-                    self.push_instance(front_mesh, xform, mat_id, path.clone(), stmt_bounds)?;
+                    self.push_instance(front_mesh, xform, mat_id, path.clone(), stmt_flags)?;
                     return self.push_instance(
                         back_mesh,
                         xform,
                         back_mat_id,
                         format!("{path}_back"),
-                        stmt_bounds,
+                        stmt_flags,
                     );
                 } else if thickness.abs() > 1e-6 {
                     let key = blake3::hash(
@@ -3279,9 +4799,9 @@ impl<'a> ExpandState<'a> {
                     let solid = self
                         .compiler
                         .get_or_build_mesh(&key, self.stats, || make_shell(&base_mesh, thickness, sharp))?;
-                    return self.push_instance(solid, xform, mat_id, path, stmt_bounds);
+                    return self.push_instance(solid, xform, mat_id, path, stmt_flags);
                 } else {
-                    return self.push_instance(base_mesh, xform, mat_id, path, stmt_bounds);
+                    return self.push_instance(base_mesh, xform, mat_id, path, stmt_flags);
                 }
             }
             "sdf" => {
@@ -3289,11 +4809,11 @@ impl<'a> ExpandState<'a> {
                 if args.is_empty() {
                     return Err(IrError::Compile("sdf requires a material".into()));
                 }
-                let mat_id = self.resolve_mat(args[0], env)?;
-                let res = opt_num(&opts, "res", 40.0, env)?.round() as usize;
-                let local = parse_transform_mat(&args[1..], &opts, env)?;
+                let mat_id = self.resolve_mat_scoped(args[0], env, scope)?;
+                let res = opt_num_scoped(&opts, "res", 40.0, env, scope)?.round() as usize;
+                let local = parse_transform_mat_scoped(&args[1..], &opts, self, env, scope)?;
                 let body = stmt.block_stmts()?;
-                let node = parse_sdf_block(body, env)?;
+                let node = parse_sdf_block(body, env, scope)?;
                 let cache_key = blake3::hash(format!("sdf:{res}:{node:?}").as_bytes())
                     .to_hex()
                     .to_string();
@@ -3301,19 +4821,19 @@ impl<'a> ExpandState<'a> {
                     .compiler
                     .get_or_build_mesh(&cache_key, self.stats, || polygonize_sdf(&node, res))?;
                 let path = Self::next_path(prefix, counts, "sdf");
-                return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
+                return self.push_instance(mesh, parent * local, mat_id, path, stmt_flags);
             }
             "subd" => {
                 // `subd M [levels=2] [sharp=70] [mirror=x|y|z] [bounds=0|1] { v x y z; ...; f i0 i1 i2 i3; ...; crease a b s; }`
                 if args.is_empty() {
                     return Err(IrError::Compile("subd requires a material".into()));
                 }
-                let mat_id = self.resolve_mat(args[0], env)?;
-                let levels = opt_num(&opts, "levels", 2.0, env)?.round() as usize;
-                let sharp = opt_num(&opts, "sharp", 70.0, env)?;
+                let mat_id = self.resolve_mat_scoped(args[0], env, scope)?;
+                let levels = opt_num_scoped(&opts, "levels", 2.0, env, scope)?.round() as usize;
+                let sharp = opt_num_scoped(&opts, "sharp", 70.0, env, scope)?;
                 let mirror_axis = parse_mirror_axis(&opts)?;
-                let local = parse_transform_mat(&args[1..], &opts, env)?;
-                let mut cage = parse_subd_block(stmt.block_stmts()?, env)?;
+                let local = parse_transform_mat_scoped(&args[1..], &opts, self, env, scope)?;
+                let mut cage = parse_subd_block(stmt.block_stmts()?, env, scope)?;
                 if let Some(ax) = mirror_axis {
                     cage = mirror_cage(&cage, ax, 1e-4);
                 }
@@ -3324,26 +4844,26 @@ impl<'a> ExpandState<'a> {
                     subdivide_catmull_clark(&cage, levels, sharp)
                 })?;
                 let path = Self::next_path(prefix, counts, "subd");
-                return self.push_instance(mesh, parent * local, mat_id, path, stmt_bounds);
+                return self.push_instance(mesh, parent * local, mat_id, path, stmt_flags);
             }
             "subd_loft" => {
                 // `subd_loft M [levels=2] [sharp=70] [cap=1] [closed=0] [mirror=x|y|z] [crease_cols=i0,i1] [crease_weight=2.0] [thickness=0] [back_mat=M2] [tx ty tz] [rot/scale] { ring [z=...] [crease=...] x0,y0 ...; ... }`
                 if args.is_empty() {
                     return Err(IrError::Compile("subd_loft requires a material".into()));
                 }
-                let mat_id = self.resolve_mat(args[0], env)?;
-                let levels = opt_num(&opts, "levels", 2.0, env)?.round() as usize;
-                let sharp = opt_num(&opts, "sharp", 70.0, env)?;
-                let cap = opt_num(&opts, "cap", 1.0, env)? > 0.5;
-                let closed = opt_num(&opts, "closed", 0.0, env)? > 0.5;
+                let mat_id = self.resolve_mat_scoped(args[0], env, scope)?;
+                let levels = opt_num_scoped(&opts, "levels", 2.0, env, scope)?.round() as usize;
+                let sharp = opt_num_scoped(&opts, "sharp", 70.0, env, scope)?;
+                let cap = opt_num_scoped(&opts, "cap", 1.0, env, scope)? > 0.5;
+                let closed = opt_num_scoped(&opts, "closed", 0.0, env, scope)? > 0.5;
                 let mirror_axis = parse_mirror_axis(&opts)?;
-                let crease_weight = opt_num(&opts, "crease_weight", 2.0, env)?.max(0.0);
+                let crease_weight = opt_num_scoped(&opts, "crease_weight", 2.0, env, scope)?.max(0.0);
                 let col_creases: Vec<(usize, f32)> = if let Some((_, cols_spec)) =
                     opts.iter().find(|(k, _)| *k == "crease_cols")
                 {
                     let mut out = Vec::new();
                     for tok in cols_spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                        let idx = eval_num(tok, env)?.round();
+                        let idx = eval_num_scoped(tok, env, scope)?.round();
                         if idx < 0.0 {
                             return Err(IrError::Compile(format!(
                                 "subd_loft crease_cols index must be >= 0, got '{tok}'"
@@ -3355,16 +4875,16 @@ impl<'a> ExpandState<'a> {
                 } else {
                     Vec::new()
                 };
-                let thickness = opt_num(&opts, "thickness", 0.0, env)?;
+                let thickness = opt_num_scoped(&opts, "thickness", 0.0, env, scope)?;
                 let back_mat_name = opts
                     .iter()
                     .find(|(k, _)| *k == "back_mat")
                     .map(|(_, v)| *v);
-                let local = parse_transform_mat(&args[1..], &opts, env)?;
+                let local = parse_transform_mat_scoped(&args[1..], &opts, self, env, scope)?;
                 let mut rings = Vec::new();
                 let mut ring_creases = Vec::new();
                 let mut loft_env = env.clone();
-                collect_subd_loft_rings(stmt.block_stmts()?, &mut loft_env, &mut rings, &mut ring_creases)?;
+                collect_subd_loft_rings(stmt.block_stmts()?, &mut loft_env, scope, &mut rings, &mut ring_creases)?;
                 let cage = build_subd_loft_cage(
                     &rings,
                     &ring_creases,
@@ -3384,7 +4904,7 @@ impl<'a> ExpandState<'a> {
                 let path = Self::next_path(prefix, counts, "subd_loft");
                 let xform = parent * local;
                 if let Some(bm_name) = back_mat_name {
-                    let back_mat_id = self.resolve_mat(bm_name, env)?;
+                    let back_mat_id = self.resolve_mat_scoped(bm_name, env, scope)?;
                     let t = if thickness.abs() < 1e-6 { 0.004 } else { thickness };
                     let pair_hash = blake3::hash(
                         format!("subd_split:{cache_key}:{t:.5}:{sharp:.1}").as_bytes(),
@@ -3413,13 +4933,13 @@ impl<'a> ExpandState<'a> {
                             .get_or_build_mesh(&back_key, self.stats, || unreachable!())?;
                         (f_arc, b_arc)
                     };
-                    self.push_instance(front_mesh, xform, mat_id, path.clone(), stmt_bounds)?;
+                    self.push_instance(front_mesh, xform, mat_id, path.clone(), stmt_flags)?;
                     return self.push_instance(
                         back_mesh,
                         xform,
                         back_mat_id,
                         format!("{path}_back"),
-                        stmt_bounds,
+                        stmt_flags,
                     );
                 } else if thickness.abs() > 1e-6 {
                     let shell_key = blake3::hash(
@@ -3430,25 +4950,26 @@ impl<'a> ExpandState<'a> {
                     let solid = self.compiler.get_or_build_mesh(&shell_key, self.stats, || {
                         make_shell(&base_mesh, thickness, sharp)
                     })?;
-                    return self.push_instance(solid, xform, mat_id, path, stmt_bounds);
+                    return self.push_instance(solid, xform, mat_id, path, stmt_flags);
                 } else {
-                    return self.push_instance(base_mesh, xform, mat_id, path, stmt_bounds);
+                    return self.push_instance(base_mesh, xform, mat_id, path, stmt_flags);
                 }
             }
             "shell" => {
                 // `shell thickness { ... }`
-                let thickness = eval_num(
+                let thickness = eval_num_scoped(
                     args.first().ok_or_else(|| IrError::Compile("shell requires thickness".into()))?,
                     env,
+                    scope,
                 )?;
-                let sharp = opt_num(&opts, "sharp", 50.0, env)?;
+                let sharp = opt_num_scoped(&opts, "sharp", 50.0, env, scope)?;
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let res = self.run_block(&body, &mut child_env, &mut child_scope, Mat4::IDENTITY, prefix, counts);
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 for inst in produced {
@@ -3463,28 +4984,46 @@ impl<'a> ExpandState<'a> {
                     let shelled = self
                         .compiler
                         .get_or_build_mesh(&key, self.stats, || make_shell(&baked, thickness, sharp))?;
-                    self.push_instance(shelled, parent, inst.material_id, inst.path, inst.include_in_bounds)?;
+                    self.push_instance_raw(
+                        shelled,
+                        parent,
+                        inst.material_id,
+                        inst.path,
+                        ScopeFlags {
+                            include_in_bounds: inst.include_in_bounds,
+                            include_in_verify: inst.include_in_verify,
+                            allow_floating: inst.allow_floating,
+                            ink_enabled: inst.ink_enabled,
+                        },
+                        inst.def_instance,
+                        self.current_node,
+                    )?;
                 }
                 return Ok(());
             }
             "warp" => {
                 // `warp X Y Z [n=3] { ... }`
                 if args.len() != 3 {
-                    return Err(IrError::Compile("warp requires 3 expressions: X Y Z".into()));
+                    return Err(IrError::Compile(format!(
+                        "warp requires 3 expressions: X Y Z (got {} args){}",
+                        args.len(),
+                        positional_split_hint(&args)
+                    )));
                 }
-                let n = opt_num(&opts, "n", 1.0, env)?.round().clamp(1.0, 12.0) as usize;
-                let ex = parse_expr(args[0])?;
-                let ey = parse_expr(args[1])?;
-                let ez = parse_expr(args[2])?;
+                let n = opt_num_scoped(&opts, "n", 1.0, env, scope)?.round().clamp(1.0, 12.0) as usize;
+                let ex = rewrite_spatial_expr_full(parse_expr(args[0])?, env, scope, Some(self));
+                let ey = rewrite_spatial_expr_full(parse_expr(args[1])?, env, scope, Some(self));
+                let ez = rewrite_spatial_expr_full(parse_expr(args[2])?, env, scope, Some(self));
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let res = self.run_block(&body, &mut child_env, &mut child_scope, Mat4::IDENTITY, prefix, counts);
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
+                let mut locals: Vec<(&str, Value)> = Vec::with_capacity(3);
                 for inst in produced {
                     let t_g = Instant::now();
                     let mut m = inst.mesh.transform(inst.matrix);
@@ -3493,13 +5032,13 @@ impl<'a> ExpandState<'a> {
                     }
                     let mut new_verts = Vec::with_capacity(m.vertices.len());
                     for v in &m.vertices {
-                        let mut v_env = env.clone();
-                        v_env.set("x", Value::Num(v.pos[0] as f64));
-                        v_env.set("y", Value::Num(v.pos[1] as f64));
-                        v_env.set("z", Value::Num(v.pos[2] as f64));
-                        let nx = eval_expr(&ex, &v_env)?.as_num()? as f32;
-                        let ny = eval_expr(&ey, &v_env)?.as_num()? as f32;
-                        let nz = eval_expr(&ez, &v_env)?.as_num()? as f32;
+                        locals.clear();
+                        locals.push(("x", Value::Num(v.pos[0] as f64)));
+                        locals.push(("y", Value::Num(v.pos[1] as f64)));
+                        locals.push(("z", Value::Num(v.pos[2] as f64)));
+                        let nx = eval_expr_with_locals(&ex, env, &mut locals)?.as_num()? as f32;
+                        let ny = eval_expr_with_locals(&ey, env, &mut locals)?.as_num()? as f32;
+                        let nz = eval_expr_with_locals(&ez, env, &mut locals)?.as_num()? as f32;
                         new_verts.push(Vertex::new(Vec3::new(nx, ny, nz), Vec3::Y, Vec2::from(v.uv)));
                     }
                     let mut warped = Mesh::new(new_verts, m.indices)?.with_split_normals(50.0)?;
@@ -3509,19 +5048,32 @@ impl<'a> ExpandState<'a> {
                         bake_ao_and_curvature(&mut warped, self.compiler.bake_ao_rays);
                         self.stats.ao_bake_ms += t_ao.elapsed().as_secs_f64() * 1000.0;
                     }
-                    self.push_instance(Arc::new(warped), parent, inst.material_id, inst.path, inst.include_in_bounds)?;
+                    self.push_instance_raw(
+                        Arc::new(warped),
+                        parent,
+                        inst.material_id,
+                        inst.path,
+                        ScopeFlags {
+                            include_in_bounds: inst.include_in_bounds,
+                            include_in_verify: inst.include_in_verify,
+                            allow_floating: inst.allow_floating,
+                            ink_enabled: inst.ink_enabled,
+                        },
+                        inst.def_instance,
+                        self.current_node,
+                    )?;
                 }
                 return Ok(());
             }
             "union" | "diff" | "intersect" | "hull" => {
-                let res = opt_num(&opts, "res", 36.0, env)?.round() as usize;
+                let res = opt_num_scoped(&opts, "res", 36.0, env, scope)?.round() as usize;
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let run_res = self.run_block(&body, &mut child_env, &mut child_scope, Mat4::IDENTITY, prefix, counts);
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 run_res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 if produced.len() < 2 {
@@ -3579,19 +5131,19 @@ impl<'a> ExpandState<'a> {
                     Arc::new(m)
                 };
                 let path = Self::next_path(prefix, counts, op);
-                return self.push_instance(mesh, parent, mat_id, path, stmt_bounds);
+                return self.push_instance(mesh, parent, mat_id, path, stmt_flags);
             }
             "drop" => {
                 // `drop [max_dist=5] { ... }`: build child items, then raycast downward onto prior scene geometry!
-                let max_dist = opt_num(&opts, "max_dist", 10.0, env)?.max(0.05);
+                let max_dist = opt_num_scoped(&opts, "max_dist", 10.0, env, scope)?.max(0.05);
                 let collider = build_scene_bvh(self.instances);
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
                 let mut child_scope = scope.clone();
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let res = self.run_block(&body, &mut child_env, &mut child_scope, parent, prefix, counts);
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 res?;
                 if !collider.tris.is_empty() && self.instances.len() > start_idx {
                     let mut group_bounds = Aabb::empty();
@@ -3613,20 +5165,24 @@ impl<'a> ExpandState<'a> {
             }
             "drape" => {
                 // `drape M x y z w d [nx=16] [nz=16] [pin=none|top|corners|edges] [steps=45] [bounds=0|1]`
-                if args.len() < 6 {
-                    return Err(IrError::Compile("drape expects: drape M x y z w d [options]".into()));
+                if args.len() != 6 {
+                    return Err(IrError::Compile(format!(
+                        "drape expects: drape M x y z w d [options] (got {} args){}",
+                        args.len(),
+                        positional_split_hint(&args)
+                    )));
                 }
-                let mat_id = self.resolve_mat(args[0], env)?;
+                let mat_id = self.resolve_mat_scoped(args[0], env, scope)?;
                 let origin = parent.transform_point3(Vec3::new(
-                    eval_num(args[1], env)?,
-                    eval_num(args[2], env)?,
-                    eval_num(args[3], env)?,
+                    eval_num_scoped(args[1], env, scope)?,
+                    eval_num_scoped(args[2], env, scope)?,
+                    eval_num_scoped(args[3], env, scope)?,
                 ));
-                let w = eval_num(args[4], env)?;
-                let d = eval_num(args[5], env)?;
-                let nx = opt_num(&opts, "nx", 16.0, env)?.round() as usize;
-                let nz = opt_num(&opts, "nz", 16.0, env)?.round() as usize;
-                let steps = opt_num(&opts, "steps", 45.0, env)?.round() as usize;
+                let w = eval_num_scoped(args[4], env, scope)?;
+                let d = eval_num_scoped(args[5], env, scope)?;
+                let nx = opt_num_scoped(&opts, "nx", 16.0, env, scope)?.round() as usize;
+                let nz = opt_num_scoped(&opts, "nz", 16.0, env, scope)?.round() as usize;
+                let steps = opt_num_scoped(&opts, "steps", 45.0, env, scope)?.round() as usize;
                 let pin = opts
                     .iter()
                     .find(|(k, _)| *k == "pin")
@@ -3651,26 +5207,26 @@ impl<'a> ExpandState<'a> {
                     self.stats.ao_bake_ms += t_ao.elapsed().as_secs_f64() * 1000.0;
                 }
                 let path = Self::next_path(prefix, counts, "drape");
-                return self.push_instance(Arc::new(m), Mat4::IDENTITY, mat_id, path, stmt_bounds);
+                return self.push_instance(Arc::new(m), Mat4::IDENTITY, mat_id, path, stmt_flags);
             }
             "scatter" => {
-                // `scatter target_prefix [count=32] [min_dist=0.1] [slope_max=45] [align=normal|up] [smin=0.8] [smax=1.2] [seed=1] [exclude=a,b] [exclude_pad=0.02] [avoid_occluded=0|1] { ... }`
+                // `scatter target_prefix [count=24] [min_dist=0.0] [slope_max=45] [align=normal|up] [smin=0.85] [smax=1.15] [seed=1] [exclude=a,b] [exclude_pad=0.02] [avoid_occluded=0|1] { ... }`
                 let target_prefix = args
                     .first()
                     .ok_or_else(|| IrError::Compile("scatter requires target part name/prefix".into()))?;
-                let count = opt_num(&opts, "count", 24.0, env)?.round().clamp(1.0, 2000.0) as usize;
-                let min_dist = opt_num(&opts, "min_dist", 0.0, env)?.max(0.0);
-                let slope_max = opt_num(&opts, "slope_max", 45.0, env)?;
-                let smin = opt_num(&opts, "smin", 0.85, env)?;
-                let smax = opt_num(&opts, "smax", 1.15, env)?;
-                let seed = opt_num(&opts, "seed", 1.0, env)?.round() as u64;
+                let count = opt_num_scoped(&opts, "count", 24.0, env, scope)?.round().clamp(1.0, 2000.0) as usize;
+                let min_dist = opt_num_scoped(&opts, "min_dist", 0.0, env, scope)?.max(0.0);
+                let slope_max = opt_num_scoped(&opts, "slope_max", 45.0, env, scope)?;
+                let smin = opt_num_scoped(&opts, "smin", 0.85, env, scope)?;
+                let smax = opt_num_scoped(&opts, "smax", 1.15, env, scope)?;
+                let seed = opt_num_scoped(&opts, "seed", 1.0, env, scope)?.round() as u64;
                 let align_normal = opts
                     .iter()
                     .find(|(k, _)| *k == "align")
                     .map(|(_, v)| *v == "normal")
                     .unwrap_or(false);
-                let exclude_pad = opt_num(&opts, "exclude_pad", 0.02, env)?.max(0.0);
-                let avoid_occluded = opt_num(&opts, "avoid_occluded", 0.0, env)? > 0.5;
+                let exclude_pad = opt_num_scoped(&opts, "exclude_pad", 0.02, env, scope)?.max(0.0);
+                let avoid_occluded = opt_num_scoped(&opts, "avoid_occluded", 0.0, env, scope)? > 0.5;
                 let exclude_patterns: Vec<String> = opts
                     .iter()
                     .find(|(k, _)| *k == "exclude")
@@ -3831,8 +5387,11 @@ impl<'a> ExpandState<'a> {
 
                 let body = stmt.block_stmts()?.to_vec();
                 let scatter_path = Self::next_path(prefix, counts, "scatter");
+                if overlap_ok {
+                    self.auto_ignore_within.push(format!("/{scatter_path}"));
+                }
                 let mut sub_counts = HashMap::new();
-                self.include_in_bounds = stmt_bounds;
+                self.scope_flags = stmt_flags;
                 let mut run_res = Ok(());
                 for sample in samples {
                     let mut child_env = env.clone();
@@ -3847,7 +5406,7 @@ impl<'a> ExpandState<'a> {
                         break;
                     }
                 }
-                self.include_in_bounds = prev_bounds;
+                self.scope_flags = prev_flags;
                 return run_res;
             }
             _ => {}
@@ -3860,28 +5419,136 @@ impl<'a> ExpandState<'a> {
                 let local = parse_transform_mat_scoped(&args, &opts, self, env, scope)?;
                 let mut overrides = BTreeMap::new();
                 for (k, v) in paren_opts {
-                    overrides.insert(k, self.eval_scoped_value(&v, env, scope)?);
+                    overrides.insert(k, self.eval_scoped_value_with_mats(&v, env, scope)?);
                 }
                 for (k, v) in &opts {
-                    if !matches!(*k, "s" | "sx" | "sy" | "sz" | "rx" | "ry" | "rz" | "bounds") {
-                        overrides.insert(k.to_string(), self.eval_scoped_value(v, env, scope)?);
+                    if !matches!(
+                        *k,
+                        "s" | "sx"
+                            | "sy"
+                            | "sz"
+                            | "rx"
+                            | "ry"
+                            | "rz"
+                            | "bounds"
+                            | "frame"
+                            | "verify"
+                            | "floating"
+                            | "overlap"
+                            | "ink"
+                    ) {
+                        overrides.insert(k.to_string(), self.eval_scoped_value_with_mats(v, env, scope)?);
                     }
                 }
                 let path = Self::next_path(prefix, counts, &def_name);
+                if overlap_ok {
+                    self.auto_ignore_within.push(format!("/{path}"));
+                }
+                let inst_start = self.instances.len();
+                let world_xform = parent * local;
                 let mut child_scope = scope.clone();
-                self.include_in_bounds = stmt_bounds;
-                let res = self.expand_def(&def_name, &overrides, parent * local, &path, env, &mut child_scope);
-                self.include_in_bounds = prev_bounds;
-                return res;
+                child_scope.declared_ports.clear();
+                child_scope.last_emitted_handle = None;
+                self.scope_flags = stmt_flags;
+                let res = self.expand_def(&def_name, &overrides, world_xform, &path, env, &mut child_scope);
+                self.scope_flags = prev_flags;
+                res?;
+                if self.instances.len() > inst_start || !child_scope.declared_ports.is_empty() {
+                    let indices: Vec<usize> = (inst_start..self.instances.len()).collect();
+                    let mut bounds = Aabb::empty();
+                    let mut first_node = self.current_node;
+                    for &idx in &indices {
+                        bounds.expand_aabb(self.instances[idx].world_bounds);
+                        if idx == inst_start {
+                            first_node = self.instances[idx].node_id;
+                        }
+                    }
+                    let mut ports = if bounds.is_valid() {
+                        canonical_ports_for_aabb(bounds)
+                    } else {
+                        BTreeMap::new()
+                    };
+                    for pf in ports.values_mut() {
+                        pf.source_node = Some(first_node);
+                    }
+                    for (k, v) in child_scope.declared_ports {
+                        ports.insert(k, v);
+                    }
+                    let handle = PlacedHandle {
+                        name: def_name.clone(),
+                        path,
+                        node_id: first_node,
+                        world_xform,
+                        bounds,
+                        instance_indices: indices,
+                        ports,
+                        curve: None,
+                    };
+                    self.register_handle(&handle);
+                    scope.last_emitted_handle = Some(handle);
+                }
+                return Ok(());
             }
         }
 
         Err(IrError::Compile(format!(
-            "unknown statement or invalid arguments for '{op}'"
+            "unknown statement or invalid arguments for '{op}' (got {} args){}",
+            args.len(),
+            positional_split_hint(&args)
         )))
     }
 
-    fn run_for_pairs(
+    fn synthesize_handle_from_range(
+        &self,
+        inst_start: usize,
+        declared_ports: &BTreeMap<String, PortFrame>,
+    ) -> Option<PlacedHandle> {
+        if self.instances.len() <= inst_start && declared_ports.is_empty() {
+            return None;
+        }
+        let indices: Vec<usize> = (inst_start..self.instances.len()).collect();
+        let mut bounds = Aabb::empty();
+        let mut first_node = self.current_node;
+        let mut first_mat = Mat4::IDENTITY;
+        let mut first_path = String::new();
+        for (k, &idx) in indices.iter().enumerate() {
+            bounds.expand_aabb(self.instances[idx].world_bounds);
+            if k == 0 {
+                first_node = self.instances[idx].node_id;
+                first_mat = self.instances[idx].matrix;
+                first_path = self.instances[idx].path.clone();
+            }
+        }
+        let mut ports = if bounds.is_valid() {
+            canonical_ports_for_aabb(bounds)
+        } else {
+            BTreeMap::new()
+        };
+        for pf in ports.values_mut() {
+            pf.source_node = Some(first_node);
+        }
+        for (k, v) in declared_ports {
+            ports.insert(k.clone(), v.clone());
+        }
+        let name = first_path
+            .rsplit('/')
+            .next()
+            .unwrap_or("item")
+            .to_string();
+        Some(PlacedHandle {
+            name,
+            path: first_path,
+            node_id: first_node,
+            world_xform: first_mat,
+            bounds,
+            instance_indices: indices,
+            ports,
+            curve: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_for_pairs_collect(
         &mut self,
         pairs: &[(String, String)],
         body: &[Statement],
@@ -3890,22 +5557,354 @@ impl<'a> ExpandState<'a> {
         parent: Mat4,
         prefix: &str,
         counts: &mut HashMap<String, usize>,
+        mut collected: Option<&mut Vec<PlacedHandle>>,
     ) -> Result<()> {
         let (var, spec) = &pairs[0];
         let rest = &pairs[1..];
-        let seq = eval_for_spec(spec, env)?;
+        let seq = eval_for_spec_scoped(spec, env, scope)?;
         for val in seq {
             self.spend(1)?;
             let mut child_env = env.clone();
             child_env.set(var.as_str(), val);
             let mut child_scope = scope.clone();
+            child_scope.declared_ports.clear();
+            child_scope.last_emitted_handle = None;
+            let iter_inst_start = self.instances.len();
             if rest.is_empty() {
                 self.run_block(body, &mut child_env, &mut child_scope, parent, prefix, counts)?;
+                for (k, v) in &child_scope.declared_ports {
+                    scope.declared_ports.insert(k.clone(), v.clone());
+                }
+                if let Some(out) = collected.as_deref_mut() {
+                    if let Some(h) = child_scope.last_emitted_handle.take() {
+                        out.push(h);
+                    } else if let Some(h) =
+                        self.synthesize_handle_from_range(iter_inst_start, &child_scope.declared_ports)
+                    {
+                        out.push(h);
+                    }
+                }
             } else {
-                self.run_for_pairs(rest, body, &mut child_env, &mut child_scope, parent, prefix, counts)?;
+                self.run_for_pairs_collect(
+                    rest,
+                    body,
+                    &mut child_env,
+                    &mut child_scope,
+                    parent,
+                    prefix,
+                    counts,
+                    collected.as_deref_mut(),
+                )?;
+                for (k, v) in &child_scope.declared_ports {
+                    scope.declared_ports.insert(k.clone(), v.clone());
+                }
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_along_stmt(
+        &mut self,
+        stmt: &Statement,
+        args: &[&str],
+        opts: &[(&str, &str)],
+        env: &mut EvalContext,
+        scope: &mut SpatialScope,
+        parent: Mat4,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+        mut collected: Option<&mut Vec<PlacedHandle>>,
+    ) -> Result<()> {
+        if args.is_empty() {
+            return Err(IrError::Compile(
+                "along expects `along N x=<expr> y=<expr> z=<expr> [align=tangent] { ... }`".into(),
+            ));
+        }
+        let n = self
+            .eval_scoped_num(args[0], env, scope)?
+            .round()
+            .clamp(1.0, 2048.0) as usize;
+        let body = stmt.block_stmts()?.to_vec();
+        let align_mode = opts
+            .iter()
+            .find(|(k, _)| *k == "align")
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let align_tangent = matches!(align_mode.as_str(), "tangent" | "rmf" | "frame" | "1" | "true");
+
+        let curve = if let (Some((_, xs)), Some((_, ys)), Some((_, zs))) = (
+            opts.iter().find(|(k, _)| *k == "x"),
+            opts.iter().find(|(k, _)| *k == "y"),
+            opts.iter().find(|(k, _)| *k == "z"),
+        ) {
+            let ex = rewrite_spatial_expr_full(parse_expr(xs)?, env, scope, Some(self));
+            let ey = rewrite_spatial_expr_full(parse_expr(ys)?, env, scope, Some(self));
+            let ez = rewrite_spatial_expr_full(parse_expr(zs)?, env, scope, Some(self));
+            let mut pts = Vec::with_capacity(n);
+            let mut locals = vec![("i", Value::Num(0.0)), ("u", Value::Num(0.0))];
+            for idx in 0..n {
+                let u = if n <= 1 { 0.0 } else { idx as f64 / (n - 1) as f64 };
+                locals[0].1 = Value::Num(idx as f64);
+                locals[1].1 = Value::Num(u);
+                pts.push(Vec3::new(
+                    eval_expr_with_locals(&ex, env, &mut locals)?.as_num()? as f32,
+                    eval_expr_with_locals(&ey, env, &mut locals)?.as_num()? as f32,
+                    eval_expr_with_locals(&ez, env, &mut locals)?.as_num()? as f32,
+                ));
+            }
+            CurveData::from_points(pts, Some(Vec3::Y))
+        } else if args.len() == 4 {
+            let ex = rewrite_spatial_expr_full(parse_expr(args[1])?, env, scope, Some(self));
+            let ey = rewrite_spatial_expr_full(parse_expr(args[2])?, env, scope, Some(self));
+            let ez = rewrite_spatial_expr_full(parse_expr(args[3])?, env, scope, Some(self));
+            let mut pts = Vec::with_capacity(n);
+            let mut locals = vec![("i", Value::Num(0.0)), ("u", Value::Num(0.0))];
+            for idx in 0..n {
+                let u = if n <= 1 { 0.0 } else { idx as f64 / (n - 1) as f64 };
+                locals[0].1 = Value::Num(idx as f64);
+                locals[1].1 = Value::Num(u);
+                pts.push(Vec3::new(
+                    eval_expr_with_locals(&ex, env, &mut locals)?.as_num()? as f32,
+                    eval_expr_with_locals(&ey, env, &mut locals)?.as_num()? as f32,
+                    eval_expr_with_locals(&ez, env, &mut locals)?.as_num()? as f32,
+                ));
+            }
+            CurveData::from_points(pts, Some(Vec3::Y))
+        } else if args.len() == 2 {
+            // `along N <curve_handle> [align=tangent] { ... }`
+            let parsed_h = parse_expr(args[1])?;
+            let h = self.resolve_handle_expr(&parsed_h, env, scope)?;
+            let src_curve = h.curve.ok_or_else(|| {
+                IrError::Compile(format!(
+                    "along: handle '{}' does not have curve data (create it with `span`)",
+                    args[1]
+                ))
+            })?;
+            let mut pts = Vec::with_capacity(n);
+            for idx in 0..n {
+                let u = if n <= 1 { 0.0 } else { idx as f32 / (n - 1) as f32 };
+                pts.push(src_curve.sample_point(u));
+            }
+            CurveData::from_points(pts, Some(Vec3::Y))
+        } else {
+            return Err(IrError::Compile(
+                "along expects `along N x=<expr> y=<expr> z=<expr> [align=tangent] { ... }` or `along N <span_handle> { ... }`".into(),
+            ));
+        };
+
+        // Curve from span handles is already in world coordinates; parametric curve is in parent local space
+        let curve_is_world = args.len() == 2
+            && opts.iter().all(|(k, _)| !matches!(*k, "x" | "y" | "z"));
+
+        for idx in 0..n {
+            self.spend(1)?;
+            let u = if n <= 1 { 0.0 } else { idx as f64 / (n - 1) as f64 };
+            let p = curve.points[idx];
+            let local = if align_tangent {
+                let t = curve.tangents[idx];
+                let n_vec = curve.normals[idx];
+                let b_vec = curve.bitangents[idx];
+                // PortFrame convention: t x b = n  =>  det([t, n, -b]) = +1 (right-handed, +X=t, +Y=n)
+                Mat4::from_translation(p) * Mat4::from_mat3(Mat3::from_cols(t, n_vec, -b_vec))
+            } else {
+                Mat4::from_translation(p)
+            };
+            let iter_xform = if curve_is_world { local } else { parent * local };
+            let mut child_env = env.clone();
+            child_env.set("i", Value::Num(idx as f64));
+            child_env.set("u", Value::Num(u));
+            let mut child_scope = scope.clone();
+            child_scope.declared_ports.clear();
+            child_scope.last_emitted_handle = None;
+            let iter_inst_start = self.instances.len();
+            self.run_block(&body, &mut child_env, &mut child_scope, iter_xform, prefix, counts)?;
+            for (k, v) in &child_scope.declared_ports {
+                scope.declared_ports.insert(k.clone(), v.clone());
+            }
+            if let Some(out) = collected.as_deref_mut() {
+                if let Some(h) = child_scope.last_emitted_handle.take() {
+                    out.push(h);
+                } else if let Some(h) =
+                    self.synthesize_handle_from_range(iter_inst_start, &child_scope.declared_ports)
+                {
+                    out.push(h);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_surface_mesh(
+        &mut self,
+        args: &[&str],
+        opts: &[(&str, &str)],
+        block: Option<&[Statement]>,
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<(Arc<Mesh>, Mat4)> {
+        let rot_scale = parse_rot_scale_scoped(opts, self, env, scope)?;
+        let flip = opt_num_scoped(opts, "flip", 0.0, env, scope)? > 0.5;
+
+        enum SurfLet {
+            Single(String, Expr),
+            Tuple(Vec<String>, Expr),
+        }
+
+        let mut pre_lets: Vec<SurfLet> = Vec::new();
+        let mut block_x: Option<Expr> = None;
+        let mut block_y: Option<Expr> = None;
+        let mut block_z: Option<Expr> = None;
+        let mut block_binds_xyz_tuple = false;
+
+        if let Some(stmts) = block {
+            for s in stmts {
+                if s.op != "let" {
+                    return Err(IrError::Compile(format!(
+                        "surface block only supports `let` statements, got '{}'",
+                        s.op
+                    )));
+                }
+                let (lhs, rhs) = parse_let_or_assign_rhs(&s.words)?;
+                let parsed = rewrite_spatial_expr_full(parse_expr(&rhs)?, env, scope, Some(self));
+                if let Some(names) = parse_tuple_target(&lhs) {
+                    if names.iter().any(|n| n == "x" || n == "y" || n == "z") {
+                        block_binds_xyz_tuple = true;
+                    }
+                    pre_lets.push(SurfLet::Tuple(names, parsed));
+                } else if args.len() == 2 && lhs == "x" {
+                    block_x = Some(parsed);
+                } else if args.len() == 2 && lhs == "y" {
+                    block_y = Some(parsed);
+                } else if args.len() == 2 && lhs == "z" {
+                    block_z = Some(parsed);
+                } else {
+                    pre_lets.push(SurfLet::Single(lhs, parsed));
+                }
+            }
+        }
+
+        let (nu, nv, ex, ey, ez) = if args.len() == 5 {
+            let nu = self
+                .eval_scoped_num(args[0], env, scope)?
+                .round()
+                .clamp(2.0, 128.0) as usize;
+            let nv = self
+                .eval_scoped_num(args[1], env, scope)?
+                .round()
+                .clamp(2.0, 128.0) as usize;
+            let ex = rewrite_spatial_expr_full(parse_expr(args[2])?, env, scope, Some(self));
+            let ey = rewrite_spatial_expr_full(parse_expr(args[3])?, env, scope, Some(self));
+            let ez = rewrite_spatial_expr_full(parse_expr(args[4])?, env, scope, Some(self));
+            (nu, nv, ex, ey, ez)
+        } else if args.len() == 2 && block.is_some() {
+            let nu = self
+                .eval_scoped_num(args[0], env, scope)?
+                .round()
+                .clamp(2.0, 128.0) as usize;
+            let nv = self
+                .eval_scoped_num(args[1], env, scope)?
+                .round()
+                .clamp(2.0, 128.0) as usize;
+            let ex = block_x
+                .or_else(|| block_binds_xyz_tuple.then(|| Expr::Ident("x".to_string())))
+                .ok_or_else(|| {
+                    IrError::Compile("surface block form requires `let x = ...` (or `let (x, y, z) = ...`)".into())
+                })?;
+            let ey = block_y
+                .or_else(|| block_binds_xyz_tuple.then(|| Expr::Ident("y".to_string())))
+                .ok_or_else(|| {
+                    IrError::Compile("surface block form requires `let y = ...` (or `let (x, y, z) = ...`)".into())
+                })?;
+            let ez = block_z
+                .or_else(|| block_binds_xyz_tuple.then(|| Expr::Ident("z".to_string())))
+                .ok_or_else(|| {
+                    IrError::Compile("surface block form requires `let z = ...` (or `let (x, y, z) = ...`)".into())
+                })?;
+            (nu, nv, ex, ey, ez)
+        } else {
+            return Err(IrError::Compile(format!(
+                "invalid arguments for shape 'surface' (got {} args){}",
+                args.len(),
+                positional_split_hint(args)
+            )));
+        };
+
+        let mut grid = Vec::with_capacity((nu + 1) * (nv + 1));
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(if flip { b"surface_flip:" } else { b"surface:" });
+        hasher.update(&(nu as u32).to_le_bytes());
+        hasher.update(&(nv as u32).to_le_bytes());
+
+        let mut locals: Vec<(&str, Value)> = Vec::with_capacity(2 + pre_lets.len() * 3);
+        for iv in 0..=nv {
+            let v = iv as f64 / nv as f64;
+            for iu in 0..=nu {
+                let u = iu as f64 / nu as f64;
+                locals.clear();
+                locals.push(("u", Value::Num(u)));
+                locals.push(("v", Value::Num(v)));
+                for sl in &pre_lets {
+                    match sl {
+                        SurfLet::Single(name, expr) => {
+                            let val = eval_expr_with_locals(expr, env, &mut locals)?;
+                            locals.push((name.as_str(), val));
+                        }
+                        SurfLet::Tuple(names, expr) => {
+                            let val = eval_expr_with_locals(expr, env, &mut locals)?;
+                            match (names.len(), val) {
+                                (2, Value::Vec2(v2)) => {
+                                    locals.push((names[0].as_str(), Value::Num(v2[0])));
+                                    locals.push((names[1].as_str(), Value::Num(v2[1])));
+                                }
+                                (3, Value::Vec3(v3)) => {
+                                    locals.push((names[0].as_str(), Value::Num(v3[0])));
+                                    locals.push((names[1].as_str(), Value::Num(v3[1])));
+                                    locals.push((names[2].as_str(), Value::Num(v3[2])));
+                                }
+                                (n_exp, other) => {
+                                    return Err(IrError::Compile(format!(
+                                        "surface let tuple expects {n_exp} components, got {other:?}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                let px = eval_expr_with_locals(&ex, env, &mut locals)?.as_num()? as f32;
+                let py = eval_expr_with_locals(&ey, env, &mut locals)?.as_num()? as f32;
+                let pz = eval_expr_with_locals(&ez, env, &mut locals)?.as_num()? as f32;
+                let p = Vec3::new(px, py, pz);
+                hasher.update(&px.to_le_bytes());
+                hasher.update(&py.to_le_bytes());
+                hasher.update(&pz.to_le_bytes());
+                grid.push((p, Vec2::new(u as f32, v as f32)));
+            }
+        }
+        let key = hasher.finalize().to_hex().to_string();
+        let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+            let verts: Vec<Vertex> = grid
+                .iter()
+                .map(|&(p, uv)| Vertex::new(p, Vec3::Y, uv))
+                .collect();
+            let stride = (nu + 1) as u32;
+            let mut indices = Vec::with_capacity(nu * nv * 6);
+            for iv in 0..nv as u32 {
+                for iu in 0..nu as u32 {
+                    let a = iv * stride + iu;
+                    let b = a + 1;
+                    let c = a + stride;
+                    let d = c + 1;
+                    if flip {
+                        indices.extend_from_slice(&[a, b, c, b, d, c]);
+                    } else {
+                        indices.extend_from_slice(&[a, c, b, b, c, d]);
+                    }
+                }
+            }
+            Mesh::new(verts, indices)?.with_split_normals(85.0)
+        })?;
+        Ok((mesh, rot_scale))
     }
 
     fn build_shape(
@@ -3914,9 +5913,10 @@ impl<'a> ExpandState<'a> {
         args: &[&str],
         opts: &[(&str, &str)],
         env: &EvalContext,
+        scope: &SpatialScope,
     ) -> Result<(Arc<Mesh>, Mat4)> {
-        let rot_scale = parse_rot_scale(opts, env)?;
-        let sharp = opt_num(opts, "sharp", 50.0, env)?;
+        let rot_scale = parse_rot_scale_scoped(opts, self, env, scope)?;
+        let sharp = opt_num_scoped(opts, "sharp", 50.0, env, scope)?;
         let default_n = match op {
             "tube" | "sweep" | "catenary" => 12.0,
             "rod" => 16.0,
@@ -3924,34 +5924,38 @@ impl<'a> ExpandState<'a> {
             "disc" | "band" => 48.0,
             _ => 24.0,
         };
-        let n = opt_num(opts, "n", default_n, env)?.round().clamp(3.0, 192.0) as usize;
-        let bevel = opt_num(opts, "bevel", 0.0, env)?.max(0.0);
+        let n = opt_num_scoped(opts, "n", default_n, env, scope)?.round().clamp(3.0, 192.0) as usize;
+        let bevel = opt_num_scoped(opts, "bevel", 0.0, env, scope)?.max(0.0);
 
         match op {
             "box" if args.len() == 6 || args.len() == 3 || args.is_empty() => {
                 let (pos, w, h, d) = if args.len() == 6 {
                     (
-                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
-                        eval_num(args[3], env)?,
-                        eval_num(args[4], env)?,
-                        eval_num(args[5], env)?,
+                        Vec3::new(
+                            eval_num_scoped(args[0], env, scope)?,
+                            eval_num_scoped(args[1], env, scope)?,
+                            eval_num_scoped(args[2], env, scope)?,
+                        ),
+                        eval_num_scoped(args[3], env, scope)?,
+                        eval_num_scoped(args[4], env, scope)?,
+                        eval_num_scoped(args[5], env, scope)?,
                     )
                 } else if args.len() == 3 {
                     (
                         Vec3::ZERO,
-                        eval_num(args[0], env)?,
-                        eval_num(args[1], env)?,
-                        eval_num(args[2], env)?,
+                        eval_num_scoped(args[0], env, scope)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                        eval_num_scoped(args[2], env, scope)?,
                     )
                 } else {
                     (
                         Vec3::ZERO,
-                        opt_num(opts, "w", 0.1, env)?,
-                        opt_num(opts, "h", 0.1, env)?,
-                        opt_num(opts, "d", 0.1, env)?,
+                        opt_num_scoped(opts, "w", 0.1, env, scope)?,
+                        opt_num_scoped(opts, "h", 0.1, env, scope)?,
+                        opt_num_scoped(opts, "d", 0.1, env, scope)?,
                     )
                 };
-                let b_segs = opt_num(opts, "bevel_segs", 3.0, env)?.round() as usize;
+                let b_segs = opt_num_scoped(opts, "bevel_segs", 3.0, env, scope)?.round() as usize;
                 let key = format!("box:{w:.5}:{h:.5}:{d:.5}:{bevel:.5}:{b_segs}:{sharp:.1}");
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                     make_box(w, h, d, bevel, b_segs, sharp)
@@ -3962,14 +5966,26 @@ impl<'a> ExpandState<'a> {
                 // `decal M x y z w h [rx= ry= rz=]` or `decal M w h` or `decal M w=.. h=..`
                 let (pos, w, h) = if args.len() == 5 {
                     (
-                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
-                        eval_num(args[3], env)?,
-                        eval_num(args[4], env)?,
+                        Vec3::new(
+                            eval_num_scoped(args[0], env, scope)?,
+                            eval_num_scoped(args[1], env, scope)?,
+                            eval_num_scoped(args[2], env, scope)?,
+                        ),
+                        eval_num_scoped(args[3], env, scope)?,
+                        eval_num_scoped(args[4], env, scope)?,
                     )
                 } else if args.len() == 2 {
-                    (Vec3::ZERO, eval_num(args[0], env)?, eval_num(args[1], env)?)
+                    (
+                        Vec3::ZERO,
+                        eval_num_scoped(args[0], env, scope)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                    )
                 } else {
-                    (Vec3::ZERO, opt_num(opts, "w", 0.1, env)?, opt_num(opts, "h", 0.1, env)?)
+                    (
+                        Vec3::ZERO,
+                        opt_num_scoped(opts, "w", 0.1, env, scope)?,
+                        opt_num_scoped(opts, "h", 0.1, env, scope)?,
+                    )
                 };
                 let key = format!("decal:{w:.5}:{h:.5}");
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
@@ -3987,22 +6003,39 @@ impl<'a> ExpandState<'a> {
             }
             "ball" if args.len() == 4 || args.len() == 6 || args.len() == 1 || args.len() == 3 || args.is_empty() => {
                 let (pos, rx, ry, rz) = if args.len() == 4 || args.len() == 6 {
-                    let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                    let rx = eval_num(args[3], env)?;
+                    let pos = Vec3::new(
+                        eval_num_scoped(args[0], env, scope)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                        eval_num_scoped(args[2], env, scope)?,
+                    );
+                    let rx = eval_num_scoped(args[3], env, scope)?;
                     let (ry, rz) = if args.len() == 6 {
-                        (eval_num(args[4], env)?, eval_num(args[5], env)?)
+                        (
+                            eval_num_scoped(args[4], env, scope)?,
+                            eval_num_scoped(args[5], env, scope)?,
+                        )
                     } else {
                         (rx, rx)
                     };
                     (pos, rx, ry, rz)
                 } else if args.len() == 3 {
-                    (Vec3::ZERO, eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?)
+                    (
+                        Vec3::ZERO,
+                        eval_num_scoped(args[0], env, scope)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                        eval_num_scoped(args[2], env, scope)?,
+                    )
                 } else if args.len() == 1 {
-                    let r = eval_num(args[0], env)?;
+                    let r = eval_num_scoped(args[0], env, scope)?;
                     (Vec3::ZERO, r, r, r)
                 } else {
-                    let r = opt_num(opts, "r", 0.05, env)?;
-                    (Vec3::ZERO, opt_num(opts, "rx_r", r, env)?, opt_num(opts, "ry_r", r, env)?, opt_num(opts, "rz_r", r, env)?)
+                    let r = opt_num_scoped(opts, "r", 0.05, env, scope)?;
+                    (
+                        Vec3::ZERO,
+                        opt_num_scoped(opts, "rx_r", r, env, scope)?,
+                        opt_num_scoped(opts, "ry_r", r, env, scope)?,
+                        opt_num_scoped(opts, "rz_r", r, env, scope)?,
+                    )
                 };
                 let key = format!("ball:{rx:.5}:{ry:.5}:{rz:.5}:{n}");
                 let mesh = self
@@ -4012,20 +6045,32 @@ impl<'a> ExpandState<'a> {
             }
             "cyl" if args.len() == 5 || args.len() == 6 || args.len() == 2 || args.len() == 3 || args.is_empty() => {
                 let (pos, r, h, top) = if args.len() == 5 || args.len() == 6 {
-                    let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                    let r = eval_num(args[3], env)?;
-                    let h = eval_num(args[4], env)?;
-                    let top = if args.len() == 6 { eval_num(args[5], env)? } else { opt_num(opts, "top", r, env)? };
+                    let pos = Vec3::new(
+                        eval_num_scoped(args[0], env, scope)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                        eval_num_scoped(args[2], env, scope)?,
+                    );
+                    let r = eval_num_scoped(args[3], env, scope)?;
+                    let h = eval_num_scoped(args[4], env, scope)?;
+                    let top = if args.len() == 6 {
+                        eval_num_scoped(args[5], env, scope)?
+                    } else {
+                        opt_num_scoped(opts, "top", r, env, scope)?
+                    };
                     (pos, r, h, top)
                 } else if args.len() == 2 || args.len() == 3 {
-                    let r = eval_num(args[0], env)?;
-                    let h = eval_num(args[1], env)?;
-                    let top = if args.len() == 3 { eval_num(args[2], env)? } else { opt_num(opts, "top", r, env)? };
+                    let r = eval_num_scoped(args[0], env, scope)?;
+                    let h = eval_num_scoped(args[1], env, scope)?;
+                    let top = if args.len() == 3 {
+                        eval_num_scoped(args[2], env, scope)?
+                    } else {
+                        opt_num_scoped(opts, "top", r, env, scope)?
+                    };
                     (Vec3::ZERO, r, h, top)
                 } else {
-                    let r = opt_num(opts, "r", 0.05, env)?;
-                    let h = opt_num(opts, "h", 0.1, env)?;
-                    let top = opt_num(opts, "top", r, env)?;
+                    let r = opt_num_scoped(opts, "r", 0.05, env, scope)?;
+                    let h = opt_num_scoped(opts, "h", 0.1, env, scope)?;
+                    let top = opt_num_scoped(opts, "top", r, env, scope)?;
                     (Vec3::ZERO, r, h, top)
                 };
                 let key = format!("cyl:{r:.5}:{h:.5}:{top:.5}:{bevel:.5}:{n}:{sharp:.1}");
@@ -4037,14 +6082,26 @@ impl<'a> ExpandState<'a> {
             "ring" if args.len() == 5 || args.len() == 2 || args.is_empty() => {
                 let (pos, major, minor) = if args.len() == 5 {
                     (
-                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
-                        eval_num(args[3], env)?,
-                        eval_num(args[4], env)?,
+                        Vec3::new(
+                            eval_num_scoped(args[0], env, scope)?,
+                            eval_num_scoped(args[1], env, scope)?,
+                            eval_num_scoped(args[2], env, scope)?,
+                        ),
+                        eval_num_scoped(args[3], env, scope)?,
+                        eval_num_scoped(args[4], env, scope)?,
                     )
                 } else if args.len() == 2 {
-                    (Vec3::ZERO, eval_num(args[0], env)?, eval_num(args[1], env)?)
+                    (
+                        Vec3::ZERO,
+                        eval_num_scoped(args[0], env, scope)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                    )
                 } else {
-                    (Vec3::ZERO, opt_num(opts, "R", 0.1, env)?, opt_num(opts, "r", 0.01, env)?)
+                    (
+                        Vec3::ZERO,
+                        opt_num_scoped(opts, "R", 0.1, env, scope)?,
+                        opt_num_scoped(opts, "r", 0.01, env, scope)?,
+                    )
                 };
                 let key = format!("ring:{major:.5}:{minor:.5}:{n}");
                 let mesh = self
@@ -4054,17 +6111,33 @@ impl<'a> ExpandState<'a> {
             }
             "rod" | "beam" if args.len() == 7 || args.len() == 8 || args.len() == 2 || args.len() == 3 => {
                 let (frame, len, r, r2) = if args.len() == 7 || args.len() == 8 {
-                    let a = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                    let b = Vec3::new(eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?);
+                    let a = Vec3::new(
+                        eval_num_scoped(args[0], env, scope)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                        eval_num_scoped(args[2], env, scope)?,
+                    );
+                    let b = Vec3::new(
+                        eval_num_scoped(args[3], env, scope)?,
+                        eval_num_scoped(args[4], env, scope)?,
+                        eval_num_scoped(args[5], env, scope)?,
+                    );
                     let (frame, len) = endpoint_frame(a, b)?;
-                    let r = eval_num(args[6], env)?;
-                    let r2 = if args.len() == 8 { eval_num(args[7], env)? } else { r };
+                    let r = eval_num_scoped(args[6], env, scope)?;
+                    let r2 = if args.len() == 8 {
+                        eval_num_scoped(args[7], env, scope)?
+                    } else {
+                        r
+                    };
                     (frame, len, r, r2)
                 } else {
                     // Concise centered form: `rod M len r [r2]` or `beam M len w [h]`
-                    let len = eval_num(args[0], env)?;
-                    let r = eval_num(args[1], env)?;
-                    let r2 = if args.len() == 3 { eval_num(args[2], env)? } else { r };
+                    let len = eval_num_scoped(args[0], env, scope)?;
+                    let r = eval_num_scoped(args[1], env, scope)?;
+                    let r2 = if args.len() == 3 {
+                        eval_num_scoped(args[2], env, scope)?
+                    } else {
+                        r
+                    };
                     (Mat4::IDENTITY, len, r, r2)
                 };
                 let mesh = if op == "rod" {
@@ -4081,7 +6154,7 @@ impl<'a> ExpandState<'a> {
                 Ok((mesh, frame * rot_scale))
             }
             "lathe" if args.len() >= 2 => {
-                let pts = parse_vec2_list(args, env)?;
+                let pts = parse_vec2_list_scoped(args, env, scope)?;
                 let key = blake3::hash(format!("lathe:{n}:{sharp:.1}:{pts:?}").as_bytes())
                     .to_hex()
                     .to_string();
@@ -4091,10 +6164,10 @@ impl<'a> ExpandState<'a> {
                 Ok((mesh, rot_scale))
             }
             "extrude" if args.len() >= 4 => {
-                let depth = eval_num(args[0], env)?;
-                let twist = opt_num(opts, "twist", 0.0, env)?;
-                let top = opt_num(opts, "top", 1.0, env)?;
-                let pts = parse_vec2_list(&args[1..], env)?;
+                let depth = eval_num_scoped(args[0], env, scope)?;
+                let twist = opt_num_scoped(opts, "twist", 0.0, env, scope)?;
+                let top = opt_num_scoped(opts, "top", 1.0, env, scope)?;
+                let pts = parse_vec2_list_scoped(&args[1..], env, scope)?;
                 let key = blake3::hash(
                     format!("extrude:{depth:.5}:{bevel:.5}:{twist:.3}:{top:.4}:{n}:{sharp:.1}:{pts:?}")
                         .as_bytes(),
@@ -4110,16 +6183,20 @@ impl<'a> ExpandState<'a> {
                 // `disc M x y z r [inner_r=0] [h=0.004]` or `disc M r [...]` or `disc M r=.. [...]`
                 let (pos, r) = if args.len() == 4 {
                     (
-                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
-                        eval_num(args[3], env)?,
+                        Vec3::new(
+                            eval_num_scoped(args[0], env, scope)?,
+                            eval_num_scoped(args[1], env, scope)?,
+                            eval_num_scoped(args[2], env, scope)?,
+                        ),
+                        eval_num_scoped(args[3], env, scope)?,
                     )
                 } else if args.len() == 1 {
-                    (Vec3::ZERO, eval_num(args[0], env)?)
+                    (Vec3::ZERO, eval_num_scoped(args[0], env, scope)?)
                 } else {
-                    (Vec3::ZERO, opt_num(opts, "r", 0.05, env)?)
+                    (Vec3::ZERO, opt_num_scoped(opts, "r", 0.05, env, scope)?)
                 };
-                let inner_r = opt_num(opts, "inner_r", 0.0, env)?.max(0.0);
-                let h = opt_num(opts, "h", 0.004, env)?.max(1e-4);
+                let inner_r = opt_num_scoped(opts, "inner_r", 0.0, env, scope)?.max(0.0);
+                let h = opt_num_scoped(opts, "h", 0.004, env, scope)?.max(1e-4);
                 let key = format!("disc:{r:.5}:{inner_r:.5}:{h:.5}:{n}:{sharp:.1}");
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                     make_disc(r, inner_r, h, n, sharp)
@@ -4130,18 +6207,30 @@ impl<'a> ExpandState<'a> {
                 // `band M x y z r h [thickness=0.01]` or `band M r h [...]` or `band M r=.. h=.. [...]`
                 let (pos, r, h) = if args.len() == 5 {
                     (
-                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
-                        eval_num(args[3], env)?,
-                        eval_num(args[4], env)?,
+                        Vec3::new(
+                            eval_num_scoped(args[0], env, scope)?,
+                            eval_num_scoped(args[1], env, scope)?,
+                            eval_num_scoped(args[2], env, scope)?,
+                        ),
+                        eval_num_scoped(args[3], env, scope)?,
+                        eval_num_scoped(args[4], env, scope)?,
                     )
                 } else if args.len() == 2 {
-                    (Vec3::ZERO, eval_num(args[0], env)?, eval_num(args[1], env)?)
+                    (
+                        Vec3::ZERO,
+                        eval_num_scoped(args[0], env, scope)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                    )
                 } else {
-                    (Vec3::ZERO, opt_num(opts, "r", 0.05, env)?, opt_num(opts, "h", 0.05, env)?)
+                    (
+                        Vec3::ZERO,
+                        opt_num_scoped(opts, "r", 0.05, env, scope)?,
+                        opt_num_scoped(opts, "h", 0.05, env, scope)?,
+                    )
                 };
-                let thickness = opt_num(opts, "thickness", 0.01, env)?;
-                let start_deg = opt_num(opts, "start", 0.0, env)?;
-                let span_deg = opt_num(opts, "span", 360.0, env)?;
+                let thickness = opt_num_scoped(opts, "thickness", 0.01, env, scope)?;
+                let start_deg = opt_num_scoped(opts, "start", 0.0, env, scope)?;
+                let span_deg = opt_num_scoped(opts, "span", 360.0, env, scope)?;
                 let key = format!(
                     "band:{r:.5}:{h:.5}:{thickness:.5}:{n}:{start_deg:.2}:{span_deg:.2}:{sharp:.1}"
                 );
@@ -4151,9 +6240,9 @@ impl<'a> ExpandState<'a> {
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
             "tube" if args.len() >= 3 => {
-                let default_r = eval_num(args[0], env)?;
-                let aspect = opt_num(opts, "aspect", 1.0, env)?.clamp(0.05, 20.0);
-                let roll_deg = opt_num(opts, "roll", 0.0, env)?;
+                let default_r = eval_num_scoped(args[0], env, scope)?;
+                let aspect = opt_num_scoped(opts, "aspect", 1.0, env, scope)?.clamp(0.05, 20.0);
+                let roll_deg = opt_num_scoped(opts, "roll", 0.0, env, scope)?;
                 let is_default_xsec = (aspect - 1.0).abs() < 1e-5 && roll_deg.abs() < 1e-5;
                 let mut ctrl_pts = Vec::with_capacity(args.len() - 1);
                 let mut ctrl_radii = Vec::with_capacity(args.len() - 1);
@@ -4162,7 +6251,7 @@ impl<'a> ExpandState<'a> {
                     let colon_parts = split_top_level(tok, b':');
                     let (xyz_part, r_val) = if colon_parts.len() == 2 {
                         has_custom_r = true;
-                        (colon_parts[0].as_str(), eval_num(colon_parts[1].trim(), env)?)
+                        (colon_parts[0].as_str(), eval_num_scoped(colon_parts[1].trim(), env, scope)?)
                     } else if colon_parts.len() == 1 {
                         (*tok, default_r)
                     } else {
@@ -4177,9 +6266,9 @@ impl<'a> ExpandState<'a> {
                         )));
                     }
                     ctrl_pts.push(Vec3::new(
-                        eval_num(parts[0].trim(), env)?,
-                        eval_num(parts[1].trim(), env)?,
-                        eval_num(parts[2].trim(), env)?,
+                        eval_num_scoped(parts[0].trim(), env, scope)?,
+                        eval_num_scoped(parts[1].trim(), env, scope)?,
+                        eval_num_scoped(parts[2].trim(), env, scope)?,
                     ));
                     ctrl_radii.push(r_val);
                 }
@@ -4224,27 +6313,33 @@ impl<'a> ExpandState<'a> {
                 }
             }
             "sweep" if args.len() == 5 => {
-                let count = eval_num(args[0], env)?.round().clamp(2.0, 256.0) as usize;
-                let er = parse_expr(args[1])?;
-                let ex = parse_expr(args[2])?;
-                let ey = parse_expr(args[3])?;
-                let ez = parse_expr(args[4])?;
+                let count = eval_num_scoped(args[0], env, scope)?.round().clamp(2.0, 256.0) as usize;
+                let er = rewrite_spatial_expr_full(parse_expr(args[1])?, env, scope, Some(self));
+                let ex = rewrite_spatial_expr_full(parse_expr(args[2])?, env, scope, Some(self));
+                let ey = rewrite_spatial_expr_full(parse_expr(args[3])?, env, scope, Some(self));
+                let ez = rewrite_spatial_expr_full(parse_expr(args[4])?, env, scope, Some(self));
                 let mut path = Vec::with_capacity(count + 1);
                 let mut radii = Vec::with_capacity(count + 1);
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"sweep:");
+                hasher.update(&(n as u32).to_le_bytes());
+                hasher.update(&sharp.to_le_bytes());
+                let mut locals = vec![("u", Value::Num(0.0))];
                 for i in 0..=count {
                     let u = i as f64 / count as f64;
-                    let mut u_env = env.clone();
-                    u_env.set("u", Value::Num(u));
-                    radii.push(eval_expr(&er, &u_env)?.as_num()? as f32);
-                    path.push(Vec3::new(
-                        eval_expr(&ex, &u_env)?.as_num()? as f32,
-                        eval_expr(&ey, &u_env)?.as_num()? as f32,
-                        eval_expr(&ez, &u_env)?.as_num()? as f32,
-                    ));
+                    locals[0].1 = Value::Num(u);
+                    let r = eval_expr_with_locals(&er, env, &mut locals)?.as_num()? as f32;
+                    let px = eval_expr_with_locals(&ex, env, &mut locals)?.as_num()? as f32;
+                    let py = eval_expr_with_locals(&ey, env, &mut locals)?.as_num()? as f32;
+                    let pz = eval_expr_with_locals(&ez, env, &mut locals)?.as_num()? as f32;
+                    hasher.update(&r.to_le_bytes());
+                    hasher.update(&px.to_le_bytes());
+                    hasher.update(&py.to_le_bytes());
+                    hasher.update(&pz.to_le_bytes());
+                    radii.push(r);
+                    path.push(Vec3::new(px, py, pz));
                 }
-                let key = blake3::hash(format!("sweep:{n}:{sharp:.1}:{path:?}:{radii:?}").as_bytes())
-                    .to_hex()
-                    .to_string();
+                let key = hasher.finalize().to_hex().to_string();
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                     let prof = circle_profile(1.0, n);
                     let twists = vec![0.0; path.len()];
@@ -4258,10 +6353,10 @@ impl<'a> ExpandState<'a> {
                     .iter()
                     .position(|&a| a == ":")
                     .ok_or_else(|| IrError::Compile("loft requires `:` separating 2D profile from 3D path".into()))?;
-                let prof = parse_vec2_list(&args[..colon], env)?;
-                let ctrl = parse_vec3_list(&args[colon + 1..], env)?;
-                let twist_deg = opt_num(opts, "twist", 0.0, env)?;
-                let top = opt_num(opts, "top", 1.0, env)?;
+                let prof = parse_vec2_list_scoped(&args[..colon], env, scope)?;
+                let ctrl = parse_vec3_list_scoped(&args[colon + 1..], env, scope)?;
+                let twist_deg = opt_num_scoped(opts, "twist", 0.0, env, scope)?;
+                let top = opt_num_scoped(opts, "top", 1.0, env, scope)?;
                 let key = blake3::hash(
                     format!("loft:{twist_deg:.3}:{top:.4}:{sharp:.1}:{prof:?}:{ctrl:?}").as_bytes(),
                 )
@@ -4280,66 +6375,22 @@ impl<'a> ExpandState<'a> {
                 })?;
                 Ok((mesh, rot_scale))
             }
-            "surface" if args.len() == 5 => {
-                let nu = eval_num(args[0], env)?.round().clamp(2.0, 128.0) as usize;
-                let nv = eval_num(args[1], env)?.round().clamp(2.0, 128.0) as usize;
-                let flip = opt_num(opts, "flip", 0.0, env)? > 0.5;
-                let ex = parse_expr(args[2])?;
-                let ey = parse_expr(args[3])?;
-                let ez = parse_expr(args[4])?;
-                let mut grid = Vec::with_capacity((nu + 1) * (nv + 1));
-                for iv in 0..=nv {
-                    let v = iv as f64 / nv as f64;
-                    for iu in 0..=nu {
-                        let u = iu as f64 / nu as f64;
-                        let mut uv_env = env.clone();
-                        uv_env.set("u", Value::Num(u));
-                        uv_env.set("v", Value::Num(v));
-                        let p = Vec3::new(
-                            eval_expr(&ex, &uv_env)?.as_num()? as f32,
-                            eval_expr(&ey, &uv_env)?.as_num()? as f32,
-                            eval_expr(&ez, &uv_env)?.as_num()? as f32,
-                        );
-                        grid.push((p, Vec2::new(u as f32, v as f32)));
-                    }
-                }
-                let key_str = if flip {
-                    format!("surface_flip:{nu}:{nv}:{grid:?}")
-                } else {
-                    format!("surface:{nu}:{nv}:{grid:?}")
-                };
-                let key = blake3::hash(key_str.as_bytes()).to_hex().to_string();
-                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
-                    let verts: Vec<Vertex> = grid
-                        .iter()
-                        .map(|&(p, uv)| Vertex::new(p, Vec3::Y, uv))
-                        .collect();
-                    let stride = (nu + 1) as u32;
-                    let mut indices = Vec::with_capacity(nu * nv * 6);
-                    for iv in 0..nv as u32 {
-                        for iu in 0..nu as u32 {
-                            let a = iv * stride + iu;
-                            let b = a + 1;
-                            let c = a + stride;
-                            let d = c + 1;
-                            if flip {
-                                indices.extend_from_slice(&[a, b, c, b, d, c]);
-                            } else {
-                                indices.extend_from_slice(&[a, c, b, b, c, d]);
-                            }
-                        }
-                    }
-                    Mesh::new(verts, indices)?.with_split_normals(85.0)
-                })?;
-                Ok((mesh, rot_scale))
-            }
+            "surface" if args.len() == 5 => self.build_surface_mesh(args, opts, None, env, scope),
             "catenary" if args.len() == 8 => {
                 // `catenary M r ax ay az bx by bz sag`
-                let r = eval_num(args[0], env)?;
-                let a = Vec3::new(eval_num(args[1], env)?, eval_num(args[2], env)?, eval_num(args[3], env)?);
-                let b = Vec3::new(eval_num(args[4], env)?, eval_num(args[5], env)?, eval_num(args[6], env)?);
-                let sag = eval_num(args[7], env)?;
-                let segs = opt_num(opts, "segs", 20.0, env)?.round() as usize;
+                let r = eval_num_scoped(args[0], env, scope)?;
+                let a = Vec3::new(
+                    eval_num_scoped(args[1], env, scope)?,
+                    eval_num_scoped(args[2], env, scope)?,
+                    eval_num_scoped(args[3], env, scope)?,
+                );
+                let b = Vec3::new(
+                    eval_num_scoped(args[4], env, scope)?,
+                    eval_num_scoped(args[5], env, scope)?,
+                    eval_num_scoped(args[6], env, scope)?,
+                );
+                let sag = eval_num_scoped(args[7], env, scope)?;
+                let segs = opt_num_scoped(opts, "segs", 20.0, env, scope)?.round() as usize;
                 let key = format!("cat:{a:?}:{b:?}:{r:.5}:{sag:.5}:{segs}:{n}");
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                     make_catenary(a, b, r, sag, segs, n)
@@ -4348,13 +6399,17 @@ impl<'a> ExpandState<'a> {
             }
             "branch" if args.len() >= 2 => {
                 // `branch M height base_radius [depth=4] [spread=36] [seed=1]`
-                let height = eval_num(args[0], env)?;
-                let r = eval_num(args[1], env)?;
-                let depth = opt_num(opts, "depth", 4.0, env)?.round() as usize;
-                let spread = opt_num(opts, "spread", 36.0, env)?;
-                let seed = opt_num(opts, "seed", 1.0, env)?.round() as u32;
+                let height = eval_num_scoped(args[0], env, scope)?;
+                let r = eval_num_scoped(args[1], env, scope)?;
+                let depth = opt_num_scoped(opts, "depth", 4.0, env, scope)?.round() as usize;
+                let spread = opt_num_scoped(opts, "spread", 36.0, env, scope)?;
+                let seed = opt_num_scoped(opts, "seed", 1.0, env, scope)?.round() as u32;
                 let pos = if args.len() >= 5 {
-                    Vec3::new(eval_num(args[2], env)?, eval_num(args[3], env)?, eval_num(args[4], env)?)
+                    Vec3::new(
+                        eval_num_scoped(args[2], env, scope)?,
+                        eval_num_scoped(args[3], env, scope)?,
+                        eval_num_scoped(args[4], env, scope)?,
+                    )
                 } else {
                     Vec3::ZERO
                 };
@@ -4375,26 +6430,26 @@ impl<'a> ExpandState<'a> {
                 let (pos, w, h, depth) = if args.len() == 7 {
                     (
                         Vec3::new(
-                            eval_num(args[1], env)?,
-                            eval_num(args[2], env)?,
-                            eval_num(args[3], env)?,
+                            eval_num_scoped(args[1], env, scope)?,
+                            eval_num_scoped(args[2], env, scope)?,
+                            eval_num_scoped(args[3], env, scope)?,
                         ),
-                        eval_num(args[4], env)?,
-                        eval_num(args[5], env)?,
-                        eval_num(args[6], env)?,
+                        eval_num_scoped(args[4], env, scope)?,
+                        eval_num_scoped(args[5], env, scope)?,
+                        eval_num_scoped(args[6], env, scope)?,
                     )
                 } else {
                     (
                         Vec3::ZERO,
-                        eval_num(args[1], env)?,
-                        eval_num(args[2], env)?,
-                        eval_num(args[3], env)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                        eval_num_scoped(args[2], env, scope)?,
+                        eval_num_scoped(args[3], env, scope)?,
                     )
                 };
-                let res = opt_num(opts, "res", 144.0, env)?.round().clamp(16.0, 384.0) as usize;
-                let circle = opt_num(opts, "circle", 0.0, env)? > 0.5;
-                let base_thick = opt_num(opts, "base", 0.018, env)?.max(0.0);
-                let smooth = opt_num(opts, "smooth", 1.0, env)?.round().clamp(0.0, 6.0) as usize;
+                let res = opt_num_scoped(opts, "res", 144.0, env, scope)?.round().clamp(16.0, 384.0) as usize;
+                let circle = opt_num_scoped(opts, "circle", 0.0, env, scope)? > 0.5;
+                let base_thick = opt_num_scoped(opts, "base", 0.018, env, scope)?.max(0.0);
+                let smooth = opt_num_scoped(opts, "smooth", 1.0, env, scope)?.round().clamp(0.0, 6.0) as usize;
                 let tex_hash = blake3::hash(&tex.rgba).to_hex();
                 let key = format!(
                     "relief:{}:{}:{}x{}:{w:.5}:{h:.5}:{depth:.5}:{res}:{circle}:{base_thick:.5}:{smooth}",
@@ -4427,26 +6482,26 @@ impl<'a> ExpandState<'a> {
                 let (pos, w, h, thick) = if args.len() == 7 {
                     (
                         Vec3::new(
-                            eval_num(args[1], env)?,
-                            eval_num(args[2], env)?,
-                            eval_num(args[3], env)?,
+                            eval_num_scoped(args[1], env, scope)?,
+                            eval_num_scoped(args[2], env, scope)?,
+                            eval_num_scoped(args[3], env, scope)?,
                         ),
-                        eval_num(args[4], env)?,
-                        eval_num(args[5], env)?,
-                        eval_num(args[6], env)?,
+                        eval_num_scoped(args[4], env, scope)?,
+                        eval_num_scoped(args[5], env, scope)?,
+                        eval_num_scoped(args[6], env, scope)?,
                     )
                 } else {
                     (
                         Vec3::ZERO,
-                        eval_num(args[1], env)?,
-                        eval_num(args[2], env)?,
-                        eval_num(args[3], env)?,
+                        eval_num_scoped(args[1], env, scope)?,
+                        eval_num_scoped(args[2], env, scope)?,
+                        eval_num_scoped(args[3], env, scope)?,
                     )
                 };
-                let res = opt_num(opts, "res", 224.0, env)?.round().clamp(24.0, 320.0) as usize;
-                let bevel = opt_num(opts, "bevel", 0.55, env)?.clamp(0.0, 1.0);
-                let sculpt = opt_num(opts, "sculpt", 0.35, env)?.clamp(0.0, 1.0);
-                let alpha_cut = opt_num(opts, "alpha_cut", 0.5, env)?.clamp(0.05, 0.95);
+                let res = opt_num_scoped(opts, "res", 224.0, env, scope)?.round().clamp(24.0, 320.0) as usize;
+                let bevel = opt_num_scoped(opts, "bevel", 0.55, env, scope)?.clamp(0.0, 1.0);
+                let sculpt = opt_num_scoped(opts, "sculpt", 0.35, env, scope)?.clamp(0.0, 1.0);
+                let alpha_cut = opt_num_scoped(opts, "alpha_cut", 0.5, env, scope)?.clamp(0.05, 0.95);
                 let tex_hash = blake3::hash(&tex.rgba).to_hex();
                 let key = format!(
                     "cutout:{}:{}:{}x{}:{w:.5}:{h:.5}:{thick:.5}:{res}:{bevel:.3}:{sculpt:.3}:{alpha_cut:.3}",
@@ -4469,10 +6524,27 @@ impl<'a> ExpandState<'a> {
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
             _ => Err(IrError::Compile(format!(
-                "invalid arguments for shape '{op}' (got {} args)",
-                args.len()
+                "invalid arguments for shape '{op}' (got {} args){}",
+                args.len(),
+                positional_split_hint(args)
             ))),
         }
+    }
+}
+
+fn positional_split_hint(args: &[&str]) -> String {
+    if let Some(pos) = args
+        .iter()
+        .position(|&a| matches!(a, "+" | "-" | "*" | "/" | "**" | "%"))
+    {
+        let op = args[pos];
+        let prev = if pos > 0 { args[pos - 1] } else { "a" };
+        let next = args.get(pos + 1).copied().unwrap_or("b");
+        format!(
+            "\n  hint: positional arguments split on whitespace (saw standalone '{op}' between '{prev}' and '{next}'); wrap arithmetic expressions in parentheses like ({prev} {op} {next})"
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -4480,42 +6552,24 @@ fn eval_num(s: &str, env: &EvalContext) -> Result<f32> {
     Ok(eval_expr(&parse_expr(s)?, env)?.as_num()? as f32)
 }
 
-fn opt_num(opts: &[(&str, &str)], key: &str, default: f32, env: &EvalContext) -> Result<f32> {
+fn eval_num_scoped(s: &str, env: &EvalContext, scope: &SpatialScope) -> Result<f32> {
+    let parsed = parse_expr(s)?;
+    let rewritten = rewrite_spatial_expr_full(parsed, env, scope, None);
+    Ok(eval_expr(&rewritten, env)?.as_num()? as f32)
+}
+
+fn opt_num_scoped(
+    opts: &[(&str, &str)],
+    key: &str,
+    default: f32,
+    env: &EvalContext,
+    scope: &SpatialScope,
+) -> Result<f32> {
     if let Some((_, v)) = opts.iter().find(|(k, _)| *k == key) {
-        eval_num(v, env)
+        eval_num_scoped(v, env, scope)
     } else {
         Ok(default)
     }
-}
-
-fn parse_rot_scale(opts: &[(&str, &str)], env: &EvalContext) -> Result<Mat4> {
-    let s = opt_num(opts, "s", 1.0, env)?;
-    let sx = s * opt_num(opts, "sx", 1.0, env)?;
-    let sy = s * opt_num(opts, "sy", 1.0, env)?;
-    let sz = s * opt_num(opts, "sz", 1.0, env)?;
-    let rx = opt_num(opts, "rx", 0.0, env)?.to_radians();
-    let ry = opt_num(opts, "ry", 0.0, env)?.to_radians();
-    let rz = opt_num(opts, "rz", 0.0, env)?.to_radians();
-    let rot = Mat4::from_rotation_y(ry) * Mat4::from_rotation_x(rx) * Mat4::from_rotation_z(rz);
-    Ok(rot * Mat4::from_scale(Vec3::new(sx, sy, sz)))
-}
-
-fn parse_transform_mat(args: &[&str], opts: &[(&str, &str)], env: &EvalContext) -> Result<Mat4> {
-    let trans = if args.len() == 3 {
-        Mat4::from_translation(Vec3::new(
-            eval_num(args[0], env)?,
-            eval_num(args[1], env)?,
-            eval_num(args[2], env)?,
-        ))
-    } else if args.is_empty() {
-        Mat4::IDENTITY
-    } else {
-        return Err(IrError::Compile(format!(
-            "expected 0 or 3 position coordinates, got {}",
-            args.len()
-        )));
-    };
-    Ok(trans * parse_rot_scale(opts, env)?)
 }
 
 fn parse_rot_scale_scoped(
@@ -4562,8 +6616,9 @@ fn parse_transform_mat_scoped(
         Mat4::IDENTITY
     } else {
         return Err(IrError::Compile(format!(
-            "expected 0, 1 (Vec3), or 3 position coordinates, got {}",
-            args.len()
+            "expected 0, 1 (Vec3), or 3 position coordinates, got {}{}",
+            args.len(),
+            positional_split_hint(args)
         )));
     };
     Ok(trans * parse_rot_scale_scoped(opts, state, env, scope)?)
@@ -4603,44 +6658,128 @@ fn bounds_field_expr(b: Aabb, field: &str) -> Option<Expr> {
     }
 }
 
-fn rewrite_spatial_expr(expr: Expr, scope: &SpatialScope) -> Expr {
+fn resolve_handle_from_ast(
+    expr: &Expr,
+    env: &EvalContext,
+    scope: &SpatialScope,
+    state: Option<&ExpandState>,
+) -> Option<PlacedHandle> {
     match expr {
-        Expr::Field(base, field) => {
-            // 1. Check 2-level `handle.port.{p|n|t|b}` (or `part.port.{p|n|t|b}`)
-            if let Expr::Field(ref root, ref port_name) = *base {
-                if let Expr::Ident(ref hname) = **root {
-                    if let Some(frame) = scope
-                        .handles
-                        .get(hname.as_str())
-                        .and_then(|h| h.ports.get(port_name.as_str()))
-                        .or_else(|| {
-                            scope
-                                .parts
-                                .get(hname.as_str())
-                                .and_then(|p| p.ports.get(port_name.as_str()))
-                        })
-                    {
-                        if let Some(e) = frame_field_expr(frame, &field) {
-                            return e;
-                        }
-                    }
+        Expr::Ident(name) => scope.handles.get(name.as_str()).cloned(),
+        Expr::Index(base, idx_expr) => {
+            if let Expr::Ident(list_name) = base.as_ref() {
+                let list = scope.handle_lists.get(list_name.as_str())?;
+                let idx_rew = rewrite_spatial_expr_full((**idx_expr).clone(), env, scope, state);
+                let idx = eval_expr(&idx_rew, env).ok()?.as_num().ok()?.round() as isize;
+                if idx >= 0 && (idx as usize) < list.len() {
+                    return Some(list[idx as usize].clone());
                 }
             }
-            // 2. Check 1-level `frame.{p|n|t|b}` or `handle.{bounds_field|port}`
+            None
+        }
+        Expr::Call(fname, args) if fname == "port" && args.len() == 1 => {
+            let st = state?;
+            let arg_rew = rewrite_spatial_expr_full(args[0].clone(), env, scope, state);
+            let val = eval_expr(&arg_rew, env).ok()?;
+            let path_s = val.as_str().ok()?;
+            st.find_handle_by_path(path_s)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_port_frame_from_ast(
+    expr: &Expr,
+    env: &EvalContext,
+    scope: &SpatialScope,
+    state: Option<&ExpandState>,
+) -> Option<PortFrame> {
+    match expr {
+        Expr::Ident(name) => scope.frames.get(name.as_str()).map(|fb| fb.frame.clone()),
+        Expr::Field(base, port_name) => {
+            if let Some(h) = resolve_handle_from_ast(base, env, scope, state) {
+                if let Some(pf) = h.ports.get(port_name.as_str()) {
+                    return Some(pf.clone());
+                }
+            }
+            if let Expr::Ident(pname) = base.as_ref() {
+                if let Some(pf) = scope
+                    .parts
+                    .get(pname.as_str())
+                    .and_then(|p| p.ports.get(port_name.as_str()))
+                {
+                    return Some(pf.clone());
+                }
+            }
+            None
+        }
+        Expr::Index(base, idx_expr) => {
+            let idx_rew = rewrite_spatial_expr_full((**idx_expr).clone(), env, scope, state);
+            let idx = eval_expr(&idx_rew, env).ok()?.as_num().ok()?.round() as i64;
+            match base.as_ref() {
+                Expr::Field(h_base, port_base) => {
+                    let key = format!("{port_base}[{idx}]");
+                    if let Some(h) = resolve_handle_from_ast(h_base, env, scope, state) {
+                        if let Some(pf) = h.ports.get(&key) {
+                            return Some(pf.clone());
+                        }
+                    }
+                    if let Expr::Ident(pname) = h_base.as_ref() {
+                        if let Some(pf) = scope.parts.get(pname.as_str()).and_then(|p| p.ports.get(&key))
+                        {
+                            return Some(pf.clone());
+                        }
+                    }
+                    None
+                }
+                Expr::Ident(port_base) => {
+                    let key = format!("{port_base}[{idx}]");
+                    scope
+                        .frames
+                        .get(&key)
+                        .map(|fb| fb.frame.clone())
+                        .or_else(|| scope.declared_ports.get(&key).cloned())
+                }
+                _ => None,
+            }
+        }
+        Expr::MethodCall(base, method, args) if method == "frame" && args.len() == 1 => {
+            let h = resolve_handle_from_ast(base, env, scope, state)?;
+            let curve = h.curve.as_ref()?;
+            let u_rew = rewrite_spatial_expr_full(args[0].clone(), env, scope, state);
+            let u = eval_expr(&u_rew, env).ok()?.as_num().ok()? as f32;
+            Some(curve.sample_frame(u, Some(h.node_id)))
+        }
+        _ => None,
+    }
+}
+
+fn rewrite_spatial_expr_full(
+    expr: Expr,
+    env: &EvalContext,
+    scope: &SpatialScope,
+    state: Option<&ExpandState>,
+) -> Expr {
+    match expr {
+        Expr::Field(base, field) => {
+            // 1. Frame field access: `handle.port.{p|n|t|b}`, `mods[i].jack[k].{p|n|t|b}`,
+            //    `port("...").front.{p|n|t|b}`, `rope.frame(u).{p|n|t|b}`, `frame.{p|n|t|b}`
+            if let Some(pf) = resolve_port_frame_from_ast(&base, env, scope, state) {
+                if let Some(e) = frame_field_expr(&pf, &field) {
+                    return e;
+                }
+            }
+            // 2. Handle bounds or port origin: `handle.top`, `mods[i].max_y`, `port("...").front`
+            if let Some(h) = resolve_handle_from_ast(&base, env, scope, state) {
+                if let Some(e) = bounds_field_expr(h.bounds, &field) {
+                    return e;
+                }
+                if let Some(pf) = h.ports.get(field.as_str()) {
+                    return vec3_to_expr(pf.p);
+                }
+            }
+            // 3. PartValue bounds or port origin
             if let Expr::Ident(ref name) = *base {
-                if let Some(fb) = scope.frames.get(name.as_str()) {
-                    if let Some(e) = frame_field_expr(&fb.frame, &field) {
-                        return e;
-                    }
-                }
-                if let Some(h) = scope.handles.get(name.as_str()) {
-                    if let Some(e) = bounds_field_expr(h.bounds, &field) {
-                        return e;
-                    }
-                    if let Some(pf) = h.ports.get(field.as_str()) {
-                        return vec3_to_expr(pf.p);
-                    }
-                }
                 if let Some(p) = scope.parts.get(name.as_str()) {
                     if let Some(e) = bounds_field_expr(p.bounds, &field) {
                         return e;
@@ -4650,8 +6789,48 @@ fn rewrite_spatial_expr(expr: Expr, scope: &SpatialScope) -> Expr {
                     }
                 }
             }
-            // 3. Recurse (e.g., `handle.top.p.y` -> `Field(Tuple3(...), "y")`)
-            Expr::Field(Box::new(rewrite_spatial_expr(*base, scope)), field)
+            // 4. Recurse (e.g., `mods[0].top.p.y` or `rope.at(0.5).y` -> `Field(Tuple3(...), "y")`)
+            Expr::Field(
+                Box::new(rewrite_spatial_expr_full(*base, env, scope, state)),
+                field,
+            )
+        }
+        Expr::Index(base, idx_expr) => {
+            let probe = Expr::Index(base.clone(), idx_expr.clone());
+            if let Some(pf) = resolve_port_frame_from_ast(&probe, env, scope, state) {
+                return vec3_to_expr(pf.p);
+            }
+            Expr::Index(
+                Box::new(rewrite_spatial_expr_full(*base, env, scope, state)),
+                Box::new(rewrite_spatial_expr_full(*idx_expr, env, scope, state)),
+            )
+        }
+        Expr::MethodCall(base, method, args) => {
+            if (method == "at" || method == "point") && args.len() == 1 {
+                if let Some(h) = resolve_handle_from_ast(&base, env, scope, state) {
+                    if let Some(curve) = h.curve.as_ref() {
+                        let u_rew = rewrite_spatial_expr_full(args[0].clone(), env, scope, state);
+                        if let Ok(val) = eval_expr(&u_rew, env) {
+                            if let Ok(u) = val.as_num() {
+                                return vec3_to_expr(curve.sample_point(u as f32));
+                            }
+                        }
+                    }
+                }
+            }
+            if method == "frame" && args.len() == 1 {
+                let probe = Expr::MethodCall(base.clone(), method.clone(), args.clone());
+                if let Some(pf) = resolve_port_frame_from_ast(&probe, env, scope, state) {
+                    return vec3_to_expr(pf.p);
+                }
+            }
+            Expr::MethodCall(
+                Box::new(rewrite_spatial_expr_full(*base, env, scope, state)),
+                method,
+                args.into_iter()
+                    .map(|a| rewrite_spatial_expr_full(a, env, scope, state))
+                    .collect(),
+            )
         }
         Expr::Ident(ref name) => {
             if let Some(fb) = scope.frames.get(name.as_str()) {
@@ -4660,25 +6839,45 @@ fn rewrite_spatial_expr(expr: Expr, scope: &SpatialScope) -> Expr {
                 expr
             }
         }
-        Expr::Tuple3(a, b, c) => Expr::Tuple3(
-            Box::new(rewrite_spatial_expr(*a, scope)),
-            Box::new(rewrite_spatial_expr(*b, scope)),
-            Box::new(rewrite_spatial_expr(*c, scope)),
+        Expr::Tuple2(a, b) => Expr::Tuple2(
+            Box::new(rewrite_spatial_expr_full(*a, env, scope, state)),
+            Box::new(rewrite_spatial_expr_full(*b, env, scope, state)),
         ),
-        Expr::Unary(op, inner) => Expr::Unary(op, Box::new(rewrite_spatial_expr(*inner, scope))),
+        Expr::Tuple3(a, b, c) => Expr::Tuple3(
+            Box::new(rewrite_spatial_expr_full(*a, env, scope, state)),
+            Box::new(rewrite_spatial_expr_full(*b, env, scope, state)),
+            Box::new(rewrite_spatial_expr_full(*c, env, scope, state)),
+        ),
+        Expr::Unary(op, inner) => {
+            Expr::Unary(op, Box::new(rewrite_spatial_expr_full(*inner, env, scope, state)))
+        }
         Expr::Binary(op, l, r) => Expr::Binary(
             op,
-            Box::new(rewrite_spatial_expr(*l, scope)),
-            Box::new(rewrite_spatial_expr(*r, scope)),
+            Box::new(rewrite_spatial_expr_full(*l, env, scope, state)),
+            Box::new(rewrite_spatial_expr_full(*r, env, scope, state)),
         ),
-        Expr::Call(name, args) => Expr::Call(
-            name,
-            args.into_iter()
-                .map(|a| rewrite_spatial_expr(a, scope))
-                .collect(),
-        ),
+        Expr::Call(name, args) => {
+            if name == "len" && args.len() == 1 {
+                if let Expr::Ident(ref list_name) = args[0] {
+                    if let Some(list) = scope.handle_lists.get(list_name.as_str()) {
+                        return Expr::Num(list.len() as f64);
+                    }
+                }
+            }
+            Expr::Call(
+                name,
+                args.into_iter()
+                    .map(|a| rewrite_spatial_expr_full(a, env, scope, state))
+                    .collect(),
+            )
+        }
+        Expr::KwArg(k, v) => Expr::KwArg(k, Box::new(rewrite_spatial_expr_full(*v, env, scope, state))),
         other => other,
     }
+}
+
+fn rewrite_spatial_expr(expr: Expr, scope: &SpatialScope) -> Expr {
+    rewrite_spatial_expr_full(expr, &EvalContext::default(), scope, None)
 }
 
 fn path_matches_tag(path: &str, pat: &str) -> bool {
@@ -4820,13 +7019,13 @@ fn parse_paint_remaps(args: &[&str]) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-fn eval_for_spec(spec: &str, env: &EvalContext) -> Result<Vec<Value>> {
+fn eval_for_spec_scoped(spec: &str, env: &EvalContext, scope: &SpatialScope) -> Result<Vec<Value>> {
     if let Some(parts) = split_range_outside_parens(spec) {
         if parts.len() == 2 || parts.len() == 3 {
-            let start = eval_expr(&parse_expr(&parts[0])?, env)?.as_num()?;
-            let end = eval_expr(&parse_expr(&parts[1])?, env)?.as_num()?;
+            let start = eval_num_scoped(&parts[0], env, scope)? as f64;
+            let end = eval_num_scoped(&parts[1], env, scope)? as f64;
             let step = if parts.len() == 3 {
-                eval_expr(&parse_expr(&parts[2])?, env)?.as_num()?
+                eval_num_scoped(&parts[2], env, scope)? as f64
             } else if end >= start {
                 1.0
             } else {
@@ -4850,42 +7049,55 @@ fn eval_for_spec(spec: &str, env: &EvalContext) -> Result<Vec<Value>> {
     }
     if spec.contains(',') {
         let items = split_top_level(spec, b',');
-        return Ok(items
+        return items
             .into_iter()
             .filter(|item| !item.trim().is_empty())
-            .map(|item| eval_expr(&parse_expr(item.trim())?, env))
-            .collect::<studio_lang::Result<_>>()?);
+            .map(|item| {
+                let parsed = parse_expr(item.trim())?;
+                let rewritten = rewrite_spatial_expr(parsed, scope);
+                Ok(eval_expr(&rewritten, env)?)
+            })
+            .collect();
     }
-    let n = eval_num(spec, env)?.round() as i32;
+    let n = eval_num_scoped(spec, env, scope)?.round() as i32;
     if !(0..=10_000).contains(&n) {
         return Err(IrError::Compile("for loop count must be 0..10000".into()));
     }
     Ok((0..n).map(|i| Value::Num(i as f64)).collect())
 }
 
-fn parse_vec2_list(words: &[&str], env: &EvalContext) -> Result<Vec<Vec2>> {
+fn parse_vec2_list_scoped(words: &[&str], env: &EvalContext, scope: &SpatialScope) -> Result<Vec<Vec2>> {
     let mut out = Vec::with_capacity(words.len());
     for w in words {
         let parts = split_top_level(w, b',');
         if parts.len() != 2 {
-            return Err(IrError::Compile(format!("expected x,y coordinate pair, got '{w}'")));
+            return Err(IrError::Compile(format!(
+                "expected x,y coordinate pair, got '{w}'{}",
+                positional_split_hint(words)
+            )));
         }
-        out.push(Vec2::new(eval_num(&parts[0], env)?, eval_num(&parts[1], env)?));
+        out.push(Vec2::new(
+            eval_num_scoped(&parts[0], env, scope)?,
+            eval_num_scoped(&parts[1], env, scope)?,
+        ));
     }
     Ok(out)
 }
 
-fn parse_vec3_list(words: &[&str], env: &EvalContext) -> Result<Vec<Vec3>> {
+fn parse_vec3_list_scoped(words: &[&str], env: &EvalContext, scope: &SpatialScope) -> Result<Vec<Vec3>> {
     let mut out = Vec::with_capacity(words.len());
     for w in words {
         let parts = split_top_level(w, b',');
         if parts.len() != 3 {
-            return Err(IrError::Compile(format!("expected x,y,z triple, got '{w}'")));
+            return Err(IrError::Compile(format!(
+                "expected x,y,z triple, got '{w}'{}",
+                positional_split_hint(words)
+            )));
         }
         out.push(Vec3::new(
-            eval_num(&parts[0], env)?,
-            eval_num(&parts[1], env)?,
-            eval_num(&parts[2], env)?,
+            eval_num_scoped(&parts[0], env, scope)?,
+            eval_num_scoped(&parts[1], env, scope)?,
+            eval_num_scoped(&parts[2], env, scope)?,
         ));
     }
     Ok(out)
@@ -4895,18 +7107,19 @@ fn collect_sdf_for_pairs(
     pairs: &[(String, String)],
     body: &[Statement],
     env: &EvalContext,
+    scope: &SpatialScope,
     out: &mut Vec<SdfNode>,
 ) -> Result<()> {
     let (var, spec) = &pairs[0];
     let rest = &pairs[1..];
-    let seq = eval_for_spec(spec, env)?;
+    let seq = eval_for_spec_scoped(spec, env, scope)?;
     for val in seq {
         let mut child_env = env.clone();
         child_env.set(var.as_str(), val);
         if rest.is_empty() {
-            collect_sdf_children(body, &child_env, out)?;
+            collect_sdf_children(body, &child_env, scope, out)?;
         } else {
-            collect_sdf_for_pairs(rest, body, &child_env, out)?;
+            collect_sdf_for_pairs(rest, body, &child_env, scope, out)?;
         }
     }
     Ok(())
@@ -4915,6 +7128,7 @@ fn collect_sdf_for_pairs(
 fn collect_sdf_children(
     stmts: &[Statement],
     env: &EvalContext,
+    scope: &SpatialScope,
     out: &mut Vec<SdfNode>,
 ) -> Result<()> {
     let mut local_env = env.clone();
@@ -4925,23 +7139,25 @@ fn collect_sdf_children(
             "let" => {
                 prev_if = None;
                 let (var, rhs) = parse_let_or_assign_rhs(&s.words)?;
-                let v = eval_expr(&parse_expr(&rhs)?, &local_env)?;
+                let parsed = parse_expr(&rhs)?;
+                let rewritten = rewrite_spatial_expr(parsed, scope);
+                let v = eval_expr(&rewritten, &local_env)?;
                 local_env.set(var, v);
             }
             "for" => {
                 prev_if = None;
                 let pairs = parse_for_pairs(&args)?;
                 let body = s.block_stmts()?;
-                collect_sdf_for_pairs(&pairs, body, &local_env, out)?;
+                collect_sdf_for_pairs(&pairs, body, &local_env, scope, out)?;
             }
             "if" => {
                 if s.words.is_empty() {
                     return Err(IrError::Compile("sdf if needs condition".into()));
                 }
                 let cond_src = s.words.join(" ");
-                let cond = eval_num(&cond_src, &local_env)?;
+                let cond = eval_num_scoped(&cond_src, &local_env, scope)?;
                 if cond != 0.0 {
-                    collect_sdf_children(s.block_stmts()?, &local_env, out)?;
+                    collect_sdf_children(s.block_stmts()?, &local_env, scope, out)?;
                     prev_if = Some(true);
                 } else {
                     prev_if = Some(false);
@@ -4950,15 +7166,15 @@ fn collect_sdf_children(
             "else" if prev_if.is_some() => {
                 if s.words.is_empty() {
                     if prev_if == Some(false) {
-                        collect_sdf_children(s.block_stmts()?, &local_env, out)?;
+                        collect_sdf_children(s.block_stmts()?, &local_env, scope, out)?;
                     }
                     prev_if = None;
                 } else if s.words.first().map(|w| w.as_str()) == Some("if") && s.words.len() >= 2 {
                     if prev_if == Some(false) {
                         let cond_src = s.words[1..].join(" ");
-                        let cond = eval_num(&cond_src, &local_env)?;
+                        let cond = eval_num_scoped(&cond_src, &local_env, scope)?;
                         if cond != 0.0 {
-                            collect_sdf_children(s.block_stmts()?, &local_env, out)?;
+                            collect_sdf_children(s.block_stmts()?, &local_env, scope, out)?;
                             prev_if = Some(true);
                         }
                     }
@@ -4968,16 +7184,16 @@ fn collect_sdf_children(
             }
             _ => {
                 prev_if = None;
-                out.push(parse_sdf_stmt(s, &local_env)?);
+                out.push(parse_sdf_stmt(s, &local_env, scope)?);
             }
         }
     }
     Ok(())
 }
 
-fn parse_sdf_block(stmts: &[Statement], env: &EvalContext) -> Result<SdfNode> {
+fn parse_sdf_block(stmts: &[Statement], env: &EvalContext, scope: &SpatialScope) -> Result<SdfNode> {
     let mut children = Vec::new();
-    collect_sdf_children(stmts, env, &mut children)?;
+    collect_sdf_children(stmts, env, scope, &mut children)?;
     if children.is_empty() {
         return Err(IrError::Compile("sdf block must contain at least one primitive".into()));
     }
@@ -4988,77 +7204,120 @@ fn parse_sdf_block(stmts: &[Statement], env: &EvalContext) -> Result<SdfNode> {
     }
 }
 
-fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
+fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext, scope: &SpatialScope) -> Result<SdfNode> {
     let (args, opts) = stmt.split_fields();
     let op = stmt.op.as_str();
     let base = match op {
         "ball" if args.len() == 4 || args.len() == 6 => {
-            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-            let rx = eval_num(args[3], env)?;
+            let c = Vec3::new(
+                eval_num_scoped(args[0], env, scope)?,
+                eval_num_scoped(args[1], env, scope)?,
+                eval_num_scoped(args[2], env, scope)?,
+            );
+            let rx = eval_num_scoped(args[3], env, scope)?;
             let radii = if args.len() == 6 {
-                Vec3::new(rx, eval_num(args[4], env)?, eval_num(args[5], env)?)
+                Vec3::new(
+                    rx,
+                    eval_num_scoped(args[4], env, scope)?,
+                    eval_num_scoped(args[5], env, scope)?,
+                )
             } else {
                 Vec3::splat(rx)
             };
             SdfNode::Ball { center: c, radii }
         }
-        "box" if args.len() == 6 => {
-            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-            let half = Vec3::new(eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?) * 0.5;
-            let round = opt_num(&opts, "bevel", opt_num(&opts, "r", 0.0, env)?, env)?;
+        "box" if args.len() == 6 || args.len() == 7 => {
+            let c = Vec3::new(
+                eval_num_scoped(args[0], env, scope)?,
+                eval_num_scoped(args[1], env, scope)?,
+                eval_num_scoped(args[2], env, scope)?,
+            );
+            let half = Vec3::new(
+                eval_num_scoped(args[3], env, scope)?,
+                eval_num_scoped(args[4], env, scope)?,
+                eval_num_scoped(args[5], env, scope)?,
+            ) * 0.5;
+            let opt_r = opt_num_scoped(&opts, "r", 0.0, env, scope)?;
+            let opt_bevel = opt_num_scoped(&opts, "bevel", opt_r, env, scope)?;
+            let opt_round = opt_num_scoped(&opts, "round", opt_bevel, env, scope)?;
+            let round = if args.len() == 7 {
+                eval_num_scoped(args[6], env, scope)?.max(0.0)
+            } else {
+                opt_round.max(0.0)
+            };
             SdfNode::Box { center: c, half, round }
         }
         "capsule" if args.len() == 7 => {
-            let a = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-            let b = Vec3::new(eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?);
-            let r = eval_num(args[6], env)?;
+            let a = Vec3::new(
+                eval_num_scoped(args[0], env, scope)?,
+                eval_num_scoped(args[1], env, scope)?,
+                eval_num_scoped(args[2], env, scope)?,
+            );
+            let b = Vec3::new(
+                eval_num_scoped(args[3], env, scope)?,
+                eval_num_scoped(args[4], env, scope)?,
+                eval_num_scoped(args[5], env, scope)?,
+            );
+            let r = eval_num_scoped(args[6], env, scope)?;
             SdfNode::Capsule { a, b, r }
         }
         "torus" | "ring" if args.len() == 5 => {
-            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            let c = Vec3::new(
+                eval_num_scoped(args[0], env, scope)?,
+                eval_num_scoped(args[1], env, scope)?,
+                eval_num_scoped(args[2], env, scope)?,
+            );
             SdfNode::Torus {
                 center: c,
-                major: eval_num(args[3], env)?,
-                minor: eval_num(args[4], env)?,
+                major: eval_num_scoped(args[3], env, scope)?,
+                minor: eval_num_scoped(args[4], env, scope)?,
             }
         }
         "cyl" if args.len() == 5 => {
-            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            let c = Vec3::new(
+                eval_num_scoped(args[0], env, scope)?,
+                eval_num_scoped(args[1], env, scope)?,
+                eval_num_scoped(args[2], env, scope)?,
+            );
             SdfNode::Cylinder {
                 center: c,
-                radius: eval_num(args[3], env)?,
-                half_h: eval_num(args[4], env)? * 0.5,
-                round: opt_num(&opts, "bevel", 0.0, env)?,
+                radius: eval_num_scoped(args[3], env, scope)?,
+                half_h: eval_num_scoped(args[4], env, scope)? * 0.5,
+                round: opt_num_scoped(&opts, "bevel", 0.0, env, scope)?,
             }
         }
         "cone" if args.len() == 6 => {
-            let c = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+            let c = Vec3::new(
+                eval_num_scoped(args[0], env, scope)?,
+                eval_num_scoped(args[1], env, scope)?,
+                eval_num_scoped(args[2], env, scope)?,
+            );
             SdfNode::Cone {
                 center: c,
-                r_bot: eval_num(args[3], env)?,
-                r_top: eval_num(args[4], env)?,
-                half_h: eval_num(args[5], env)? * 0.5,
+                r_bot: eval_num_scoped(args[3], env, scope)?,
+                r_top: eval_num_scoped(args[4], env, scope)?,
+                half_h: eval_num_scoped(args[5], env, scope)? * 0.5,
             }
         }
         "union" => {
             let mut kids = Vec::new();
-            collect_sdf_children(stmt.block_stmts()?, env, &mut kids)?;
+            collect_sdf_children(stmt.block_stmts()?, env, scope, &mut kids)?;
             SdfNode::Union(kids)
         }
         "smin" | "smooth_union" => {
-            let k = eval_num(args.first().copied().unwrap_or("0.05"), env)?;
+            let k = eval_num_scoped(args.first().copied().unwrap_or("0.05"), env, scope)?;
             let mut kids = Vec::new();
-            collect_sdf_children(stmt.block_stmts()?, env, &mut kids)?;
+            collect_sdf_children(stmt.block_stmts()?, env, scope, &mut kids)?;
             SdfNode::SmoothUnion { k, children: kids }
         }
         "diff" | "sdiff" => {
             let k = if op == "sdiff" {
-                eval_num(args.first().copied().unwrap_or("0.03"), env)?
+                eval_num_scoped(args.first().copied().unwrap_or("0.03"), env, scope)?
             } else {
                 0.0
             };
             let mut kids = Vec::new();
-            collect_sdf_children(stmt.block_stmts()?, env, &mut kids)?;
+            collect_sdf_children(stmt.block_stmts()?, env, scope, &mut kids)?;
             if kids.len() < 2 {
                 return Err(IrError::Compile(format!("sdf {op} needs >= 2 children")));
             }
@@ -5083,26 +7342,34 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
         }
         "intersect" | "sinter" => {
             let mut kids = Vec::new();
-            collect_sdf_children(stmt.block_stmts()?, env, &mut kids)?;
+            collect_sdf_children(stmt.block_stmts()?, env, scope, &mut kids)?;
             if op == "sinter" {
-                let k = eval_num(args.first().copied().unwrap_or("0.03"), env)?;
+                let k = eval_num_scoped(args.first().copied().unwrap_or("0.03"), env, scope)?;
                 SdfNode::SmoothIntersect { k, children: kids }
             } else {
                 SdfNode::Intersect(kids)
             }
         }
         "round" => {
-            let r = eval_num(args.first().ok_or_else(|| IrError::Compile("sdf round needs radius".into()))?, env)?;
+            let r = eval_num_scoped(
+                args.first().ok_or_else(|| IrError::Compile("sdf round needs radius".into()))?,
+                env,
+                scope,
+            )?;
             SdfNode::Round {
                 radius: r,
-                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
+                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env, scope)?),
             }
         }
         "onion" => {
-            let t = eval_num(args.first().ok_or_else(|| IrError::Compile("sdf onion needs thickness".into()))?, env)?;
+            let t = eval_num_scoped(
+                args.first().ok_or_else(|| IrError::Compile("sdf onion needs thickness".into()))?,
+                env,
+                scope,
+            )?;
             SdfNode::Onion {
                 thickness: t,
-                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
+                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env, scope)?),
             }
         }
         "mirror" => {
@@ -5110,15 +7377,17 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
             let axes = [spec.contains('x'), spec.contains('y'), spec.contains('z')];
             SdfNode::Mirror {
                 axes,
-                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
+                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env, scope)?),
             }
         }
         "displace" => {
             // `displace fbm|ridged|voronoi|noise freq amp [seed=0] { ... }`
             if args.len() != 3 {
-                return Err(IrError::Compile(
-                    "sdf displace expects: displace fbm|ridged|voronoi|noise freq amp [seed=0] { ... }".into(),
-                ));
+                return Err(IrError::Compile(format!(
+                    "sdf displace expects: displace fbm|ridged|voronoi|noise freq amp [seed=0] {{ ... }} (got {} args){}",
+                    args.len(),
+                    positional_split_hint(&args)
+                )));
             }
             let kind = match args[0] {
                 "fbm" => NoiseKind::Fbm,
@@ -5127,7 +7396,7 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
                 "noise" => NoiseKind::Noise,
                 other => return Err(IrError::Compile(format!("unknown displace noise '{other}'"))),
             };
-            let seed_val = opt_num(&opts, "seed", 0.0, env)?;
+            let seed_val = opt_num_scoped(&opts, "seed", 0.0, env, scope)?;
             let seed_vec = if seed_val.abs() < 1e-9 {
                 Vec3::ZERO
             } else {
@@ -5140,46 +7409,52 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
             };
             SdfNode::Displace {
                 kind,
-                freq: eval_num(args[1], env)?,
-                amp: eval_num(args[2], env)?,
+                freq: eval_num_scoped(args[1], env, scope)?,
+                amp: eval_num_scoped(args[2], env, scope)?,
                 seed: seed_vec,
-                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env)?),
+                child: Box::new(parse_sdf_block(stmt.block_stmts()?, env, scope)?),
             }
         }
         "cyl" => {
             return Err(IrError::Compile(format!(
-                "sdf cyl expects 5 arguments (x y z r h), got {}; for tapered cylinder use `cone x y z r_bot r_top h`",
-                args.len()
+                "sdf cyl expects 5 arguments (x y z r h), got {}; for tapered cylinder use `cone x y z r_bot r_top h`{}",
+                args.len(),
+                positional_split_hint(&args)
             )))
         }
         "cone" => {
             return Err(IrError::Compile(format!(
-                "sdf cone expects 6 arguments (x y z r_bot r_top h), got {}",
-                args.len()
+                "sdf cone expects 6 arguments (x y z r_bot r_top h), got {}{}",
+                args.len(),
+                positional_split_hint(&args)
             )))
         }
         "ball" => {
             return Err(IrError::Compile(format!(
-                "sdf ball expects 4 arguments (x y z r) or 6 arguments (x y z rx ry rz), got {}",
-                args.len()
+                "sdf ball expects 4 arguments (x y z r) or 6 arguments (x y z rx ry rz), got {}{}",
+                args.len(),
+                positional_split_hint(&args)
             )))
         }
         "box" => {
             return Err(IrError::Compile(format!(
-                "sdf box expects 6 arguments (x y z sx sy sz), got {}",
-                args.len()
+                "sdf box expects 6 arguments (x y z sx sy sz) or 7 arguments (x y z sx sy sz round), got {}{}",
+                args.len(),
+                positional_split_hint(&args)
             )))
         }
         "capsule" => {
             return Err(IrError::Compile(format!(
-                "sdf capsule expects 7 arguments (ax ay az bx by bz r), got {}",
-                args.len()
+                "sdf capsule expects 7 arguments (ax ay az bx by bz r), got {}{}",
+                args.len(),
+                positional_split_hint(&args)
             )))
         }
         "torus" | "ring" => {
             return Err(IrError::Compile(format!(
-                "sdf {op} expects 5 arguments (x y z major minor), got {}",
-                args.len()
+                "sdf {op} expects 5 arguments (x y z major minor), got {}{}",
+                args.len(),
+                positional_split_hint(&args)
             )))
         }
         other => return Err(IrError::Compile(format!("unknown sdf op '{other}'"))),
@@ -5190,10 +7465,10 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
         .iter()
         .any(|(k, _)| matches!(*k, "rx" | "ry" | "rz" | "s"));
     if has_rot_scale {
-        let s = opt_num(&opts, "s", 1.0, env)?.abs().max(1e-4);
-        let rx = opt_num(&opts, "rx", 0.0, env)?.to_radians();
-        let ry = opt_num(&opts, "ry", 0.0, env)?.to_radians();
-        let rz = opt_num(&opts, "rz", 0.0, env)?.to_radians();
+        let s = opt_num_scoped(&opts, "s", 1.0, env, scope)?.abs().max(1e-4);
+        let rx = opt_num_scoped(&opts, "rx", 0.0, env, scope)?.to_radians();
+        let ry = opt_num_scoped(&opts, "ry", 0.0, env, scope)?.to_radians();
+        let rz = opt_num_scoped(&opts, "rz", 0.0, env, scope)?.to_radians();
         let m = Mat4::from_rotation_y(ry) * Mat4::from_rotation_x(rx) * Mat4::from_rotation_z(rz)
             * Mat4::from_scale(Vec3::splat(s));
         Ok(SdfNode::Transform {
@@ -5206,7 +7481,7 @@ fn parse_sdf_stmt(stmt: &Statement, env: &EvalContext) -> Result<SdfNode> {
     }
 }
 
-fn parse_subd_block(stmts: &[Statement], env: &EvalContext) -> Result<ControlCage> {
+fn parse_subd_block(stmts: &[Statement], env: &EvalContext, scope: &SpatialScope) -> Result<ControlCage> {
     let mut positions = Vec::new();
     let mut faces = Vec::new();
     let mut creases = BTreeMap::new();
@@ -5215,28 +7490,29 @@ fn parse_subd_block(stmts: &[Statement], env: &EvalContext) -> Result<ControlCag
         match s.op.as_str() {
             "v" if args.len() == 3 => {
                 positions.push(Vec3::new(
-                    eval_num(args[0], env)?,
-                    eval_num(args[1], env)?,
-                    eval_num(args[2], env)?,
+                    eval_num_scoped(args[0], env, scope)?,
+                    eval_num_scoped(args[1], env, scope)?,
+                    eval_num_scoped(args[2], env, scope)?,
                 ));
             }
             "f" if args.len() >= 3 => {
                 let mut face = Vec::with_capacity(args.len());
                 for a in args {
-                    face.push(eval_num(a, env)?.round() as usize);
+                    face.push(eval_num_scoped(a, env, scope)?.round() as usize);
                 }
                 faces.push(face);
             }
             "crease" if args.len() == 3 => {
-                let a = eval_num(args[0], env)?.round() as usize;
-                let b = eval_num(args[1], env)?.round() as usize;
-                let sh = eval_num(args[2], env)?;
+                let a = eval_num_scoped(args[0], env, scope)?.round() as usize;
+                let b = eval_num_scoped(args[1], env, scope)?.round() as usize;
+                let sh = eval_num_scoped(args[2], env, scope)?;
                 let key = if a < b { (a, b) } else { (b, a) };
                 creases.insert(key, sh);
             }
             other => {
                 return Err(IrError::Compile(format!(
-                    "subd expects `v x y z`, `f i0 i1 ...`, or `crease a b s`; got '{other}'"
+                    "subd expects `v x y z`, `f i0 i1 ...`, or `crease a b s`; got '{other}'{}",
+                    positional_split_hint(&args)
                 )))
             }
         }
@@ -5269,21 +7545,22 @@ fn collect_subd_loft_for_pairs(
     pairs: &[(String, String)],
     body: &[Statement],
     env: &EvalContext,
+    scope: &SpatialScope,
     rings: &mut Vec<Vec<Vec3>>,
     ring_creases: &mut Vec<f32>,
 ) -> Result<()> {
     let Some(((var, spec), rest)) = pairs.split_first() else {
         let mut child_env = env.clone();
-        return collect_subd_loft_rings(body, &mut child_env, rings, ring_creases);
+        return collect_subd_loft_rings(body, &mut child_env, scope, rings, ring_creases);
     };
-    let seq = eval_for_spec(spec, env)?;
+    let seq = eval_for_spec_scoped(spec, env, scope)?;
     for val in seq {
         let mut child_env = env.clone();
         child_env.set(var.as_str(), val);
         if rest.is_empty() {
-            collect_subd_loft_rings(body, &mut child_env, rings, ring_creases)?;
+            collect_subd_loft_rings(body, &mut child_env, scope, rings, ring_creases)?;
         } else {
-            collect_subd_loft_for_pairs(rest, body, &child_env, rings, ring_creases)?;
+            collect_subd_loft_for_pairs(rest, body, &child_env, scope, rings, ring_creases)?;
         }
     }
     Ok(())
@@ -5292,6 +7569,7 @@ fn collect_subd_loft_for_pairs(
 fn collect_subd_loft_rings(
     stmts: &[Statement],
     env: &mut EvalContext,
+    scope: &SpatialScope,
     rings: &mut Vec<Vec<Vec3>>,
     ring_creases: &mut Vec<f32>,
 ) -> Result<()> {
@@ -5302,24 +7580,26 @@ fn collect_subd_loft_rings(
             "let" => {
                 prev_if = None;
                 let (name, expr_src) = parse_let_or_assign_rhs(&s.words)?;
-                let val = eval_expr(&parse_expr(&expr_src)?, env)?;
+                let parsed = parse_expr(&expr_src)?;
+                let rewritten = rewrite_spatial_expr(parsed, scope);
+                let val = eval_expr(&rewritten, env)?;
                 env.set(name, val);
             }
             "for" => {
                 prev_if = None;
                 let pairs = parse_for_pairs(&args)?;
                 let body = s.block_stmts()?;
-                collect_subd_loft_for_pairs(&pairs, body, env, rings, ring_creases)?;
+                collect_subd_loft_for_pairs(&pairs, body, env, scope, rings, ring_creases)?;
             }
             "if" => {
                 if s.words.is_empty() {
                     return Err(IrError::Compile("subd_loft if needs condition".into()));
                 }
                 let cond_src = s.words.join(" ");
-                let cond = eval_num(&cond_src, env)?;
+                let cond = eval_num_scoped(&cond_src, env, scope)?;
                 if cond != 0.0 {
                     let mut child_env = env.clone();
-                    collect_subd_loft_rings(s.block_stmts()?, &mut child_env, rings, ring_creases)?;
+                    collect_subd_loft_rings(s.block_stmts()?, &mut child_env, scope, rings, ring_creases)?;
                     prev_if = Some(true);
                 } else {
                     prev_if = Some(false);
@@ -5329,16 +7609,16 @@ fn collect_subd_loft_rings(
                 if s.words.is_empty() {
                     if prev_if == Some(false) {
                         let mut child_env = env.clone();
-                        collect_subd_loft_rings(s.block_stmts()?, &mut child_env, rings, ring_creases)?;
+                        collect_subd_loft_rings(s.block_stmts()?, &mut child_env, scope, rings, ring_creases)?;
                     }
                     prev_if = None;
                 } else if s.words.first().map(|w| w.as_str()) == Some("if") && s.words.len() >= 2 {
                     if prev_if == Some(false) {
                         let cond_src = s.words[1..].join(" ");
-                        let cond = eval_num(&cond_src, env)?;
+                        let cond = eval_num_scoped(&cond_src, env, scope)?;
                         if cond != 0.0 {
                             let mut child_env = env.clone();
-                            collect_subd_loft_rings(s.block_stmts()?, &mut child_env, rings, ring_creases)?;
+                            collect_subd_loft_rings(s.block_stmts()?, &mut child_env, scope, rings, ring_creases)?;
                             prev_if = Some(true);
                         }
                     }
@@ -5348,10 +7628,10 @@ fn collect_subd_loft_rings(
             }
             "ring" => {
                 prev_if = None;
-                let crease = opt_num(&opts, "crease", 0.0, env)?;
-                let opt_z = opts.iter().find(|(k, _)| *k == "z").map(|(_, v)| eval_num(v, env)).transpose()?;
-                let opt_y = opts.iter().find(|(k, _)| *k == "y").map(|(_, v)| eval_num(v, env)).transpose()?;
-                let opt_x = opts.iter().find(|(k, _)| *k == "x").map(|(_, v)| eval_num(v, env)).transpose()?;
+                let crease = opt_num_scoped(&opts, "crease", 0.0, env, scope)?;
+                let opt_z = opts.iter().find(|(k, _)| *k == "z").map(|(_, v)| eval_num_scoped(v, env, scope)).transpose()?;
+                let opt_y = opts.iter().find(|(k, _)| *k == "y").map(|(_, v)| eval_num_scoped(v, env, scope)).transpose()?;
+                let opt_x = opts.iter().find(|(k, _)| *k == "x").map(|(_, v)| eval_num_scoped(v, env, scope)).transpose()?;
                 if args.len() < 2 {
                     return Err(IrError::Compile(
                         "subd_loft ring requires at least 2 points".into(),
@@ -5362,13 +7642,13 @@ fn collect_subd_loft_rings(
                     let parts = split_top_level(tok, b',');
                     if parts.len() == 3 {
                         pts.push(Vec3::new(
-                            eval_num(parts[0].trim(), env)?,
-                            eval_num(parts[1].trim(), env)?,
-                            eval_num(parts[2].trim(), env)?,
+                            eval_num_scoped(parts[0].trim(), env, scope)?,
+                            eval_num_scoped(parts[1].trim(), env, scope)?,
+                            eval_num_scoped(parts[2].trim(), env, scope)?,
                         ));
                     } else if parts.len() == 2 {
-                        let a = eval_num(parts[0].trim(), env)?;
-                        let b = eval_num(parts[1].trim(), env)?;
+                        let a = eval_num_scoped(parts[0].trim(), env, scope)?;
+                        let b = eval_num_scoped(parts[1].trim(), env, scope)?;
                         if let Some(z) = opt_z {
                             pts.push(Vec3::new(a, b, z));
                         } else if let Some(y) = opt_y {
@@ -5382,7 +7662,8 @@ fn collect_subd_loft_rings(
                         }
                     } else {
                         return Err(IrError::Compile(format!(
-                            "subd_loft ring point expects `x,y,z` or `a,b` with z=/y=/x=; got '{tok}'"
+                            "subd_loft ring point expects `x,y,z` or `a,b` with z=/y=/x=; got '{tok}'{}",
+                            positional_split_hint(&args)
                         )));
                     }
                 }

@@ -219,7 +219,14 @@ fn parse_let_or_assign_rhs(words: &[String]) -> Result<(String, String)> {
 
 fn parse_channel_stmt(s: &Statement, mat_name: &str) -> Result<(String, String)> {
     if let Some((k, v)) = split_inline_assign(&s.op) {
-        Ok((k.to_string(), v.to_string()))
+        let mut rhs = v.to_string();
+        if !s.words.is_empty() {
+            if !rhs.is_empty() {
+                rhs.push(' ');
+            }
+            rhs.push_str(&s.words.join(" "));
+        }
+        Ok((k.to_string(), rhs))
     } else if s.words.first().map(|w| w.as_str()) == Some("=") && s.words.len() >= 2 {
         Ok((s.op.clone(), s.words[1..].join(" ")))
     } else if !s.words.is_empty() {
@@ -230,6 +237,20 @@ fn parse_channel_stmt(s: &Statement, mat_name: &str) -> Result<(String, String)>
             s.span.line
         )))
     }
+}
+
+fn mat_expr_err_hint(expr_str: &str) -> &'static str {
+    let bytes = expr_str.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            let prev_cmp = i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>');
+            let next_cmp = i + 1 < bytes.len() && bytes[i + 1] == b'=';
+            if !prev_cmp && !next_cmp {
+                return " (hint: separate multiple statements on one line with ';', e.g. `mat m { color = #ff3020; emit = 4.0 }`)";
+            }
+        }
+    }
+    ""
 }
 
 fn annotate_err(err: IrError, ctx: &str, line: usize) -> IrError {
@@ -363,23 +384,34 @@ pub fn compile_material_with_inheritance(
     }
 
     for (cur_name, stmt) in &chain {
+        let header = parse_mat_header(stmt)?;
         let (args, opts) = stmt.split_fields();
 
-        // 1-line shorthand compatibility (only when not `mat name extends parent`)
-        let is_extends = args.len() >= 3 && args[1] == "extends";
+        // 1-line shorthand compatibility (only when not `mat name extends parent` and not parameterized)
+        let is_extends = header.parent.is_some();
+        let sh_start = if args.get(1).map(|a| a.starts_with('(')).unwrap_or(false) {
+            2
+        } else {
+            1
+        };
+        let sh_args = if args.len() > sh_start {
+            &args[sh_start..]
+        } else {
+            &[]
+        };
         if !is_extends {
-            if args.len() >= 2 {
-                let c_val = eval_expr(&parse_expr(args[1])?, base_env)?;
+            if !sh_args.is_empty() {
+                let c_val = eval_expr(&parse_expr(sh_args[0])?, base_env)?;
                 mat.base_color =
                     hex_to_linear_rgb(c_val.as_str()?).map_err(studio_lang::LangError::from)?;
                 color_was_const = true;
                 clear_base_channel_wgsl(&mut base_channel_wgsl, "color");
             }
-            if args.len() == 4 {
-                let s_val = eval_expr(&parse_expr(args[2])?, base_env)?;
+            if sh_args.len() == 3 {
+                let s_val = eval_expr(&parse_expr(sh_args[1])?, base_env)?;
                 let sec =
                     hex_to_linear_rgb(s_val.as_str()?).map_err(studio_lang::LangError::from)?;
-                let mask_ast = parse_expr(args[3])?;
+                let mask_ast = parse_expr(sh_args[2])?;
                 let (mask_wgsl, mask_ty) = emit_wgsl_expr_hoisted(&mask_ast, &emit_ctx, &mut bank)
                     .map_err(|e| {
                         annotate_err(
@@ -503,7 +535,12 @@ pub fn compile_material_with_inheritance(
                         let (var, expr_str) = parse_let_or_assign_rhs(&s.words)
                             .map_err(|e| annotate_err(e, &format!("mat {cur_name}"), s.span.line))?;
                         let ast = parse_expr(&expr_str).map_err(|e| {
-                            annotate_err(e.into(), &format!("mat {cur_name}"), s.span.line)
+                            let hint = mat_expr_err_hint(&expr_str);
+                            annotate_err(
+                                IrError::Compile(format!("{e}{hint}")),
+                                &format!("mat {cur_name}"),
+                                s.span.line,
+                            )
                         })?;
                         collect_hex_colors(&ast, base_env, &mut block_hex_colors);
                         if mat.primary_tex.is_none() {
@@ -543,8 +580,24 @@ pub fn compile_material_with_inheritance(
 
                 let (chan, expr_str) = parse_channel_stmt(s, cur_name)?;
                 let ast = parse_expr(&expr_str).map_err(|e| {
-                    annotate_err(e.into(), &format!("mat {cur_name}"), s.span.line)
+                    let hint = mat_expr_err_hint(&expr_str);
+                    annotate_err(
+                        IrError::Compile(format!("{e}{hint}")),
+                        &format!("mat {cur_name}"),
+                        s.span.line,
+                    )
                 })?;
+
+                // Material-level stylized ink toggle (`ink = 0|1`)
+                if chan == "ink" {
+                    let val = eval_expr(&ast, base_env).map_err(|e| {
+                        annotate_err(e.into(), &format!("mat {cur_name}"), s.span.line)
+                    })?;
+                    mat.ink_enabled = val.as_num().map_err(|e| {
+                        annotate_err(e.into(), &format!("mat {cur_name}"), s.span.line)
+                    })? != 0.0;
+                    continue;
+                }
 
                 // Vertex deformation channels
                 if matches!(chan.as_str(), "deform" | "deform_x" | "deform_y" | "deform_z") {

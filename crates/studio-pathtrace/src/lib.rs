@@ -17,8 +17,30 @@ use studio_render::{
 use wgpu::util::DeviceExt;
 
 const PT_WGSL_TEMPLATE: &str = include_str!("pathtrace.wgsl");
+const DEFORM_WGSL_TEMPLATE: &str = include_str!("deform.wgsl");
 const MAX_PT_LIGHTS: usize = 32;
 const MAX_STRIP_BYTES: usize = 32 * 1024 * 1024; // Well below WebGPU 128 MiB storage binding limit
+
+#[derive(Debug, Clone, Copy)]
+pub struct PathTraceConfig {
+    pub cuts: (Vec3, Vec3),
+    pub pass: PassMode,
+    /// Per-sample path radiance clamp for firefly suppression (<= 0 falls back to 12.0).
+    pub radiance_clamp: f32,
+    /// Enable post-trace edge-stopping bilateral denoiser (default true).
+    pub denoise: bool,
+}
+
+impl Default for PathTraceConfig {
+    fn default() -> Self {
+        Self {
+            cuts: (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)),
+            pass: PassMode::Final,
+            radiance_clamp: 12.0,
+            denoise: true,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PathTraceError {
@@ -40,7 +62,7 @@ struct GpuBvhNode {
 struct GpuPtTri {
     v0_mat: [f32; 4],
     e1_pad: [f32; 4], // w = bitcast<f32>(inst_id)
-    e2_pad: [f32; 4],
+    e2_pad: [f32; 4], // w = bitcast<f32>(ink_enabled)
     n0_pad: [f32; 4],
     n1_pad: [f32; 4],
     n2_pad: [f32; 4],
@@ -86,14 +108,52 @@ struct GpuPtFrame {
     lights: [GpuPtLight; MAX_PT_LIGHTS],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDeformFrame {
+    eye: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    tex_linear_mask: [u32; 4],
+    time_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDeformVertIn {
+    pos_ao: [f32; 4],
+    nrm_curv: [f32; 4],
+    uv_inst: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDeformInst {
+    m0: [f32; 4],
+    m1: [f32; 4],
+    m2: [f32; 4],
+    meta: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDeformVertOut {
+    world_pos: [f32; 4],
+    world_nrm: [f32; 4],
+}
+
 struct PtPipelines {
-    standard: wgpu::ComputePipeline,
-    stylized: wgpu::ComputePipeline,
+    module: wgpu::ShaderModule,
+    standard: Option<wgpu::ComputePipeline>,
+    stylized: Option<wgpu::ComputePipeline>,
+    deform: Option<wgpu::ComputePipeline>,
 }
 
 pub struct PathTracer {
     bgl: wgpu::BindGroupLayout,
     pl: wgpu::PipelineLayout,
+    deform_bgl: wgpu::BindGroupLayout,
+    deform_pl: wgpu::PipelineLayout,
     tex_sampler: wgpu::Sampler,
     env_sampler: wgpu::Sampler,
     pipelines: Mutex<HashMap<String, PtPipelines>>,
@@ -130,36 +190,38 @@ impl PathTracer {
             },
             count: None,
         };
+        let storage_rw = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
 
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pt-bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                uniform_entry(0),
                 storage_ro(1), // nodes
                 storage_ro(2), // tris
                 storage_ro(3), // tri_attrs
                 storage_ro(4), // materials
                 storage_ro(5), // mat_params
                 storage_ro(6), // mesh_stats
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                storage_rw(7), // accum
                 wgpu::BindGroupLayoutEntry {
                     binding: 8,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -201,9 +263,46 @@ impl PathTracer {
             push_constant_ranges: &[],
         });
 
+        let deform_bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pt-deform-bgl"),
+            entries: &[
+                uniform_entry(0),
+                storage_ro(1), // deform_in
+                storage_ro(2), // deform_insts
+                storage_ro(3), // materials
+                storage_ro(4), // mat_params
+                storage_ro(5), // mesh_stats
+                storage_rw(6), // deform_out
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let deform_pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pt-deform-pl"),
+            bind_group_layouts: &[&deform_bgl],
+            push_constant_ranges: &[],
+        });
+
         Self {
             bgl,
             pl,
+            deform_bgl,
+            deform_pl,
             tex_sampler,
             env_sampler,
             pipelines: Mutex::new(HashMap::new()),
@@ -214,32 +313,63 @@ impl PathTracer {
         self.pipelines.lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    fn ensure_pipeline(&self, dev: &wgpu::Device, world: &CompiledWorld) -> String {
+    fn ensure_pipeline(&self, dev: &wgpu::Device, world: &CompiledWorld, need_stylized: bool) -> String {
         let key = world.shader_hash();
         let mut cache = self.pipelines.lock().unwrap();
-        if !cache.contains_key(&key) {
+        let entry = cache.entry(key.clone()).or_insert_with(|| {
             let src = build_pathtrace_wgsl(&world.materials);
             let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("pathtrace-dynamic-wgsl"),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
-            let standard = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let has_deform = world
+                .materials
+                .iter()
+                .any(|m| !m.deform_wgsl_body.is_empty());
+            let deform = if has_deform {
+                let dsrc = build_deform_wgsl(&world.materials);
+                let dmod = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pathtrace-deform-wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(dsrc.into()),
+                });
+                Some(dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("pt-compute-deform"),
+                    layout: Some(&self.deform_pl),
+                    module: &dmod,
+                    entry_point: Some("main_deform"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                }))
+            } else {
+                None
+            };
+            PtPipelines {
+                module,
+                standard: None,
+                stylized: None,
+                deform,
+            }
+        });
+        if need_stylized {
+            if entry.stylized.is_none() {
+                entry.stylized = Some(dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("pt-compute-stylized"),
+                    layout: Some(&self.pl),
+                    module: &entry.module,
+                    entry_point: Some("main_stylized"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                }));
+            }
+        } else if entry.standard.is_none() {
+            entry.standard = Some(dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("pt-compute-main"),
                 layout: Some(&self.pl),
-                module: &module,
+                module: &entry.module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
                 cache: None,
-            });
-            let stylized = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("pt-compute-stylized"),
-                layout: Some(&self.pl),
-                module: &module,
-                entry_point: Some("main_stylized"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            cache.insert(key.clone(), PtPipelines { standard, stylized });
+            }));
         }
         key
     }
@@ -256,7 +386,7 @@ impl PathTracer {
         spp: u32,
         bounces: u32,
     ) -> Result<(RgbImage, f64), PathTraceError> {
-        self.render_with_options(
+        self.render_with_config(
             ctx,
             world,
             space,
@@ -265,8 +395,7 @@ impl PathTracer {
             height,
             spp,
             bounces,
-            (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)),
-            PassMode::Final,
+            PathTraceConfig::default(),
         )
     }
 
@@ -285,78 +414,42 @@ impl PathTracer {
         cuts: (Vec3, Vec3),
         pass: PassMode,
     ) -> Result<(RgbImage, f64), PathTraceError> {
+        self.render_with_config(
+            ctx,
+            world,
+            space,
+            view,
+            width,
+            height,
+            spp,
+            bounces,
+            PathTraceConfig {
+                cuts,
+                pass,
+                ..PathTraceConfig::default()
+            },
+        )
+    }
+
+    /// Path-trace `world` with full `PathTraceConfig` (cuts, AOV pass, radiance clamp, denoiser toggle).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_config(
+        &self,
+        ctx: &GpuContext,
+        world: &CompiledWorld,
+        space: &SpaceIndex,
+        view: View,
+        width: u32,
+        height: u32,
+        spp: u32,
+        bounces: u32,
+        config: PathTraceConfig,
+    ) -> Result<(RgbImage, f64), PathTraceError> {
         let t0 = Instant::now();
         let dev = &ctx.device;
-        let pipe_key = self.ensure_pipeline(dev, world);
-
-        // Pack triangles + per-triangle attributes in BVH prim_indices order
-        let mut gpu_tris = Vec::with_capacity(space.bvh.prim_indices.len().max(1));
-        let mut gpu_attrs = Vec::with_capacity(space.bvh.prim_indices.len().max(1));
-        for &pi in &space.bvh.prim_indices {
-            let t = space.bvh.tris[pi as usize];
-            let inst = &world.instances[t.item_index as usize];
-            let mat_id = inst.material_id;
-            let mesh_id = inst.mesh_id;
-            let e1 = t.v1 - t.v0;
-            let e2 = t.v2 - t.v0;
-            gpu_tris.push(GpuPtTri {
-                v0_mat: [t.v0.x, t.v0.y, t.v0.z, f32::from_bits(mat_id)],
-                e1_pad: [e1.x, e1.y, e1.z, f32::from_bits(t.item_index)],
-                e2_pad: [e2.x, e2.y, e2.z, 0.0],
-                n0_pad: [t.n0.x, t.n0.y, t.n0.z, 0.0],
-                n1_pad: [t.n1.x, t.n1.y, t.n1.z, 0.0],
-                n2_pad: [t.n2.x, t.n2.y, t.n2.z, 0.0],
-                uv0_uv1: [t.uv0.x, t.uv0.y, t.uv1.x, t.uv1.y],
-                uv2_pad: [t.uv2.x, t.uv2.y, 0.0, 0.0],
-            });
-            let (l0, ao0, c0, l1, ao1, c1, l2, ao2, c2) = if let Some(mesh) = world.meshes.get(mesh_id as usize) {
-                let bi = (t.tri_index as usize) * 3;
-                if bi + 2 < mesh.indices.len() {
-                    let i0 = mesh.indices[bi] as usize;
-                    let i1 = mesh.indices[bi + 1] as usize;
-                    let i2 = mesh.indices[bi + 2] as usize;
-                    if i0 < mesh.vertices.len() && i1 < mesh.vertices.len() && i2 < mesh.vertices.len() {
-                        let v0 = mesh.vertices[i0];
-                        let v1 = mesh.vertices[i1];
-                        let v2 = mesh.vertices[i2];
-                        (
-                            v0.pos, v0.ao, v0.curv,
-                            v1.pos, v1.ao, v1.curv,
-                            v2.pos, v2.ao, v2.curv,
-                        )
-                    } else {
-                        ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
-                    }
-                } else {
-                    ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
-                }
-            } else {
-                ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
-            };
-            gpu_attrs.push(GpuPtTriAttr {
-                l0_ao0: [l0[0], l0[1], l0[2], ao0],
-                l1_ao1: [l1[0], l1[1], l1[2], ao1],
-                l2_ao2: [l2[0], l2[1], l2[2], ao2],
-                curv_mesh: [c0, c1, c2, f32::from_bits(mesh_id)],
-            });
-        }
-        if gpu_tris.is_empty() {
-            gpu_tris.push(GpuPtTri::zeroed());
-            gpu_attrs.push(GpuPtTriAttr::zeroed());
-        }
-
-        let mut gpu_nodes: Vec<GpuBvhNode> = space
-            .bvh
-            .nodes
-            .iter()
-            .map(|n| GpuBvhNode {
-                min_left: [n.min[0], n.min[1], n.min[2], f32::from_bits(n.left_or_first)],
-                max_cnt: [n.max[0], n.max[1], n.max[2], f32::from_bits(n.count)],
-            })
-            .collect();
-        if gpu_nodes.is_empty() {
-            gpu_nodes.push(GpuBvhNode::zeroed());
-        }
+        let pass = config.pass;
+        let stylized = pass == PassMode::Final && world.response.mode != ResponseMode::Pbr;
+        let pipe_key = self.ensure_pipeline(dev, world, stylized);
 
         let gpu_mats = build_gpu_materials(&world.materials);
         let gpu_mat_params = pack_mat_params(world);
@@ -432,8 +525,112 @@ impl PathTracer {
         });
 
         let (env_view, has_envmap) = upload_envmap_texture(dev, &ctx.queue, world.envmap.as_deref());
-
         let (right, up, back) = camera_axes(view.eye - view.target);
+
+        let mbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt-mats"),
+            contents: bytemuck::cast_slice(&gpu_mats),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let mpbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt-mat-params"),
+            contents: bytemuck::cast_slice(&gpu_mat_params),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let msbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt-mesh-stats"),
+            contents: bytemuck::cast_slice(&gpu_mesh_stats),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        // B11: If any instance uses a material with `deform` / `deform_x|y|z`, run the GPU compute
+        // vertex-deformation prepass matching `studio.wgsl::vsMain` and rebuild the BVH.
+        let deformed_bvh = self.deform_bvh_if_needed(
+            ctx,
+            world,
+            space,
+            &pipe_key,
+            view.eye,
+            right,
+            up,
+            tex_linear_mask,
+            &mbuf,
+            &mpbuf,
+            &msbuf,
+            &tex_view,
+        )?;
+        let active_bvh = deformed_bvh.as_ref().unwrap_or(&space.bvh);
+
+        // Pack triangles + per-triangle attributes in BVH prim_indices order
+        let mut gpu_tris = Vec::with_capacity(active_bvh.prim_indices.len().max(1));
+        let mut gpu_attrs = Vec::with_capacity(active_bvh.prim_indices.len().max(1));
+        for &pi in &active_bvh.prim_indices {
+            let t = active_bvh.tris[pi as usize];
+            let inst = &world.instances[t.item_index as usize];
+            let mat_id = inst.material_id;
+            let mesh_id = inst.mesh_id;
+            let mat = &world.materials[mat_id as usize];
+            let ink_u32 = u32::from(inst.ink_enabled && mat.ink_enabled);
+            let e1 = t.v1 - t.v0;
+            let e2 = t.v2 - t.v0;
+            gpu_tris.push(GpuPtTri {
+                v0_mat: [t.v0.x, t.v0.y, t.v0.z, f32::from_bits(mat_id)],
+                e1_pad: [e1.x, e1.y, e1.z, f32::from_bits(t.item_index)],
+                e2_pad: [e2.x, e2.y, e2.z, f32::from_bits(ink_u32)],
+                n0_pad: [t.n0.x, t.n0.y, t.n0.z, 0.0],
+                n1_pad: [t.n1.x, t.n1.y, t.n1.z, 0.0],
+                n2_pad: [t.n2.x, t.n2.y, t.n2.z, 0.0],
+                uv0_uv1: [t.uv0.x, t.uv0.y, t.uv1.x, t.uv1.y],
+                uv2_pad: [t.uv2.x, t.uv2.y, 0.0, 0.0],
+            });
+            let (l0, ao0, c0, l1, ao1, c1, l2, ao2, c2) = if let Some(mesh) = world.meshes.get(mesh_id as usize) {
+                let bi = (t.tri_index as usize) * 3;
+                if bi + 2 < mesh.indices.len() {
+                    let i0 = mesh.indices[bi] as usize;
+                    let i1 = mesh.indices[bi + 1] as usize;
+                    let i2 = mesh.indices[bi + 2] as usize;
+                    if i0 < mesh.vertices.len() && i1 < mesh.vertices.len() && i2 < mesh.vertices.len() {
+                        let v0 = mesh.vertices[i0];
+                        let v1 = mesh.vertices[i1];
+                        let v2 = mesh.vertices[i2];
+                        (
+                            v0.pos, v0.ao, v0.curv,
+                            v1.pos, v1.ao, v1.curv,
+                            v2.pos, v2.ao, v2.curv,
+                        )
+                    } else {
+                        ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
+                    }
+                } else {
+                    ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
+                }
+            } else {
+                ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
+            };
+            gpu_attrs.push(GpuPtTriAttr {
+                l0_ao0: [l0[0], l0[1], l0[2], ao0],
+                l1_ao1: [l1[0], l1[1], l1[2], ao1],
+                l2_ao2: [l2[0], l2[1], l2[2], ao2],
+                curv_mesh: [c0, c1, c2, f32::from_bits(mesh_id)],
+            });
+        }
+        if gpu_tris.is_empty() {
+            gpu_tris.push(GpuPtTri::zeroed());
+            gpu_attrs.push(GpuPtTriAttr::zeroed());
+        }
+
+        let mut gpu_nodes: Vec<GpuBvhNode> = active_bvh
+            .nodes
+            .iter()
+            .map(|n| GpuBvhNode {
+                min_left: [n.min[0], n.min[1], n.min[2], f32::from_bits(n.left_or_first)],
+                max_cnt: [n.max[0], n.max[1], n.max[2], f32::from_bits(n.count)],
+            })
+            .collect();
+        if gpu_nodes.is_empty() {
+            gpu_nodes.push(GpuBvhNode::zeroed());
+        }
+
         let tan_half_fov = if view.fov > 0.0 {
             (view.fov.to_radians() * 0.5).tan()
         } else {
@@ -447,13 +644,17 @@ impl PathTracer {
             };
         }
 
-        let stylized = pass == PassMode::Final && world.response.mode != ResponseMode::Pbr;
         let total_spp = match pass {
             PassMode::Albedo | PassMode::Normal => spp.clamp(1, 4),
             _ => spp.clamp(1, 256),
         };
         let max_bounces = bounces.clamp(1, 8);
-        let (cut_min, cut_max) = cuts;
+        let (cut_min, cut_max) = config.cuts;
+        let rad_clamp = if config.radiance_clamp > 0.0 {
+            config.radiance_clamp
+        } else {
+            12.0
+        };
 
         let nbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pt-nodes"),
@@ -468,21 +669,6 @@ impl PathTracer {
         let abuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pt-tri-attrs"),
             contents: bytemuck::cast_slice(&gpu_attrs),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let mbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pt-mats"),
-            contents: bytemuck::cast_slice(&gpu_mats),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let mpbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pt-mat-params"),
-            contents: bytemuck::cast_slice(&gpu_mat_params),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let msbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pt-mesh-stats"),
-            contents: bytemuck::cast_slice(&gpu_mesh_stats),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
@@ -516,7 +702,7 @@ impl PathTracer {
                 if world.sky.env_bg { 1.0 } else { 0.0 },
             ],
             tex_linear_mask,
-            cut_min: [cut_min.x, cut_min.y, cut_min.z, 0.0],
+            cut_min: [cut_min.x, cut_min.y, cut_min.z, rad_clamp],
             cut_max: [cut_max.x, cut_max.y, cut_max.z, world.lights.len().min(MAX_PT_LIGHTS) as f32],
             time_params: [world.time, pass as u32 as f32, full_w as f32, full_h as f32],
             dims_spp_bounces: [dw, dh, total_spp, max_bounces],
@@ -585,7 +771,7 @@ impl PathTracer {
                             label: Some("pt-pass"),
                             timestamp_writes: None,
                         });
-                        cpass.set_pipeline(&pipeline.standard);
+                        cpass.set_pipeline(pipeline.standard.as_ref().unwrap());
                         cpass.set_bind_group(0, &bg, &[]);
                         cpass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
                     }
@@ -627,8 +813,12 @@ impl PathTracer {
                     }
                 }
                 PassMode::Direct | PassMode::Indirect | PassMode::Final => {
-                    let denoised = bilateral_denoise(&pixels, width as usize, height as usize);
-                    for c in denoised {
+                    let final_px = if config.denoise {
+                        bilateral_denoise(&pixels, width as usize, height as usize)
+                    } else {
+                        pixels
+                    };
+                    for c in final_px {
                         push_srgb(&mut rgb, agx_tonemap(c));
                     }
                 }
@@ -709,7 +899,7 @@ impl PathTracer {
                             label: Some("pt-stylized-pass"),
                             timestamp_writes: None,
                         });
-                        cpass.set_pipeline(&pipeline.stylized);
+                        cpass.set_pipeline(pipeline.stylized.as_ref().unwrap());
                         cpass.set_bind_group(0, &bg, &[]);
                         cpass.dispatch_workgroups((sw + 7) / 8, (cur_h + 7) / 8, 1);
                     }
@@ -751,8 +941,14 @@ impl PathTracer {
         // Edge-stopping G-buffer-guided denoise on E_indirect (and E_direct soft shadows)
         let sw_u = sw as usize;
         let sh_u = sh as usize;
-        let ei_clean = guided_bilateral_denoise(&s_ei, &s_emit_depth, &s_gbuf, sw_u, sh_u);
-        let ed_clean = guided_bilateral_denoise(&s_ed, &s_emit_depth, &s_gbuf, sw_u, sh_u);
+        let (ei_clean, ed_clean) = if config.denoise {
+            (
+                guided_bilateral_denoise(&s_ei, &s_emit_depth, &s_gbuf, sw_u, sh_u),
+                guided_bilateral_denoise(&s_ed, &s_emit_depth, &s_gbuf, sw_u, sh_u),
+            )
+        } else {
+            (s_ei, s_ed)
+        };
 
         // Evaluate demodulated response ONCE per converged sub-pixel + optional Sobel ink outlines
         let mut sub_hdr = vec![Vec3::ZERO; total_subpx];
@@ -809,19 +1005,200 @@ impl PathTracer {
             .ok_or_else(|| PathTraceError::Other("failed to construct stylized RgbImage".into()))?;
         Ok((img, t0.elapsed().as_secs_f64() * 1000.0))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deform_bvh_if_needed(
+        &self,
+        ctx: &GpuContext,
+        world: &CompiledWorld,
+        space: &SpaceIndex,
+        pipe_key: &str,
+        eye: Vec3,
+        right: Vec3,
+        up: Vec3,
+        tex_linear_mask: [u32; 4],
+        mbuf: &wgpu::Buffer,
+        mpbuf: &wgpu::Buffer,
+        msbuf: &wgpu::Buffer,
+        tex_view: &wgpu::TextureView,
+    ) -> Result<Option<studio_geom::Bvh>, PathTraceError> {
+        let mut deform_insts: Vec<GpuDeformInst> = Vec::new();
+        let mut deform_verts: Vec<GpuDeformVertIn> = Vec::new();
+        let mut inst_vert_base: Vec<Option<usize>> = vec![None; world.instances.len()];
+
+        for (ii, inst) in world.instances.iter().enumerate() {
+            let mat = match world.materials.get(inst.material_id as usize) {
+                Some(m) if !m.deform_wgsl_body.is_empty() => m,
+                _ => continue,
+            };
+            let _ = mat;
+            let mesh = match world.meshes.get(inst.mesh_id as usize) {
+                Some(m) if !m.vertices.is_empty() => m,
+                _ => continue,
+            };
+            let di_idx = deform_insts.len() as u32;
+            let c0 = inst.matrix.x_axis;
+            let c1 = inst.matrix.y_axis;
+            let c2 = inst.matrix.z_axis;
+            let t = inst.matrix.w_axis;
+            deform_insts.push(GpuDeformInst {
+                m0: [c0.x, c0.y, c0.z, t.x],
+                m1: [c1.x, c1.y, c1.z, t.y],
+                m2: [c2.x, c2.y, c2.z, t.z],
+                meta: [inst.material_id, inst.mesh_id, 0, 0],
+            });
+            inst_vert_base[ii] = Some(deform_verts.len());
+            for v in &mesh.vertices {
+                deform_verts.push(GpuDeformVertIn {
+                    pos_ao: [v.pos[0], v.pos[1], v.pos[2], v.ao],
+                    nrm_curv: [v.normal[0], v.normal[1], v.normal[2], v.curv],
+                    uv_inst: [v.uv[0], v.uv[1], f32::from_bits(di_idx), 0.0],
+                });
+            }
+        }
+
+        if deform_verts.is_empty() {
+            return Ok(None);
+        }
+
+        let dev = &ctx.device;
+        let total_v = deform_verts.len();
+        let dframe = GpuDeformFrame {
+            eye: [eye.x, eye.y, eye.z, 0.0],
+            cam_right: [right.x, right.y, right.z, 0.0],
+            cam_up: [up.x, up.y, up.z, 0.0],
+            tex_linear_mask,
+            time_params: [world.time, total_v as f32, 0.0, 0.0],
+        };
+        let fbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt-deform-frame"),
+            contents: bytemuck::bytes_of(&dframe),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let vin_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt-deform-in"),
+            contents: bytemuck::cast_slice(&deform_verts),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let inst_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt-deform-insts"),
+            contents: bytemuck::cast_slice(&deform_insts),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let out_bytes = (total_v * std::mem::size_of::<GpuDeformVertOut>()) as u64;
+        let vout_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pt-deform-out"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pt-deform-read"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pt-deform-bg"),
+            layout: &self.deform_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: fbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: vin_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: inst_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: mbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: mpbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: msbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: vout_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(tex_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
+            ],
+        });
+
+        {
+            let cache = self.pipelines.lock().unwrap();
+            let Some(pipeline) = cache.get(pipe_key).and_then(|p| p.deform.as_ref()) else {
+                return Ok(None);
+            };
+            let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pt-deform-enc"),
+            });
+            {
+                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pt-deform-pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(((total_v as u32) + 63) / 64, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&vout_buf, 0, &read_buf, 0, out_bytes);
+            ctx.queue.submit(Some(enc.finish()));
+        }
+
+        let raw = readback_vec4(dev, &read_buf)?;
+        if raw.len() < total_v * 2 {
+            return Ok(None);
+        }
+
+        let mut new_tris = space.bvh.tris.clone();
+        for tri in &mut new_tris {
+            let ii = tri.item_index as usize;
+            let Some(base) = inst_vert_base.get(ii).copied().flatten() else {
+                continue;
+            };
+            let inst = &world.instances[ii];
+            let Some(mesh) = world.meshes.get(inst.mesh_id as usize) else {
+                continue;
+            };
+            let bi = (tri.tri_index as usize) * 3;
+            if bi + 2 >= mesh.indices.len() {
+                continue;
+            }
+            let i0 = base + mesh.indices[bi] as usize;
+            let i1 = base + mesh.indices[bi + 1] as usize;
+            let i2 = base + mesh.indices[bi + 2] as usize;
+            if i0 < total_v && i1 < total_v && i2 < total_v {
+                tri.v0 = raw[i0 * 2].truncate();
+                tri.n0 = raw[i0 * 2 + 1].truncate();
+                tri.v1 = raw[i1 * 2].truncate();
+                tri.n1 = raw[i1 * 2 + 1].truncate();
+                tri.v2 = raw[i2 * 2].truncate();
+                tri.n2 = raw[i2 * 2 + 1].truncate();
+            }
+        }
+        Ok(Some(studio_geom::Bvh::build(new_tris)))
+    }
 }
 
 fn build_pathtrace_wgsl(materials: &[MaterialIr]) -> String {
     let mut cases = String::new();
+    let mut shadow_cases = String::new();
     for m in materials {
         if !m.wgsl_body.is_empty() {
-            cases.push_str(&format!(
+            let entry = format!("        case {}u: {{\n{}\n        }}\n", m.id, m.wgsl_body);
+            cases.push_str(&entry);
+            if m.wgsl_body.contains("out.alpha") || m.wgsl_body.contains("out.trans") {
+                shadow_cases.push_str(&entry);
+            }
+        }
+    }
+    format!("{COMMON_WGSL}\n{PT_WGSL_TEMPLATE}")
+        .replace("// MATERIAL_CASES", &cases)
+        .replace("// SHADOW_MATERIAL_CASES", &shadow_cases)
+}
+
+fn build_deform_wgsl(materials: &[MaterialIr]) -> String {
+    let mut deform_cases = String::new();
+    for m in materials {
+        if !m.deform_wgsl_body.is_empty() {
+            deform_cases.push_str(&format!(
                 "        case {}u: {{\n{}\n        }}\n",
-                m.id, m.wgsl_body
+                m.id, m.deform_wgsl_body
             ));
         }
     }
-    format!("{COMMON_WGSL}\n{PT_WGSL_TEMPLATE}").replace("// MATERIAL_CASES", &cases)
+    format!("{COMMON_WGSL}\n{DEFORM_WGSL_TEMPLATE}").replace("// DEFORM_CASES", &deform_cases)
 }
 
 fn readback_vec4(dev: &wgpu::Device, read_buf: &wgpu::Buffer) -> Result<Vec<Vec4>, PathTraceError> {
@@ -938,7 +1315,8 @@ fn eval_response_cpu(
     let e_tot = ed + ei * w_gi;
     let y = luma3(e_tot);
     let c_e = if y > 1e-5 { e_tot / y.max(1e-5) } else { Vec3::ONE };
-    let y_drive = (y / (0.65 + 0.55 * y)).clamp(0.0, 1.0);
+    let y_raw = luma3(ed) * 1.85 + luma3(ei * w_gi) * 0.52;
+    let y_drive = (y_raw / (0.42 + 0.75 * y_raw)).clamp(0.0, 1.0);
 
     let eff_soft = if mode == 2 || mode == 6 { soft * 0.5 } else { soft };
     let mut r_val = quantize_band(y_drive, bands, eff_soft);
@@ -988,14 +1366,19 @@ fn eval_response_cpu(
     let spec_metal = (alb * shadow_tint * 0.28).lerp(spec_col * (0.18 + 1.25 * m_q), m_q);
     let l_spec_out = spec_diel.lerp(spec_metal, metal);
 
-    let mut out_rgb = alb * (1.0 - metal) * e_stylized + l_spec_out + le + lt;
+    let mut lit_rgb = alb * (1.0 - metal) * e_stylized + l_spec_out + lt;
     if mode == 5 {
+        // Hue-preserving luminance posterization on lit reflectance only; emissive `le` stays intact.
         let p_steps = bands.max(2.0);
-        let c_n = (out_rgb / (out_rgb + Vec3::splat(0.85))).clamp(Vec3::ZERO, Vec3::ONE);
-        let q_c = (c_n * p_steps + Vec3::splat(0.5)).floor() / p_steps;
-        out_rgb = q_c * 1.45;
+        let lum = luma3(lit_rgb);
+        if lum > 1e-5 {
+            let l_n = (lum / (lum + 0.85)).clamp(0.0, 1.0);
+            let q_l = (l_n * p_steps + 0.5).floor() / p_steps;
+            let target_lum = (q_l * 0.85) / (1.0 - q_l).max(0.12);
+            lit_rgb *= target_lum / lum;
+        }
     }
-    sanitize3(out_rgb)
+    sanitize3(lit_rgb + le)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1019,7 +1402,12 @@ fn eval_ink_edge_cpu(
     let i0 = y * w + x;
     let z0 = emit_depth[i0].w;
     let g0 = gbuf[i0];
-    let fg0 = g0.z > 0.002 || g0.w > 0.002;
+    // (0.5, 0.5, 0.0, 1.0) marks an `ink=0` surface (sky wall, starfield, decal)
+    let no_ink0 = g0.z <= 0.002 && g0.w > 0.995;
+    if no_ink0 {
+        return 0.0;
+    }
+    let fg0 = g0.z > 0.002;
     let n0 = oct_decode(Vec2::new(g0.x, g0.y));
 
     let mut max_depth_e = 0.0f32;
@@ -1037,13 +1425,14 @@ fn eval_ink_edge_cpu(
         let iq = qy * w + qx;
         let z1 = emit_depth[iq].w;
         let g1 = gbuf[iq];
-        let fg1 = g1.z > 0.002 || g1.w > 0.002;
+        let no_ink1 = g1.z <= 0.002 && g1.w > 0.995;
+        let fg1 = g1.z > 0.002;
         if fg1 { any_fg = true; }
         let z_ref = z0.min(z1).max(0.05);
         let dz = (z1 - z0).abs() / z_ref;
         let w_diag = if k >= 4 { 0.72 } else { 1.0 };
-        max_depth_e = max_depth_e.max(smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
         if fg0 && fg1 {
+            max_depth_e = max_depth_e.max(smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
             let n1 = oct_decode(Vec2::new(g1.x, g1.y));
             let nd = n0.dot(n1);
             if nd < cos_norm_tol {
@@ -1053,7 +1442,13 @@ fn eval_ink_edge_cpu(
             if (g1.z - g0.z).abs() > 0.003 || (g1.w - g0.w).abs() > 0.003 {
                 max_id_e = max_id_e.max(0.65 * w_diag);
             }
-        } else if fg0 != fg1 {
+        } else if fg0 && no_ink1 {
+            if z1 > z0 * 1.02 {
+                max_depth_e = max_depth_e.max(smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
+                max_id_e = max_id_e.max(0.95 * w_diag);
+            }
+        } else if fg0 != fg1 && !no_ink1 {
+            max_depth_e = max_depth_e.max(smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
             max_id_e = max_id_e.max(0.95 * w_diag);
         }
     }

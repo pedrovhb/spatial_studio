@@ -3,6 +3,7 @@ use image::{ImageFormat, RgbImage};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::Path;
 use studio_export::{export_glb, export_html, export_usda};
@@ -11,7 +12,7 @@ use studio_ir::{
     SpaceIndex, VerifyReport, View,
 };
 use studio_lang::Project;
-use studio_pathtrace::PathTracer;
+use studio_pathtrace::{PathTraceConfig, PathTracer};
 use studio_render::{PassMode, RenderMode, WgpuRenderer};
 
 fn finding_kind_str(kind: FindingKind) -> &'static str {
@@ -38,6 +39,26 @@ fn parse_pass_mode(name: &str) -> PyResult<PassMode> {
     })
 }
 
+fn normalize_finding_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| match seg.rfind(':') {
+            Some(pos) if seg[pos + 1..].chars().all(|c| c.is_ascii_digit()) && pos + 1 < seg.len() => {
+                &seg[..pos]
+            }
+            _ => seg,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn kind_priority(kind: FindingKind) -> u8 {
+    match kind {
+        FindingKind::Floating => 0,
+        FindingKind::Overlap => 1,
+        FindingKind::NearMissGap => 2,
+    }
+}
+
 fn verify_report_to_pydict<'py>(
     py: Python<'py>,
     screen: &str,
@@ -61,9 +82,12 @@ fn verify_report_to_pydict<'py>(
     d.set_item("tol_mm", report.tol_mm)?;
     d.set_item("gap_mm", report.gap_mm)?;
     let findings = PyList::empty(py);
+    let mut group_map: BTreeMap<(u8, &'static str, String, String), (usize, f32, String, String)> =
+        BTreeMap::new();
     for f in &report.findings {
         let item = PyDict::new(py);
-        item.set_item("kind", finding_kind_str(f.kind))?;
+        let kstr = finding_kind_str(f.kind);
+        item.set_item("kind", kstr)?;
         item.set_item("severity", finding_severity_str(f.severity))?;
         item.set_item("part_a", &f.part_a)?;
         item.set_item("part_b", &f.part_b)?;
@@ -72,8 +96,45 @@ fn verify_report_to_pydict<'py>(
         item.set_item("suggested_cut", &f.suggested_cut)?;
         item.set_item("budget_capped", f.budget_capped)?;
         findings.append(item)?;
+
+        let mut na = normalize_finding_path(&f.part_a);
+        let mut nb = normalize_finding_path(&f.part_b);
+        if f.kind != FindingKind::Floating && nb < na {
+            std::mem::swap(&mut na, &mut nb);
+        }
+        let key = (kind_priority(f.kind), kstr, na, nb);
+        let entry = group_map.entry(key).or_insert_with(|| {
+            (0usize, f.metric_mm, f.part_a.clone(), f.part_b.clone())
+        });
+        entry.0 += 1;
+        if f.metric_mm > entry.1 {
+            entry.1 = f.metric_mm;
+            entry.2 = f.part_a.clone();
+            entry.3 = f.part_b.clone();
+        }
     }
     d.set_item("findings", findings)?;
+
+    let mut groups: Vec<_> = group_map.into_iter().collect();
+    groups.sort_by(|a, b| {
+        a.0 .0
+            .cmp(&b.0 .0)
+            .then_with(|| b.1 .0.cmp(&a.1 .0))
+            .then_with(|| b.1 .1.total_cmp(&a.1 .1))
+    });
+    let grouped = PyList::empty(py);
+    for ((_, kstr, na, nb), (count, max_mm, ex_a, ex_b)) in groups {
+        let g = PyDict::new(py);
+        g.set_item("kind", kstr)?;
+        g.set_item("group_a", na)?;
+        g.set_item("group_b", nb)?;
+        g.set_item("count", count)?;
+        g.set_item("max_mm", max_mm)?;
+        g.set_item("example_a", ex_a)?;
+        g.set_item("example_b", ex_b)?;
+        grouped.append(g)?;
+    }
+    d.set_item("grouped", grouped)?;
     Ok(d)
 }
 
@@ -94,18 +155,21 @@ fn encode_jpeg(img: &RgbImage, quality: u8) -> PyResult<Vec<u8>> {
 
 fn default_view(world: &CompiledWorld) -> View {
     if let Some(cam) = world.camera {
-        return View::perspective(cam, world.bounds);
+        return View::perspective_with_all(cam, world.bounds, world.all_bounds);
     }
     let dir = View::direction(35.0, 22.0);
     let c = world.bounds.center();
     let diag = world.bounds.extent().length().max(0.25);
-    View::perspective(
+    View::perspective_with_all(
         CameraSpec {
             eye: (c + dir * (diag * 1.45)).to_array(),
             target: c.to_array(),
             fov: 45.0,
+            near: None,
+            far: None,
         },
         world.bounds,
+        world.all_bounds,
     )
 }
 
@@ -183,6 +247,10 @@ impl StudioEngine {
             d.set_item("bounds_max", w.bounds.max.to_array())?;
             d.set_item("timeline_duration", w.timeline.duration)?;
             d.set_item("timeline_fps", w.timeline.fps)?;
+            d.set_item(
+                "cameras",
+                w.cameras.keys().cloned().collect::<Vec<String>>(),
+            )?;
         }
         if let Some(ref v) = self.last_verify {
             d.set_item("verify_overlaps", v.overlaps)?;
@@ -192,6 +260,7 @@ impl StudioEngine {
             d.set_item("verify_ms", v.verify_ms)?;
             d.set_item("verify_tol_mm", v.tol_mm)?;
             d.set_item("verify_gap_mm", v.gap_mm)?;
+            d.set_item("verify_budget_capped_pairs", v.budget_capped_pairs)?;
         }
         if let Some(ref r) = self.renderer {
             d.set_item("adapter", &r.ctx.adapter_name)?;
@@ -306,7 +375,7 @@ impl StudioEngine {
         self.stats_dict(py, None)
     }
 
-    #[pyo3(signature = (az=None, el=None, eye=None, target=None, fov=None, ortho=false, path=None, mode=None, cuts=None, cuts_min=None, time=None, pass_name=None))]
+    #[pyo3(signature = (az=None, el=None, eye=None, target=None, fov=None, ortho=false, path=None, mode=None, cuts=None, cuts_min=None, time=None, pass_name=None, camera_name=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn set_view<'py>(
         &mut self,
@@ -323,6 +392,7 @@ impl StudioEngine {
         cuts_min: Option<[f32; 3]>,
         time: Option<f32>,
         pass_name: Option<&str>,
+        camera_name: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if let Some(m) = mode {
             self.mode = RenderMode::from_name(m)
@@ -364,14 +434,34 @@ impl StudioEngine {
             d.set_item("focus_info", info)?;
             return Ok(d);
         }
+        if let Some(cname) = camera_name {
+            let spec = world.cameras.get(cname).copied().ok_or_else(|| {
+                let avail: Vec<&str> = world.cameras.keys().map(|s| s.as_str()).collect();
+                PyValueError::new_err(format!(
+                    "unknown named camera '{cname}' (available: [{}])",
+                    avail.join(", ")
+                ))
+            })?;
+            self.view = Some(View::perspective_with_all(
+                spec,
+                world.bounds,
+                world.all_bounds,
+            ));
+            let d = self.stats_dict(py, None)?;
+            d.set_item("camera_name", cname)?;
+            return Ok(d);
+        }
         if let (Some(e), Some(tgt)) = (eye, target) {
-            self.view = Some(View::perspective(
+            self.view = Some(View::perspective_with_all(
                 CameraSpec {
                     eye: e,
                     target: tgt,
                     fov: fov.unwrap_or(45.0),
+                    near: None,
+                    far: None,
                 },
                 world.bounds,
+                world.all_bounds,
             ));
         } else if az.is_some() || el.is_some() || ortho {
             let dir = View::direction(az.unwrap_or(35.0), el.unwrap_or(22.0));
@@ -380,29 +470,36 @@ impl StudioEngine {
             } else {
                 let c = world.bounds.center();
                 let diag = world.bounds.extent().length().max(0.25);
-                self.view = Some(View::perspective(
+                self.view = Some(View::perspective_with_all(
                     CameraSpec {
                         eye: (c + dir * (diag * 1.45)).to_array(),
                         target: c.to_array(),
                         fov: fov.unwrap_or(45.0),
+                        near: None,
+                        far: None,
                     },
                     world.bounds,
+                    world.all_bounds,
                 ));
             }
         }
         self.stats_dict(py, None)
     }
 
-    #[pyo3(signature = (pass_name=None))]
+    #[pyo3(signature = (pass_name=None, no_bloom=false))]
     pub fn render_rgb<'py>(
         &mut self,
         py: Python<'py>,
         pass_name: Option<&str>,
+        no_bloom: bool,
     ) -> PyResult<(Bound<'py, PyBytes>, u32, u32, Bound<'py, PyDict>)> {
-        let world = self
+        let mut world = self
             .world
             .clone()
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
+        if no_bloom {
+            world.response.bloom = 0.0;
+        }
         let view = self.view.unwrap_or_else(|| default_view(&world));
         let cuts = (self.cuts_min, self.cuts);
         let (mode, eff_pass) = match pass_name {
@@ -424,16 +521,20 @@ impl StudioEngine {
         Ok((bytes, w, h, d))
     }
 
-    #[pyo3(signature = (pass_name=None))]
+    #[pyo3(signature = (pass_name=None, no_bloom=false))]
     pub fn render_png<'py>(
         &mut self,
         py: Python<'py>,
         pass_name: Option<&str>,
+        no_bloom: bool,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
-        let world = self
+        let mut world = self
             .world
             .clone()
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
+        if no_bloom {
+            world.response.bloom = 0.0;
+        }
         let view = self.view.unwrap_or_else(|| default_view(&world));
         let cuts = (self.cuts_min, self.cuts);
         let (mode, eff_pass) = match pass_name {
@@ -454,16 +555,20 @@ impl StudioEngine {
         Ok((PyBytes::new(py, &png), d))
     }
 
-    #[pyo3(signature = (mode=None))]
+    #[pyo3(signature = (mode=None, no_bloom=false))]
     pub fn render_sheet_png<'py>(
         &mut self,
         py: Python<'py>,
         mode: Option<&str>,
+        no_bloom: bool,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
-        let world = self
+        let mut world = self
             .world
             .clone()
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
+        if no_bloom {
+            world.response.bloom = 0.0;
+        }
         let rmode = match mode {
             Some(m) => RenderMode::from_name(m)
                 .ok_or_else(|| PyValueError::new_err(format!("unknown render mode '{m}'")))?,
@@ -565,7 +670,8 @@ impl StudioEngine {
         Ok((list, w_out, h_out, d))
     }
 
-    #[pyo3(signature = (width=384, height=384, spp=16, bounces=5, pass_name=None))]
+    #[pyo3(signature = (width=384, height=384, spp=16, bounces=5, pass_name=None, clamp=None, no_denoise=false, no_bloom=false))]
+    #[allow(clippy::too_many_arguments)]
     pub fn pathtrace_png<'py>(
         &mut self,
         py: Python<'py>,
@@ -574,17 +680,29 @@ impl StudioEngine {
         spp: u32,
         bounces: u32,
         pass_name: Option<&str>,
+        clamp: Option<f32>,
+        no_denoise: bool,
+        no_bloom: bool,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
-        let world = self
+        let mut world = self
             .world
             .clone()
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
+        if no_bloom {
+            world.response.bloom = 0.0;
+        }
         let pmode = match pass_name {
             Some(p) => parse_pass_mode(p)?,
             None => self.pass_mode,
         };
         let view = self.view.unwrap_or_else(|| default_view(&world));
         let cuts = (self.cuts_min, self.cuts);
+        let cfg = PathTraceConfig {
+            cuts,
+            pass: pmode,
+            radiance_clamp: clamp.unwrap_or(12.0),
+            denoise: !no_denoise,
+        };
         let _ = self.ensure_renderer()?;
         let r = self.renderer.as_ref().unwrap();
         if self.pathtracer.is_none() {
@@ -593,7 +711,7 @@ impl StudioEngine {
         let pt = self.pathtracer.as_ref().unwrap();
         let space = self.space.as_ref().unwrap();
         let (img, pt_ms) = pt
-            .render_with_options(
+            .render_with_config(
                 &r.ctx,
                 &world,
                 space,
@@ -602,8 +720,7 @@ impl StudioEngine {
                 height,
                 spp,
                 bounces,
-                cuts,
-                pmode,
+                cfg,
             )
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let png = encode_png(&img)?;
@@ -808,18 +925,22 @@ impl StudioEngine {
         self.stats_dict(py, None)
     }
 
-    #[pyo3(signature = (format="jpeg", quality=85, pass_name=None))]
+    #[pyo3(signature = (format="jpeg", quality=85, pass_name=None, no_bloom=false))]
     pub fn render_frame<'py>(
         &mut self,
         py: Python<'py>,
         format: &str,
         quality: u8,
         pass_name: Option<&str>,
+        no_bloom: bool,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
-        let world = self
+        let mut world = self
             .world
             .clone()
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
+        if no_bloom {
+            world.response.bloom = 0.0;
+        }
         let view = self.view.unwrap_or_else(|| default_view(&world));
         let cuts = (self.cuts_min, self.cuts);
         let (mode, eff_pass) = match pass_name {
@@ -871,6 +992,10 @@ impl StudioEngine {
             d.set_item("looping", w.timeline.looping)?;
             d.set_item("bounds_min", w.bounds.min.to_array())?;
             d.set_item("bounds_max", w.bounds.max.to_array())?;
+            d.set_item(
+                "cameras",
+                w.cameras.keys().cloned().collect::<Vec<String>>(),
+            )?;
         }
         Ok(d)
     }

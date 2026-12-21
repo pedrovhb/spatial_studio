@@ -948,24 +948,41 @@ fn max_inward_depth(
     tris: &[BvhTri],
     crossed: &BTreeSet<usize>,
 ) -> (f32, Vec3) {
-    let mut max_d = 0.0f32;
-    let mut best_n = Vec3::Y;
-    for &ti in crossed.iter().take(64) {
+    let mut crossed_faces: Vec<(BvhTri, Vec3)> = Vec::with_capacity(crossed.len().min(64));
+    let c_stride = (crossed.len() / 64).max(1);
+    for &ti in crossed.iter().step_by(c_stride).take(64) {
         let t = tris[ti];
         let n = tri_face_normal(&t);
-        if n.length_squared() < 0.5 {
-            continue;
+        if n.length_squared() >= 0.5 {
+            crossed_faces.push((t, n));
         }
-        let mut face_d = 0.0f32;
-        for &p in other_pts {
-            let signed = (p - t.v0).dot(n);
-            if -signed > face_d {
-                face_d = -signed;
+    }
+    if crossed_faces.is_empty() {
+        return (0.0, Vec3::Y);
+    }
+
+    let p_stride = (other_pts.len() / 512).max(1);
+    let mut max_d = 0.0f32;
+    let mut best_n = Vec3::Y;
+    for &p in other_pts.iter().step_by(p_stride) {
+        let mut nearest_d2 = f32::INFINITY;
+        let mut nearest_inward = 0.0f32;
+        let mut nearest_n = Vec3::Y;
+        for &(t, n) in &crossed_faces {
+            let cp = closest_point_on_tri(p, t.v0, t.v1, t.v2);
+            let d2 = p.distance_squared(cp);
+            let inward = (-(p - t.v0).dot(n)).max(0.0);
+            if d2 < nearest_d2 - 1e-10
+                || ((d2 - nearest_d2).abs() <= 1e-10 && inward < nearest_inward)
+            {
+                nearest_d2 = d2;
+                nearest_inward = inward;
+                nearest_n = n;
             }
         }
-        if face_d > max_d {
-            max_d = face_d;
-            best_n = n;
+        if nearest_inward > max_d {
+            max_d = nearest_inward;
+            best_n = nearest_n;
         }
     }
     (max_d, best_n)
