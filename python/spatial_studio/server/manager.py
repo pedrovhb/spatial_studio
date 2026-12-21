@@ -19,6 +19,7 @@ import time
 from typing import Any, Callable
 
 from spatial_studio.adapters.mcp import McpStudioServer
+from spatial_studio.image_gen import ImageGenConfig, coerce_image_gen_config
 from spatial_studio.replay import ReplayLog, ToolCallRecord
 from spatial_studio.tools import StudioSession, ToolResult, _parse_cuts
 
@@ -75,11 +76,13 @@ class StudioSessionWorker:
         width: int = 768,
         height: int = 768,
         bake_ao_rays: int = 12,
+        image_gen: ImageGenConfig | bool | None = None,
     ) -> None:
         self.session_id = session_id
         self.width = width
         self.height = height
         self.bake_ao_rays = bake_ao_rays
+        self.image_gen: ImageGenConfig = coerce_image_gen_config(image_gen)
         self.created_at = time.time()
 
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"studio-{session_id}")
@@ -113,6 +116,7 @@ class StudioSessionWorker:
             width=self.width,
             height=self.height,
             bake_ao_rays=self.bake_ao_rays,
+            image_gen=self.image_gen,
         )
         self._mcp = McpStudioServer(self._session)
 
@@ -594,10 +598,12 @@ class SessionManager:
         default_width: int = 768,
         default_height: int = 768,
         bake_ao_rays: int = 12,
+        image_gen: ImageGenConfig | bool | None = None,
     ) -> None:
         self.default_width = default_width
         self.default_height = default_height
         self.bake_ao_rays = bake_ao_rays
+        self.image_gen: ImageGenConfig = coerce_image_gen_config(image_gen)
         self._sessions: dict[str, StudioSessionWorker] = {}
 
     def get(self, session_id: str) -> StudioSessionWorker | None:
@@ -616,6 +622,7 @@ class SessionManager:
                 width=width or self.default_width,
                 height=height or self.default_height,
                 bake_ao_rays=self.bake_ao_rays,
+                image_gen=self.image_gen,
             )
         return self._sessions[session_id]
 

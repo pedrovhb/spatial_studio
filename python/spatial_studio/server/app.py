@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from spatial_studio.image_gen import ImageGenConfig, coerce_image_gen_config
 from spatial_studio.server.manager import SessionManager, StudioSessionWorker
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -119,9 +120,16 @@ def create_app(
     width: int = 768,
     height: int = 768,
     bake_ao_rays: int = 12,
+    image_gen: ImageGenConfig | bool | None = None,
 ) -> FastAPI:
     ex_dir = Path(examples_dir) if examples_dir is not None else _default_examples_dir()
-    manager = SessionManager(default_width=width, default_height=height, bake_ao_rays=bake_ao_rays)
+    image_gen_cfg = coerce_image_gen_config(image_gen)
+    manager = SessionManager(
+        default_width=width,
+        default_height=height,
+        bake_ao_rays=bake_ao_rays,
+        image_gen=image_gen_cfg,
+    )
 
     def _list_examples() -> list[dict[str, Any]]:
         if not ex_dir.is_dir():
@@ -215,6 +223,7 @@ def create_app(
             "status": "ok",
             "sessions": len(manager.list_sessions()),
             "examples": len(_list_examples()),
+            "image_gen_enabled": image_gen_cfg.enabled,
         }
 
     @app.get("/api/examples")

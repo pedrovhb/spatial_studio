@@ -90,11 +90,16 @@ struct GpuMaterial {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuFrame {
     camera: [[f32; 4]; 4],
+    inv_camera: [[f32; 4]; 4],
     sun_shadow: [[f32; 4]; 4],
     eye: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
     sun_dir_strength: [f32; 4],
     sun_color_ambient: [f32; 4],
     sky_fog: [f32; 4],
+    env_meta: [f32; 4],
+    tex_linear_mask: [u32; 4],
     cut_lights: [f32; 4],
     cut_min: [f32; 4],
     lens: [f32; 4],
@@ -135,6 +140,9 @@ struct PackedScene {
     inst_buf: wgpu::Buffer,
     mat_buf: wgpu::Buffer,
     tex_view: wgpu::TextureView,
+    env_view: wgpu::TextureView,
+    tex_linear_mask: [u32; 4],
+    has_envmap: bool,
     batches: Vec<DrawBatch>,
 }
 
@@ -142,6 +150,7 @@ struct PipelineSet {
     sun_shadow: wgpu::RenderPipeline,
     local_shadow: wgpu::RenderPipeline,
     opaque: wgpu::RenderPipeline,
+    skybox: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
     finish: wgpu::RenderPipeline,
     bgl_shadow: wgpu::BindGroupLayout,
@@ -201,6 +210,7 @@ pub struct WgpuRenderer {
     local_shadow_tex: wgpu::Texture,
     shadow_sampler: wgpu::Sampler,
     tex_sampler: wgpu::Sampler,
+    env_sampler: wgpu::Sampler,
     depth_tex: wgpu::Texture,
     msaa_color: wgpu::Texture,
     hdr_tex: wgpu::Texture,
@@ -250,6 +260,14 @@ impl WgpuRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let env_sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let (depth_tex, msaa_color, hdr_tex, out_tex) = create_targets(dev, width, height);
         Ok(Self {
             ctx,
@@ -259,6 +277,7 @@ impl WgpuRenderer {
             local_shadow_tex,
             shadow_sampler,
             tex_sampler,
+            env_sampler,
             depth_tex,
             msaa_color,
             hdr_tex,
@@ -343,10 +362,16 @@ impl WgpuRenderer {
         } else {
             0.0
         };
+        let cam_mat = view.matrix(aspect);
+        let inv_cam = cam_mat.inverse();
+        let (cam_right, cam_up) = camera_right_up(view.eye - view.target);
         let frame_uniform = GpuFrame {
-            camera: view.matrix(aspect).to_cols_array_2d(),
+            camera: cam_mat.to_cols_array_2d(),
+            inv_camera: inv_cam.to_cols_array_2d(),
             sun_shadow: sun_mat.to_cols_array_2d(),
             eye: [view.eye.x, view.eye.y, view.eye.z, if world.sky.studio_ibl { 1.0 } else { 0.0 }],
+            cam_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
+            cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
             sun_dir_strength: [sun_dir.x, sun_dir.y, sun_dir.z, world.sky.sun_strength],
             sun_color_ambient: [
                 world.sky.sun_color[0],
@@ -355,6 +380,13 @@ impl WgpuRenderer {
                 world.sky.ambient,
             ],
             sky_fog: [world.sky.color[0], world.sky.color[1], world.sky.color[2], world.sky.fog],
+            env_meta: [
+                if packed.has_envmap { 1.0 } else { 0.0 },
+                world.sky.env_exposure,
+                world.sky.env_rot.to_radians(),
+                if world.sky.env_bg { 1.0 } else { 0.0 },
+            ],
+            tex_linear_mask: packed.tex_linear_mask,
             cut_lights: [cut_max.x, cut_max.y, cut_max.z, world.lights.len().min(32) as f32],
             cut_min: [cut_min.x, cut_min.y, cut_min.z, 0.0],
             lens: [view.near, view.far, view.span, tan_half_fov],
@@ -379,6 +411,9 @@ impl WgpuRenderer {
             layout: &pipes.bgl_shadow,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: packed.mat_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&packed.tex_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
             ],
         });
 
@@ -393,6 +428,8 @@ impl WgpuRenderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&packed.tex_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&packed.env_view) },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
             ],
         });
 
@@ -499,7 +536,7 @@ impl WgpuRenderer {
             }
         }
 
-        // 3. Main HDR MSAA PBR Pass (Opaque + Sorted Transparent/Transmissive)
+        // 3. Main HDR MSAA PBR Pass (Opaque + Equirectangular Skybox + Sorted Transparent/Transmissive)
         {
             let clear = if mode == RenderMode::Clay || mode == RenderMode::Wire {
                 wgpu::Color { r: 0.14, g: 0.15, b: 0.17, a: 1.0 }
@@ -545,6 +582,11 @@ impl WgpuRenderer {
                         b.inst_start..(b.inst_start + b.inst_count),
                     );
                 }
+            }
+
+            if packed.has_envmap && world.sky.env_bg && mode == RenderMode::Lit {
+                pass.set_pipeline(&pipes.skybox);
+                pass.draw(0..3, 0..1);
             }
 
             let mut glass_batches: Vec<&DrawBatch> = packed.batches.iter().filter(|b| b.transparent).collect();
@@ -831,11 +873,16 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
             base_rough: [m.base_color[0], m.base_color[1], m.base_color[2], m.rough],
             metal_emit_alpha_coat: [m.metal, m.emit, m.alpha, m.coat],
             coat_trans_ior_sss: [m.coat_rough, m.trans, m.ior, m.sss],
-            bump_cut_tex_pad: [m.bump_scale, m.alpha_cut, if m.wgsl_body.is_empty() { 0.0 } else { 1.0 }, 0.0],
+            bump_cut_tex_pad: [
+                m.bump_scale,
+                m.alpha_cut,
+                m.normal_strength,
+                if m.has_alpha_cut { 1.0 } else { 0.0 },
+            ],
         })
         .collect();
 
-    // Pack 2D textures into a uniform 2D texture array (resampling to common max width/height up to 1024)
+    // Pack 2D textures into a uniform 2D Rgba8Unorm array (linear/sRGB decoded per-layer via tex_linear_mask)
     let tex_w = world
         .textures
         .iter()
@@ -861,11 +908,15 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    let mut tex_linear_mask = [0u32; 4];
     for (layer, tex) in world.textures.iter().enumerate() {
+        if tex.is_linear && layer < 128 {
+            tex_linear_mask[layer >> 5] |= 1u32 << (layer & 31);
+        }
         let data = if tex.width == tex_w && tex.height == tex_h {
             tex.rgba.clone()
         } else {
@@ -893,6 +944,8 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
+
+    let (env_view, has_envmap) = upload_envmap_texture(dev, queue, world.envmap.as_deref());
 
     let vbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("vbuf"),
@@ -922,8 +975,214 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         inst_buf,
         mat_buf,
         tex_view,
+        env_view,
+        tex_linear_mask,
+        has_envmap,
         batches,
     }
+}
+
+fn camera_right_up(back_dir: Vec3) -> (Vec3, Vec3) {
+    let back = back_dir.normalize_or_zero();
+    let up_ref = if back.y.abs() < 0.999 {
+        Vec3::Y
+    } else {
+        Vec3::new(0.0, 0.0, -back.y.signum())
+    };
+    let right = up_ref.cross(back).normalize_or_zero();
+    let up = back.cross(right).normalize_or_zero();
+    (right, up)
+}
+
+fn f32_to_f16(val: f32) -> u16 {
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let clamped = val.min(65000.0);
+    let bits = clamped.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mant = bits & 0x007f_ffff;
+    if exp < -14 {
+        return 0;
+    }
+    let h_exp = ((exp + 15) as u32) << 10;
+    let h_mant = mant >> 13;
+    (h_exp | h_mant) as u16
+}
+
+fn upload_envmap_texture(
+    dev: &wgpu::Device,
+    queue: &wgpu::Queue,
+    env: Option<&studio_ir::EnvMapHdr>,
+) -> (wgpu::TextureView, bool) {
+    const MIP_COUNT: u32 = 7;
+    if let Some(em) = env {
+        let base_w: usize = 512;
+        let base_h: usize = 256;
+        // Resample source HDR equirectangular map to 512x256 linear RGB
+        let mut cur = vec![0.0f32; base_w * base_h * 3];
+        let sw = em.width.max(1) as usize;
+        let sh = em.height.max(1) as usize;
+        for y in 0..base_h {
+            let fy = (y as f32 + 0.5) * (sh as f32 / base_h as f32) - 0.5;
+            let y0 = (fy.floor() as isize).clamp(0, sh as isize - 1) as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+            for x in 0..base_w {
+                let fx = (x as f32 + 0.5) * (sw as f32 / base_w as f32) - 0.5;
+                let x0 = (fx.floor() as isize).rem_euclid(sw as isize) as usize;
+                let x1 = (x0 + 1) % sw;
+                let tx = (fx - fx.floor()).clamp(0.0, 1.0);
+                let dst = (y * base_w + x) * 3;
+                for c in 0..3 {
+                    let c00 = em.rgb[(y0 * sw + x0) * 3 + c];
+                    let c10 = em.rgb[(y0 * sw + x1) * 3 + c];
+                    let c01 = em.rgb[(y1 * sw + x0) * 3 + c];
+                    let c11 = em.rgb[(y1 * sw + x1) * 3 + c];
+                    let top = c00 + (c10 - c00) * tx;
+                    let bot = c01 + (c11 - c01) * tx;
+                    cur[dst + c] = (top + (bot - top) * ty).clamp(0.0, 65000.0);
+                }
+            }
+        }
+
+        let tex = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("envmap-hdri"),
+            size: wgpu::Extent3d {
+                width: base_w as u32,
+                height: base_h as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: MIP_COUNT,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut mw = base_w;
+        let mut mh = base_h;
+        for mip in 0..MIP_COUNT {
+            // Convert current mip RGB float32 -> RGBA16F
+            let mut f16_buf: Vec<u16> = Vec::with_capacity(mw * mh * 4);
+            let one_h = f32_to_f16(1.0);
+            for px in cur.chunks_exact(3) {
+                f16_buf.push(f32_to_f16(px[0]));
+                f16_buf.push(f32_to_f16(px[1]));
+                f16_buf.push(f32_to_f16(px[2]));
+                f16_buf.push(one_h);
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&f16_buf),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((mw * 8) as u32),
+                    rows_per_image: Some(mh as u32),
+                },
+                wgpu::Extent3d {
+                    width: mw as u32,
+                    height: mh as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            if mip + 1 < MIP_COUNT {
+                // Downsample 2x2 with spherical wrap + extra separable blur for smooth prefiltered IBL lobes
+                let nw = (mw / 2).max(1);
+                let nh = (mh / 2).max(1);
+                let mut next = vec![0.0f32; nw * nh * 3];
+                for y in 0..nh {
+                    let sy0 = (y * 2).min(mh - 1);
+                    let sy1 = (y * 2 + 1).min(mh - 1);
+                    for x in 0..nw {
+                        let sx0 = (x * 2) % mw;
+                        let sx1 = (x * 2 + 1) % mw;
+                        let dst = (y * nw + x) * 3;
+                        for c in 0..3 {
+                            next[dst + c] = 0.25
+                                * (cur[(sy0 * mw + sx0) * 3 + c]
+                                    + cur[(sy0 * mw + sx1) * 3 + c]
+                                    + cur[(sy1 * mw + sx0) * 3 + c]
+                                    + cur[(sy1 * mw + sx1) * 3 + c]);
+                        }
+                    }
+                }
+                // Separable [1,2,1]/4 spherical blur pass (2 iterations for higher roughness mips)
+                let blur_iters = if mip >= 2 { 2 } else { 1 };
+                for _ in 0..blur_iters {
+                    let mut tmp = vec![0.0f32; nw * nh * 3];
+                    for y in 0..nh {
+                        for x in 0..nw {
+                            let xl = (x + nw - 1) % nw;
+                            let xr = (x + 1) % nw;
+                            let dst = (y * nw + x) * 3;
+                            for c in 0..3 {
+                                tmp[dst + c] = 0.25 * next[(y * nw + xl) * 3 + c]
+                                    + 0.5 * next[(y * nw + x) * 3 + c]
+                                    + 0.25 * next[(y * nw + xr) * 3 + c];
+                            }
+                        }
+                    }
+                    for y in 0..nh {
+                        let yu = y.saturating_sub(1);
+                        let yd = (y + 1).min(nh - 1);
+                        for x in 0..nw {
+                            let dst = (y * nw + x) * 3;
+                            for c in 0..3 {
+                                next[dst + c] = 0.25 * tmp[(yu * nw + x) * 3 + c]
+                                    + 0.5 * tmp[(y * nw + x) * 3 + c]
+                                    + 0.25 * tmp[(yd * nw + x) * 3 + c];
+                            }
+                        }
+                    }
+                }
+                cur = next;
+                mw = nw;
+                mh = nh;
+            }
+        }
+        return (tex.create_view(&Default::default()), true);
+    }
+
+    // Fallback dummy 1-mip black envmap when no HDRI is bound
+    let tex = dev.create_texture(&wgpu::TextureDescriptor {
+        label: Some("envmap-dummy"),
+        size: wgpu::Extent3d {
+            width: 8,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let zeros = vec![0u16; 8 * 4 * 4];
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&zeros),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8 * 8),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d { width: 8, height: 4, depth_or_array_layers: 1 },
+    );
+    (tex.create_view(&Default::default()), false)
 }
 
 fn encode_instance(mat: Mat4, mat_id: u32, inst_id: u32) -> GpuInstance {
@@ -964,16 +1223,44 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
 
     let bgl_shadow = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("shadow-bgl"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
             },
-            count: None,
-        }],
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
     });
 
     let bgl_scene = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1037,6 +1324,22 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 10,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
@@ -1229,6 +1532,38 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         cache: None,
     });
 
+    let skybox = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("skybox"),
+        layout: Some(&layout_scene),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vsSky"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fsSky"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: 4, ..Default::default() },
+        multiview: None,
+        cache: None,
+    });
+
     let glass = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("glass"),
         layout: Some(&layout_scene),
@@ -1291,6 +1626,7 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         sun_shadow,
         local_shadow,
         opaque,
+        skybox,
         glass,
         finish,
         bgl_shadow,

@@ -1,16 +1,17 @@
 use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use studio_canvas2d::{render_texture_with_ctx, Texture2d};
+use studio_canvas2d::{load_image_texture, render_texture_with_ctx, Texture2d};
 use studio_geom::bvh::{Aabb, Bvh, BvhTri};
 use studio_geom::mesh::{bake_ao_and_curvature, Mesh, Vertex};
 use studio_geom::primitives::{
     catmull_rom_path, catmull_rom_path_with_radii, circle_profile, ellipse_profile, endpoint_frame,
     make_ball, make_band, make_box, make_branch_tree, make_catenary, make_convex_hull, make_cyl,
-    make_disc, make_extrude, make_lathe, make_ring, make_shell, make_shell_split,
-    sweep_profile_along_path,
+    make_cutout_mesh, make_disc, make_extrude, make_lathe, make_relief_mesh, make_ring, make_shell,
+    make_shell_split, sweep_profile_along_path,
 };
 use studio_geom::scatter::{drape_cloth, scatter_on_mesh, ScatterSample};
 use studio_geom::sdf::{polygonize_sdf, NoiseKind, SdfNode};
@@ -21,7 +22,9 @@ use studio_lang::{
 };
 
 use crate::query::CameraSpec;
-use crate::{CompiledWorld, InstanceIr, IrError, LightIr, MaterialIr, Result, SkyIr, TimelineIr};
+use crate::{
+    CompiledWorld, EnvMapHdr, InstanceIr, IrError, LightIr, MaterialIr, Result, SkyIr, TimelineIr,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileStats {
@@ -36,14 +39,16 @@ pub struct CompileStats {
 }
 
 /// Persistent incremental DAG compiler.
-/// Keeps content-addressed caches for parsed ASTs, 2D canvas textures, built + AO/curvature-baked meshes,
-/// and deterministic scatter placement lists across edits and time (`t`) evaluations.
+/// Keeps content-addressed caches for parsed ASTs, 2D canvas/image textures, HDRI envmaps,
+/// built + AO/curvature-baked meshes, and deterministic scatter placement lists.
 pub struct SceneCompiler {
     ast_cache: HashMap<String, (String, Statement)>,
     tex_cache: HashMap<String, Arc<Texture2d>>,
+    envmap_cache: HashMap<String, Arc<EnvMapHdr>>,
     mesh_cache: HashMap<String, Arc<Mesh>>,
     scatter_cache: HashMap<String, Vec<ScatterSample>>,
     pub bake_ao_rays: usize,
+    pub base_dir: Option<PathBuf>,
 }
 
 impl Default for SceneCompiler {
@@ -57,10 +62,38 @@ impl SceneCompiler {
         Self {
             ast_cache: HashMap::new(),
             tex_cache: HashMap::new(),
+            envmap_cache: HashMap::new(),
             mesh_cache: HashMap::new(),
             scatter_cache: HashMap::new(),
             bake_ao_rays: 12,
+            base_dir: None,
         }
+    }
+
+    pub fn resolve_asset_path(&self, raw: &str) -> PathBuf {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            return p.to_path_buf();
+        }
+        if let Some(ref base) = self.base_dir {
+            let cand = base.join(p);
+            if cand.exists() {
+                return cand;
+            }
+        }
+        p.to_path_buf()
+    }
+
+    fn load_envmap_cached(&mut self, raw_path: &str) -> Result<Arc<EnvMapHdr>> {
+        let path = self.resolve_asset_path(raw_path);
+        let meta_sig = file_meta_sig(&path)?;
+        let key = format!("env:{}:{meta_sig}", path.display());
+        if let Some(hit) = self.envmap_cache.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        let env = Arc::new(load_envmap_file(&path)?);
+        self.envmap_cache.insert(key, Arc::clone(&env));
+        Ok(env)
     }
 
     pub fn compile(&mut self, project: &Project, screen: &str, time: f32) -> Result<CompiledWorld> {
@@ -113,24 +146,56 @@ impl SceneCompiler {
         }
         let globals_hash = globals_hasher.finalize().to_hex().to_string();
 
-        // 2. Compile 2D textures (`tex`) with content-addressed caching
+        // 2. Compile 2D textures (`tex` procedural blocks or external `image` / `tex name "path"`)
         let mut textures: Vec<Arc<Texture2d>> = Vec::new();
         let mut tex_map: HashMap<String, u32> = HashMap::new();
         for name in &project.order {
             if let Some(stmt) = defs.get(name) {
-                if stmt.op == "tex" {
-                    let src = &project.sources[name];
-                    let key = blake3::hash(format!("{globals_hash}:{src}").as_bytes())
+                if stmt.op == "tex" || stmt.op == "image" {
+                    let is_external = stmt.op == "image" || stmt.block.is_none();
+                    let tex = if is_external {
+                        let (raw_path, crop, is_linear, max_size) =
+                            parse_image_tex_stmt(stmt, &base_env)?;
+                        let resolved = self.resolve_asset_path(&raw_path);
+                        let sig = file_meta_sig(&resolved)?;
+                        let key = blake3::hash(
+                            format!(
+                                "img:{name}:{}:{sig}:{crop:?}:{is_linear}:{max_size:?}",
+                                resolved.display()
+                            )
+                            .as_bytes(),
+                        )
                         .to_hex()
                         .to_string();
-                    let tex = if let Some(hit) = self.tex_cache.get(&key) {
-                        stats.tex_cache_hits += 1;
-                        Arc::clone(hit)
+                        if let Some(hit) = self.tex_cache.get(&key) {
+                            stats.tex_cache_hits += 1;
+                            Arc::clone(hit)
+                        } else {
+                            stats.tex_cache_misses += 1;
+                            let loaded = Arc::new(load_image_texture(
+                                name.clone(),
+                                &resolved,
+                                crop,
+                                is_linear,
+                                max_size,
+                            )?);
+                            self.tex_cache.insert(key, Arc::clone(&loaded));
+                            loaded
+                        }
                     } else {
-                        stats.tex_cache_misses += 1;
-                        let rendered = Arc::new(render_texture_with_ctx(stmt, &base_env)?);
-                        self.tex_cache.insert(key, Arc::clone(&rendered));
-                        rendered
+                        let src = &project.sources[name];
+                        let key = blake3::hash(format!("{globals_hash}:{src}").as_bytes())
+                            .to_hex()
+                            .to_string();
+                        if let Some(hit) = self.tex_cache.get(&key) {
+                            stats.tex_cache_hits += 1;
+                            Arc::clone(hit)
+                        } else {
+                            stats.tex_cache_misses += 1;
+                            let rendered = Arc::new(render_texture_with_ctx(stmt, &base_env)?);
+                            self.tex_cache.insert(key, Arc::clone(&rendered));
+                            rendered
+                        }
                     };
                     let id = textures.len() as u32;
                     tex_map.insert(name.clone(), id);
@@ -179,7 +244,7 @@ impl SceneCompiler {
                 path: "preview:1".into(),
                 include_in_bounds: true,
             });
-        } else if target_stmt.op == "tex" {
+        } else if target_stmt.op == "tex" || target_stmt.op == "image" {
             sky.studio_ibl = true;
             let tid = tex_map[screen];
             let mat_id = materials.len() as u32;
@@ -225,6 +290,7 @@ impl SceneCompiler {
                 materials: &mut materials,
                 mat_map: &mut mat_map,
                 tex_map: &tex_map,
+                textures: &textures,
                 meshes: &mut meshes,
                 mesh_id_map: &mut mesh_id_map,
                 instances: &mut instances,
@@ -243,6 +309,12 @@ impl SceneCompiler {
         if instances.is_empty() {
             return Err(IrError::Compile(format!("'{screen}' produced no geometry")));
         }
+
+        let envmap = if let Some(ref ep) = sky.envmap_path {
+            Some(self.load_envmap_cached(ep)?)
+        } else {
+            None
+        };
 
         let mut bounds = Aabb::empty();
         let mut all_bounds = Aabb::empty();
@@ -272,6 +344,9 @@ impl SceneCompiler {
             ir_hasher.update(k.as_bytes());
             ir_hasher.update(v.as_bytes());
         }
+        if let Some(ref em) = envmap {
+            ir_hasher.update(em.content_hash.as_bytes());
+        }
         let ir_hash = ir_hasher.finalize().to_hex().to_string();
 
         Ok(CompiledWorld {
@@ -280,6 +355,7 @@ impl SceneCompiler {
             meshes,
             materials,
             textures,
+            envmap,
             instances,
             lights,
             camera,
@@ -386,7 +462,13 @@ fn compile_material(
             "ior" => mat.ior = num.clamp(1.0, 2.6),
             "sss" => mat.sss = num.clamp(0.0, 1.0),
             "bump" => mat.bump_scale = num,
-            "alpha_cut" => mat.alpha_cut = num.clamp(0.0, 1.0),
+            "normal_strength" => mat.normal_strength = num.clamp(0.0, 4.0),
+            "alpha_cut" => {
+                mat.alpha_cut = num.clamp(0.0, 1.0);
+                if mat.alpha_cut > 0.0 {
+                    mat.has_alpha_cut = true;
+                }
+            }
             other => return Err(IrError::Compile(format!("mat '{name}': unknown option '{other}'"))),
         }
     }
@@ -522,7 +604,13 @@ fn compile_material(
                     ("ior", Value::Num(n)) => mat.ior = (n as f32).clamp(1.0, 2.6),
                     ("sss", Value::Num(n)) => mat.sss = (n as f32).clamp(0.0, 1.0),
                     ("bump_scale", Value::Num(n)) => mat.bump_scale = n as f32,
-                    ("alpha_cut", Value::Num(n)) => mat.alpha_cut = (n as f32).clamp(0.0, 1.0),
+                    ("normal_strength", Value::Num(n)) => mat.normal_strength = (n as f32).clamp(0.0, 4.0),
+                    ("alpha_cut", Value::Num(n)) => {
+                        mat.alpha_cut = (n as f32).clamp(0.0, 1.0);
+                        if mat.alpha_cut > 0.0 {
+                            mat.has_alpha_cut = true;
+                        }
+                    }
                     _ => {}
                 }
             } else if let Some(mid) = extract_clamp_midpoint(&ast, base_env) {
@@ -608,12 +696,23 @@ fn compile_material(
                     require_f32("bump_scale")?;
                     wgsl_lines.push(format!("  out.bump_scale = {w};"));
                 }
+                "normal_map" => {
+                    let expr_v3 = if ty == WgslType::Vec3 { w } else { format!("vec3f({w})") };
+                    wgsl_lines.push(format!(
+                        "  out.normal_map = {expr_v3}; out.has_normal_map = 1.0;"
+                    ));
+                }
+                "normal_strength" => {
+                    require_f32("normal_strength")?;
+                    wgsl_lines.push(format!("  out.normal_strength = clamp({w}, 0.0, 4.0);"));
+                }
                 "ao_mul" => {
                     require_f32("ao_mul")?;
                     wgsl_lines.push(format!("  out.ao_mul = clamp({w}, 0.0, 1.0);"));
                 }
                 "alpha_cut" => {
                     require_f32("alpha_cut")?;
+                    mat.has_alpha_cut = true;
                     wgsl_lines.push(format!("  out.alpha_cut = clamp({w}, 0.0, 1.0);"));
                 }
                 other => {
@@ -721,7 +820,9 @@ fn parse_let_or_assign_rhs(words: &[String]) -> Result<(String, String)> {
 fn find_first_sample_tex(expr: &studio_lang::Expr, tex_map: &HashMap<String, u32>) -> Option<u32> {
     use studio_lang::Expr;
     match expr {
-        Expr::Call(name, args) if name == "sample" && !args.is_empty() => {
+        Expr::Call(name, args)
+            if matches!(name.as_str(), "sample" | "sample_clamp" | "matcap") && !args.is_empty() =>
+        {
             if let Expr::Ident(id) = &args[0] {
                 return tex_map.get(id).copied();
             }
@@ -742,6 +843,7 @@ struct ExpandState<'a> {
     materials: &'a mut Vec<MaterialIr>,
     mat_map: &'a mut HashMap<String, u32>,
     tex_map: &'a HashMap<String, u32>,
+    textures: &'a [Arc<Texture2d>],
     meshes: &'a mut Vec<Arc<Mesh>>,
     mesh_id_map: &'a mut HashMap<usize, u32>,
     instances: &'a mut Vec<InstanceIr>,
@@ -1252,16 +1354,70 @@ impl<'a> ExpandState<'a> {
                 *self.camera = Some(CameraSpec { eye, target, fov: fov.clamp(5.0, 150.0) });
                 return Ok(());
             }
-            "sky" if (1..=3).contains(&args.len()) => {
-                self.sky.color = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
+            "sky" if args.len() <= 3 => {
+                if !args.is_empty() {
+                    self.sky.color = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
+                }
                 if args.len() >= 2 {
                     self.sky.ambient = eval_num(args[1], env)?.max(0.0);
                 }
                 if args.len() >= 3 {
                     self.sky.fog = eval_num(args[2], env)?.max(0.0);
                 }
-                if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "studio") {
-                    self.sky.studio_ibl = eval_num(v, env)? != 0.0;
+                for (k, v) in &opts {
+                    let clean_v = v.trim_end_matches(',');
+                    match *k {
+                        "studio" => self.sky.studio_ibl = eval_num(clean_v, env)? != 0.0,
+                        "envmap" | "hdri" => {
+                            let s = strip_quotes(clean_v);
+                            if !s.is_empty() {
+                                self.sky.envmap_path = Some(s.to_string());
+                            }
+                        }
+                        "env_exposure" => self.sky.env_exposure = eval_num(clean_v, env)?.max(0.0),
+                        "env_rot" => self.sky.env_rot = eval_num(clean_v, env)?,
+                        "env_bg" => self.sky.env_bg = eval_num(clean_v, env)? != 0.0,
+                        "ambient" => self.sky.ambient = eval_num(clean_v, env)?.max(0.0),
+                        "fog" => self.sky.fog = eval_num(clean_v, env)?.max(0.0),
+                        _ => {}
+                    }
+                }
+                if let Some(block) = &stmt.block {
+                    for s in &block.statements {
+                        let raw_op = s.op.trim_end_matches(':');
+                        let (k, val_str) = if let Some((k0, v0)) = split_inline_assign(raw_op) {
+                            (k0.trim_end_matches(':').to_string(), v0.trim_end_matches(',').to_string())
+                        } else if s.words.first().map(|w| w.as_str()) == Some("=") && s.words.len() >= 2 {
+                            (raw_op.to_string(), s.words[1..].join(" ").trim_end_matches(',').to_string())
+                        } else if s.words.first().map(|w| w.as_str()) == Some(":") && s.words.len() >= 2 {
+                            (raw_op.to_string(), s.words[1..].join(" ").trim_end_matches(',').to_string())
+                        } else if !s.words.is_empty() {
+                            (raw_op.to_string(), s.words.join(" ").trim_end_matches(',').to_string())
+                        } else {
+                            continue;
+                        };
+                        match k.as_str() {
+                            "color" => {
+                                self.sky.color = hex_to_linear_rgb(strip_quotes(&val_str))
+                                    .map_err(studio_lang::LangError::from)?;
+                            }
+                            "ambient" => self.sky.ambient = eval_num(&val_str, env)?.max(0.0),
+                            "fog" => self.sky.fog = eval_num(&val_str, env)?.max(0.0),
+                            "studio" => self.sky.studio_ibl = eval_num(&val_str, env)? != 0.0,
+                            "envmap" | "hdri" => {
+                                let p = strip_quotes(&val_str);
+                                if !p.is_empty() {
+                                    self.sky.envmap_path = Some(p.to_string());
+                                }
+                            }
+                            "env_exposure" => self.sky.env_exposure = eval_num(&val_str, env)?.max(0.0),
+                            "env_rot" => self.sky.env_rot = eval_num(&val_str, env)?,
+                            "env_bg" => self.sky.env_bg = eval_num(&val_str, env)? != 0.0,
+                            other => {
+                                return Err(IrError::Compile(format!("sky: unknown field '{other}'")));
+                            }
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -1317,7 +1473,7 @@ impl<'a> ExpandState<'a> {
             // ---- Primitive & Advanced Shapes ----
             "box" | "ball" | "cyl" | "ring" | "disc" | "band" | "rod" | "beam" | "lathe"
             | "extrude" | "tube" | "sweep" | "loft" | "sweep_profile" | "catenary" | "branch"
-            | "decal" => {
+            | "decal" | "relief_mesh" | "cutout_mesh" => {
                 if args.is_empty() {
                     return Err(IrError::Compile(format!("{op} requires a material and geometry args")));
                 }
@@ -2393,6 +2549,110 @@ impl<'a> ExpandState<'a> {
                 })?;
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
+            "relief_mesh" if args.len() == 7 || args.len() == 4 => {
+                // `relief_mesh M tex_name x y z w h depth [res=144] [circle=0|1] [base=0.02] [smooth=1]`
+                // or `relief_mesh M tex_name w h depth [...]`
+                let tex_tok = strip_quotes(args[0]);
+                let &tid = self.tex_map.get(tex_tok).ok_or_else(|| {
+                    IrError::Compile(format!("relief_mesh: unknown texture '{tex_tok}'"))
+                })?;
+                let tex = Arc::clone(&self.textures[tid as usize]);
+                let (pos, w, h, depth) = if args.len() == 7 {
+                    (
+                        Vec3::new(
+                            eval_num(args[1], env)?,
+                            eval_num(args[2], env)?,
+                            eval_num(args[3], env)?,
+                        ),
+                        eval_num(args[4], env)?,
+                        eval_num(args[5], env)?,
+                        eval_num(args[6], env)?,
+                    )
+                } else {
+                    (
+                        Vec3::ZERO,
+                        eval_num(args[1], env)?,
+                        eval_num(args[2], env)?,
+                        eval_num(args[3], env)?,
+                    )
+                };
+                let res = opt_num(opts, "res", 144.0, env)?.round().clamp(16.0, 384.0) as usize;
+                let circle = opt_num(opts, "circle", 0.0, env)? > 0.5;
+                let base_thick = opt_num(opts, "base", 0.018, env)?.max(0.0);
+                let smooth = opt_num(opts, "smooth", 1.0, env)?.round().clamp(0.0, 6.0) as usize;
+                let tex_hash = blake3::hash(&tex.rgba).to_hex();
+                let key = format!(
+                    "relief:{}:{}:{}x{}:{w:.5}:{h:.5}:{depth:.5}:{res}:{circle}:{base_thick:.5}:{smooth}",
+                    tex.name, tex_hash, tex.width, tex.height
+                );
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    make_relief_mesh(
+                        &tex.rgba,
+                        tex.width,
+                        tex.height,
+                        w,
+                        h,
+                        depth,
+                        res,
+                        circle,
+                        base_thick,
+                        smooth,
+                    )
+                })?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
+            "cutout_mesh" if args.len() == 7 || args.len() == 4 => {
+                // `cutout_mesh M tex_name x y z w h thick [res=224] [bevel=0.55] [sculpt=0.35] [alpha_cut=0.5]`
+                // or `cutout_mesh M tex_name w h thick [...]`
+                let tex_tok = strip_quotes(args[0]);
+                let &tid = self.tex_map.get(tex_tok).ok_or_else(|| {
+                    IrError::Compile(format!("cutout_mesh: unknown texture '{tex_tok}'"))
+                })?;
+                let tex = Arc::clone(&self.textures[tid as usize]);
+                let (pos, w, h, thick) = if args.len() == 7 {
+                    (
+                        Vec3::new(
+                            eval_num(args[1], env)?,
+                            eval_num(args[2], env)?,
+                            eval_num(args[3], env)?,
+                        ),
+                        eval_num(args[4], env)?,
+                        eval_num(args[5], env)?,
+                        eval_num(args[6], env)?,
+                    )
+                } else {
+                    (
+                        Vec3::ZERO,
+                        eval_num(args[1], env)?,
+                        eval_num(args[2], env)?,
+                        eval_num(args[3], env)?,
+                    )
+                };
+                let res = opt_num(opts, "res", 224.0, env)?.round().clamp(24.0, 320.0) as usize;
+                let bevel = opt_num(opts, "bevel", 0.55, env)?.clamp(0.0, 1.0);
+                let sculpt = opt_num(opts, "sculpt", 0.35, env)?.clamp(0.0, 1.0);
+                let alpha_cut = opt_num(opts, "alpha_cut", 0.5, env)?.clamp(0.05, 0.95);
+                let tex_hash = blake3::hash(&tex.rgba).to_hex();
+                let key = format!(
+                    "cutout:{}:{}:{}x{}:{w:.5}:{h:.5}:{thick:.5}:{res}:{bevel:.3}:{sculpt:.3}:{alpha_cut:.3}",
+                    tex.name, tex_hash, tex.width, tex.height
+                );
+                let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                    make_cutout_mesh(
+                        &tex.rgba,
+                        tex.width,
+                        tex.height,
+                        w,
+                        h,
+                        thick,
+                        res,
+                        bevel,
+                        sculpt,
+                        alpha_cut,
+                    )
+                })?;
+                Ok((mesh, Mat4::from_translation(pos) * rot_scale))
+            }
             _ => Err(IrError::Compile(format!(
                 "invalid arguments for shape '{op}' (got {} args)",
                 args.len()
@@ -3181,4 +3441,277 @@ fn build_scene_bvh(instances: &[InstanceIr]) -> Bvh {
         }
     }
     Bvh::build(tris)
+}
+
+fn strip_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn parse_bool_flag(s: &str, env: &EvalContext) -> Result<bool> {
+    let low = strip_quotes(s).to_ascii_lowercase();
+    match low.as_str() {
+        "true" | "yes" | "on" => Ok(true),
+        "false" | "no" | "off" => Ok(false),
+        _ => Ok(eval_num(s, env)? != 0.0),
+    }
+}
+
+fn parse_image_tex_stmt(
+    stmt: &Statement,
+    env: &EvalContext,
+) -> Result<(String, Option<[f32; 4]>, bool, Option<u32>)> {
+    let (args, opts) = stmt.split_fields();
+    // args[0] is the texture name, args[1] is `"path"` or `image("path")`
+    if args.len() < 2 {
+        return Err(IrError::Compile(format!(
+            "external texture '{}' expects a file path, e.g. `image {} \"path.png\"` or `tex {} image(\"path.png\")`",
+            args.first().copied().unwrap_or("?"),
+            args.first().copied().unwrap_or("name"),
+            args.first().copied().unwrap_or("name")
+        )));
+    }
+    let mut raw_arg = args[1].trim();
+    if let Some(inner) = raw_arg
+        .strip_prefix("image(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        raw_arg = inner.trim();
+    }
+    let path = strip_quotes(raw_arg).to_string();
+    if path.is_empty() {
+        return Err(IrError::Compile("image texture path cannot be empty".into()));
+    }
+
+    let mut crop: Option<[f32; 4]> = None;
+    let mut is_linear = false;
+    let mut max_size: Option<u32> = None;
+
+    for (k, v) in &opts {
+        match *k {
+            "crop" => {
+                let inner = v
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')');
+                let parts = split_top_level(inner, b',');
+                if parts.len() != 4 {
+                    return Err(IrError::Compile(format!(
+                        "image crop expects 4 normalized coordinates `(u0,v0,u1,v1)`, got '{v}'"
+                    )));
+                }
+                crop = Some([
+                    eval_num(parts[0].trim(), env)?,
+                    eval_num(parts[1].trim(), env)?,
+                    eval_num(parts[2].trim(), env)?,
+                    eval_num(parts[3].trim(), env)?,
+                ]);
+            }
+            "linear" => {
+                is_linear = parse_bool_flag(v, env)?;
+            }
+            "max_size" | "size" => {
+                max_size = Some(eval_num(v, env)?.round().clamp(32.0, 2048.0) as u32);
+            }
+            other => {
+                return Err(IrError::Compile(format!(
+                    "image texture: unknown option '{other}'"
+                )));
+            }
+        }
+    }
+    Ok((path, crop, is_linear, max_size))
+}
+
+fn file_meta_sig(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        IrError::Compile(format!("asset file '{}' not found or unreadable: {e}", path.display()))
+    })?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(format!("{}:{}", meta.len(), mtime))
+}
+
+fn load_envmap_file(path: &Path) -> Result<EnvMapHdr> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (width, height, rgb) = if ext == "hdr" || ext == "pic" {
+        let bytes = std::fs::read(path).map_err(|e| {
+            IrError::Compile(format!("failed reading HDR envmap '{}': {e}", path.display()))
+        })?;
+        decode_radiance_hdr(&bytes)?
+    } else {
+        let img = image::open(path)
+            .map_err(|e| IrError::Compile(format!("failed loading envmap '{}': {e}", path.display())))?
+            .to_rgb8();
+        let (w, h) = img.dimensions();
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in img.pixels() {
+            for &ch in &px.0 {
+                let s = ch as f32 / 255.0;
+                let lin = if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                };
+                rgb.push(lin);
+            }
+        }
+        (w, h, rgb)
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&width.to_le_bytes());
+    hasher.update(&height.to_le_bytes());
+    for f in rgb.iter().step_by(17) {
+        hasher.update(&f.to_bits().to_le_bytes());
+    }
+    let content_hash = hasher.finalize().to_hex().to_string();
+
+    Ok(EnvMapHdr {
+        width,
+        height,
+        rgb,
+        content_hash,
+    })
+}
+
+fn decode_radiance_hdr(data: &[u8]) -> Result<(u32, u32, Vec<f32>)> {
+    // Skip header lines until blank line
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let line_start = pos;
+        while pos < data.len() && data[pos] != b'\n' {
+            pos += 1;
+        }
+        let line_end = if pos > line_start && data[pos - 1] == b'\r' {
+            pos - 1
+        } else {
+            pos
+        };
+        if pos < data.len() {
+            pos += 1;
+        }
+        if line_end == line_start {
+            break;
+        }
+    }
+    // Read resolution line: e.g. `-Y 512 +X 1024`
+    let res_start = pos;
+    while pos < data.len() && data[pos] != b'\n' {
+        pos += 1;
+    }
+    let res_line = std::str::from_utf8(&data[res_start..pos])
+        .map_err(|_| IrError::Compile("invalid UTF-8 in Radiance HDR resolution line".into()))?
+        .trim();
+    if pos < data.len() {
+        pos += 1;
+    }
+    let toks: Vec<&str> = res_line.split_whitespace().collect();
+    if toks.len() < 4 {
+        return Err(IrError::Compile(format!(
+            "invalid Radiance HDR resolution line: '{res_line}'"
+        )));
+    }
+    let height: usize = toks[1]
+        .parse()
+        .map_err(|_| IrError::Compile(format!("invalid HDR height '{}'", toks[1])))?;
+    let width: usize = toks[3]
+        .parse()
+        .map_err(|_| IrError::Compile(format!("invalid HDR width '{}'", toks[3])))?;
+    if width == 0 || height == 0 || width > 8192 || height > 4096 {
+        return Err(IrError::Compile(format!(
+            "unsupported HDR dimensions {width}x{height}"
+        )));
+    }
+
+    let mut rgb = vec![0.0f32; width * height * 3];
+    let mut scanline = vec![0u8; width * 4];
+
+    for y in 0..height {
+        if pos + 4 > data.len() {
+            return Err(IrError::Compile("unexpected EOF in Radiance HDR scanline".into()));
+        }
+        let is_new_rle = data[pos] == 2
+            && data[pos + 1] == 2
+            && (data[pos + 2] & 0x80) == 0
+            && ((((data[pos + 2] as usize) << 8) | data[pos + 3] as usize) == width);
+
+        if is_new_rle {
+            pos += 4;
+            for ch in 0..4 {
+                let mut x = 0usize;
+                while x < width {
+                    if pos >= data.len() {
+                        return Err(IrError::Compile("unexpected EOF in HDR RLE channel".into()));
+                    }
+                    let code = data[pos];
+                    pos += 1;
+                    if code > 128 {
+                        let count = (code - 128) as usize;
+                        if pos >= data.len() || x + count > width {
+                            return Err(IrError::Compile("corrupt HDR RLE run".into()));
+                        }
+                        let val = data[pos];
+                        pos += 1;
+                        for k in 0..count {
+                            scanline[(x + k) * 4 + ch] = val;
+                        }
+                        x += count;
+                    } else {
+                        let count = code as usize;
+                        if count == 0 || pos + count > data.len() || x + count > width {
+                            return Err(IrError::Compile("corrupt HDR RLE literal".into()));
+                        }
+                        for k in 0..count {
+                            scanline[(x + k) * 4 + ch] = data[pos + k];
+                        }
+                        pos += count;
+                        x += count;
+                    }
+                }
+            }
+        } else {
+            let need = width * 4;
+            if pos + need > data.len() {
+                return Err(IrError::Compile("unexpected EOF in uncompressed HDR scanline".into()));
+            }
+            scanline.copy_from_slice(&data[pos..pos + need]);
+            pos += need;
+        }
+
+        let row_off = y * width * 3;
+        for x in 0..width {
+            let r = scanline[x * 4];
+            let g = scanline[x * 4 + 1];
+            let b = scanline[x * 4 + 2];
+            let e = scanline[x * 4 + 3];
+            let dst = row_off + x * 3;
+            if e == 0 {
+                rgb[dst] = 0.0;
+                rgb[dst + 1] = 0.0;
+                rgb[dst + 2] = 0.0;
+            } else {
+                let scale = 2.0f32.powi(e as i32 - 136);
+                rgb[dst] = r as f32 * scale;
+                rgb[dst + 1] = g as f32 * scale;
+                rgb[dst + 2] = b as f32 * scale;
+            }
+        }
+    }
+
+    Ok((width as u32, height as u32, rgb))
 }

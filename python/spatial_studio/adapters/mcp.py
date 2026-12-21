@@ -6,14 +6,28 @@ import json
 import sys
 from typing import Any
 
-from spatial_studio.tools import TOOL_SCHEMAS, StudioSession
+from spatial_studio.image_gen import ImageGenConfig
+from spatial_studio.tools import StudioSession
 
 
 class McpStudioServer:
-    """Minimal zero-dependency MCP JSON-RPC 2.0 server exposing the 5 Spatial Studio tools."""
+    """Minimal zero-dependency MCP JSON-RPC 2.0 server exposing the Spatial Studio tools."""
 
-    def __init__(self, session: StudioSession | None = None) -> None:
-        self.session = session or StudioSession()
+    def __init__(
+        self,
+        session: StudioSession | None = None,
+        *,
+        image_gen: ImageGenConfig | bool | None = None,
+    ) -> None:
+        self.session = session or StudioSession(image_gen=image_gen)
+
+    @property
+    def system_prompt(self) -> str:
+        return self.session.system_prompt
+
+    @property
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return self.session.tool_schemas
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         req_id = req.get("id")
@@ -38,7 +52,7 @@ class McpStudioServer:
                     "description": t["description"],
                     "inputSchema": t["parameters"],
                 }
-                for t in TOOL_SCHEMAS
+                for t in self.session.tool_schemas
             ]
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 

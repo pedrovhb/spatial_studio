@@ -8,9 +8,10 @@
   - `const <name> = <expr>` (or top-level `let <name> = <expr>`) — Shared global numeric or `#hex` color constant visible inside `tex`, `mat`, `def`, and `scene`.
   - `fn <name>(p1, p2, ...) = <expr>` — Pure reusable helper function evaluated in `def`/`scene`/`tex` and inlined into WGSL inside `mat`.
   - `tex <name> [size | WxH | W H | width=W height=H] { ... }` — 2D vector/procedural canvas texture rasterized deterministically in `[0, 1]` UV space (dimensions `16..=1024`).
-  - `mat <name> ...` — 1-line scalar PBR or multi-channel WGSL procedural shader block (with optional GPU vertex deformation).
+  - `image <name> "path" [crop=(u0,v0,u1,v1)] [linear=true|false] [max_size=N]` (or `tex <name> image("path") ...`) — External PNG/JPEG/RGBA image texture with optional normalized sub-rectangle crop, linear data flag (for normal/roughness/height maps bypassing sRGB decode), and content-addressed caching.
+  - `mat <name> ...` — 1-line scalar PBR or multi-channel WGSL procedural shader block (with optional tangent-space `normal_map`, `matcap(...)`, `alpha_cut`, and GPU vertex deformation).
   - `def <name> [param=default ...] { ... }` — Reusable parametric 3D assembly (supports controlled recursion up to depth 16 for L-systems, fractals, and organic branching).
-  - `scene <name> { ... }` — Full scene with lighting, sky, camera, timeline, and assemblies.
+  - `scene <name> { ... }` — Full scene with lighting, sky/HDRI IBL, camera, timeline, and assemblies.
 
 ---
 
@@ -25,7 +26,7 @@ fn ease_out(u) = 1 - (1 - clamp(u, 0, 1)) ** 3
 
 ---
 
-## 2. 2D Procedural Texture Canvas (`tex`)
+## 2. 2D Procedural Texture Canvas (`tex`) & External Images (`image`)
 
 Textures may be square (`tex dial_face 512 { ... }`) or rectangular (`tex banner 512x128 { ... }`, `tex banner 512 128 { ... }`, or `tex banner width=512 height=128 { ... }`). Horizontal coordinates scale with `width`, vertical coordinates scale with `height`, isotropic radii/stroke widths scale with `min(width, height)`, and vector typography preserves unstretched aspect ratio.
 
@@ -49,7 +50,22 @@ tex dial_face 512 {
 }
 ```
 
-Supported commands:
+### External Image Textures (`image`)
+Load external PNG/JPEG/RGBA assets relative to the `.studio` file (or configured `base_dir`):
+
+```studio
+image iron_tex     "assets/iron_filigree_rgba.png"
+image bronze_alb   "assets/bronze_pbr_2x2.png" crop=(0.0,0.0,0.5,0.5)
+image bronze_nrm   "assets/bronze_pbr_2x2.png" crop=(0.5,0.0,1.0,0.5) linear=true
+image bronze_rgh   "assets/bronze_pbr_2x2.png" crop=(0.0,0.5,0.5,1.0) linear=true
+image raku_matcap  "assets/matcap_raku.png"
+```
+
+- `crop=(u0,v0,u1,v1)` slices a normalized sub-rectangle from a sprite atlas or 2×2 PBR sheet.
+- `linear=true` marks non-color data maps (OpenGL tangent normal maps, roughness, height/depth) so the GPU shader skips sRGB-to-linear decoding.
+- `max_size=N` optionally caps maximum image resolution (`32..=2048`).
+
+Supported `tex` commands:
 - `clear #col [alpha=1]`
 - `grad #c0 #c1 [x y w h] [dir=v|h|d] [alpha=1]` — Linear gradient across canvas or sub-rectangle.
 - `rgrad #c0 #c1 [cx cy r] [alpha=1]` — Radial gradient from center `#c0` to edge `#c1` (defaults: `0.5 0.5 0.5`).
@@ -91,14 +107,28 @@ mat weathered_bronze {
   metal = clamp(0.88 - pat * grime * 0.55, 0.1, 0.95)
   bump = fbm(wx*18, wy*18, wz*18) * 0.4
 }
+
+mat carved_bronze_pbr {
+  color = sample(bronze_alb, u, v)
+  normal_map = sample(bronze_nrm, u, v)
+  normal_strength = 1.0
+  rough = clamp(sample(bronze_rgh, u, v).r, 0.08, 0.95)
+  metal = 0.88
+}
+
+mat raku_ceramic {
+  color = #000000
+  rough = 1.0
+  emit_color = matcap(raku_matcap, 0.47)
+}
 ```
 
-- **Surface Channels:** `color`, `rough`, `metal`, `emit` (accepts either scalar intensity multiplying `color`, or an explicit RGB/color expression such as `emit = #38d6ff * (0.5 + 0.5 * sin(t * 180))`), `emit_color` (explicit vec3/color emission), `alpha`, `coat`, `coat_rough`, `trans`, `ior` (clamped `1.0..=2.6`), `sss`, `bump`, `bump_scale`, `ao_mul`, `alpha_cut`.
+- **Surface Channels:** `color`, `rough`, `metal`, `emit` (accepts either scalar intensity multiplying `color`, or an explicit RGB/color expression such as `emit = #38d6ff * (0.5 + 0.5 * sin(t * 180))`), `emit_color` (explicit vec3/color emission), `alpha`, `alpha_cut` (alpha-test discard threshold `0..1`, evaluated in both main PBR and sun/local shadow passes with automatic backface normal flip for thin cards), `coat`, `coat_rough`, `trans`, `ior` (clamped `1.0..=2.6`), `sss`, `bump`, `bump_scale`, `normal_map` (OpenGL `+Y up` tangent-space normal vector sampled from a `linear=true` image), `normal_strength` (`0..=4.0`), `ao_mul`.
 - **GPU Vertex Deformation Channels:** `deform = vec3(dx, dy, dz)` and/or scalar components `deform_x`, `deform_y`, `deform_z` displace vertices in world space on the GPU with zero CPU remeshing, automatic tangent-plane normal recomputation, and matching deformed sun/local shadows (great for waving flags, breathing gills, swaying kelp, or water waves; texture `sample()` is disallowed inside vertex `deform`).
 - **Built-in Variables:** `x, y, z` (local), `wx, wy, wz` (world), `nx, ny, nz` (world normal), `u, v` (UV), `ao` (baked vertex AO), `curv` (baked vertex curvature), `t` (animation time in seconds), `pi`, `tau`.
 - **Field Swizzles:** `.x`, `.y`, `.z`, `.r`, `.g`, `.b`, `.dist`, `.edge`, `.cell` work on any `vec3` expression (e.g. `sample(tex, u, v).r`, `normalize(vec3(nx, ny, nz)).y`, `voronoi(wx, wy, wz).edge`).
 - **Built-in Functions:**
-  - Procedural / Texture: `noise(x,y,z)`, `fbm(x,y,z)`, `ridged(x,y,z)`, `voronoi(x,y,z)`, `voronoi_edge(x,y,z)`, `voronoi_cell(x,y,z)`, `brick(u,v,mortar)`, `weave(u,v)`, `sample(texName, u, v)`, `sample_alpha(texName, u, v)`
+  - Procedural / Texture: `noise(x,y,z)`, `fbm(x,y,z)`, `ridged(x,y,z)`, `voronoi(x,y,z)`, `voronoi_edge(x,y,z)`, `voronoi_cell(x,y,z)`, `brick(u,v,mortar)`, `weave(u,v)`, `sample(texName, u, v)` (wrapped UV RGB), `sample_alpha(texName, u, v)` (wrapped UV alpha), `sample_clamp(texName, u, v)` (edge-clamped RGB for decals/charts/cutouts without edge bleed), `sample_alpha_clamp(texName, u, v)` (edge-clamped alpha), `matcap(texName [, radius=0.47])` (camera view-space normal MatCap sphere lookup).
   - Color & Vector: `rgb(r,g,b)`, `vec3(x,y,z)`, `hsv(h,s,v)`, `luma(c)`, `dot(a,b)`, `cross(a,b)`, `normalize(v)`, `length(v)`, `ramp(t, c0, c1, ...)`
   - Math & Shaping: `mix`/`lerp(a,b,t)`, `remap(x,a,b,c,d)`, `step(edge,x)`, `smooth(lo,hi,x)`, `smoother(lo,hi,x)`, `clamp(x,lo,hi)`, `saturate(x)`, `choose(cond,a,b)`, `hypot(a,b)`, `hypot3(a,b,c)`, `mod(a,b)`, `sin/cos/tan` (degrees), `sind/cosd/tand` (explicit degrees), `sinr/cosr/tanr` (explicit radians), `atan2/sqrt/abs/pow/min/max/fract/floor/ceil/round/exp/ln/log/sign/rand` (plus `asin/acos/atan` on CPU).
 
@@ -106,7 +136,7 @@ mat weathered_bronze {
 
 ## 4. Geometry Primitives, Organic Modeling & Simulation
 
-### Hard-Surface & Parametric Primitives
+### Hard-Surface, Parametric & Image-Driven Primitives
 All geometry statements accept an optional `bounds=0` flag to exclude backdrop/sky/ocean geometry from auto-framing and `world.bounds`.
 - `box M x y z w h d [bevel=0.01 bevel_segs=3 rx= ry= rz= s= bounds=0]`
 - `cyl M x y z r h [top_r] [bevel=0.005 n=24]`
@@ -124,6 +154,8 @@ All geometry statements accept an optional `bounds=0` flag to exclude backdrop/s
 - `catenary M r ax ay az bx by bz sag [segs=20]`
 - `branch M height base_r [x y z] [depth=4 spread=36 seed=1]`
 - `decal M x y z w h [rx= ry= rz=]`
+- `relief_mesh M tex [x y z] w h depth [res=144] [circle=0|1] [base=0.018] [smooth=1]` — Watertight 3D bas-relief heightfield mesh displaced directly from grayscale texture luminance, with optional Shirley-Chiu circular medallion mapping (`circle=1`), backing plinth (`base`), and Laplacian smoothing passes (`smooth`).
+- `cutout_mesh M tex [x y z] w h thick [res=224] [bevel=0.55] [sculpt=0.35] [alpha_cut=0.5]` — Converts an RGBA silhouette/openwork texture (e.g. wrought-iron grilles, fretwork, carved brackets) into a true thick, watertight, smoothly contoured 3D mesh with real perpendicular side walls, rounded SDF edge bevels (`bevel`), and optional luminance relief sculpting (`sculpt`).
 
 ### Organic Sculpting, Subdivision & Booleans
 - **SDF Smooth CSG + Surface Nets (supports `let`, `for`, `if`/`else if`/`else` inside blocks):**
@@ -151,7 +183,20 @@ All geometry statements accept an optional `bounds=0` flag to exclude backdrop/s
 - `scatter target_prefix [count=32 min_dist=0.1 slope_max=45 align=normal|up smin=0.8 smax=1.2 seed=1 exclude=p1,p2 exclude_pad=0.05 avoid_occluded=1] { ... }` — Poisson-disk scattering on prior surfaces with optional path/glob AABB exclusion (`exclude=` + `exclude_pad=`), upward sky-visibility occlusion rejection (`avoid_occluded=1`), and automatic content-addressed caching across animated `time` frames.
 - `joint name px py pz ax ay az angle_expr [local=1] { ... }` — Hierarchical kinematic pivot driven by time `t`. Default (`local=0`) rotates world-authored children around `(px, py, pz)` (`T(p) * R * T(-p)`); `local=1` places local-origin children directly at `(px, py, pz)` and rotates them there (`T(p) * R`).
 - `timeline duration=6 fps=24 loop=1`
-- `sky #hex [ambient] [fog] [studio=1]`, `sun #hex strength dx dy dz`, `light #hex x y z radius [power] [shadow=1]`, `camera ex ey ez tx ty tz [fov]`.
+- **Sky, HDRI IBL & Lighting:**
+  - Shorthand: `sky #hex [ambient] [fog] [studio=1] [hdri="env.hdr" | envmap="env.hdr"] [env_exposure=1.0] [env_rot=0] [env_bg=1]`
+  - Block form (supports Radiance `.hdr` and LDR equirectangular environment maps with 7-mip CPU-prefiltered diffuse/specular IBL + optional skybox):
+    ```studio
+    sky {
+      color: #cfe0f2
+      ambient: 0.35
+      hdri: "assets/courtyard.hdr"   // alias: envmap
+      env_exposure: 1.0
+      env_rot: 35.0
+      env_bg: 1
+    }
+    ```
+  - `sun #hex strength dx dy dz`, `light #hex x y z radius [power] [shadow=1]`, `camera ex ey ez tx ty tz [fov]`.
 
 ---
 

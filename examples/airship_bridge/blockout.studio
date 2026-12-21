@@ -1,0 +1,444 @@
+// Stage 1 — Early Raw Greybox Blockout: 1930s Art Deco Airship Navigation Bridge
+// Interior 3/4 helm vantage: 5-bay faceted panoramic observation bay, central angled
+// navigation chart table, spoked helm wheel + binnacle compass, twin engine-order
+// telegraphs, riveted bulkheads with recessed circular chronometer/barometer/porthole
+// housings, Art Deco transom grille slot above helm, swivel navigator's stool, and
+// brass speaking tube horn. Strictly no lamps, plants, pavilions, or light rays.
+
+// ---- Raw Greybox Materials (Clean Matte Clay & Structural Tones) ----
+mat clay_wall      #9ea5ab rough=0.84
+mat clay_panel     #b4bbc0 rough=0.82
+mat clay_rib       #687179 rough=0.72
+mat clay_trim      #545c64 rough=0.66
+mat clay_deck      #7d8286 rough=0.82
+mat clay_deck_in   #63686d rough=0.78
+mat clay_ceil      #c4c8cb rough=0.88
+mat clay_wood      #8c7f73 rough=0.76
+mat clay_wood_dk   #6c6157 rough=0.74
+mat clay_metal     #aeb4b8 rough=0.44 metal=0.35
+mat clay_metal_dk  #72787e rough=0.48 metal=0.35
+mat clay_paper     #e6e3dc rough=0.90
+mat clay_leather   #655e58 rough=0.72
+mat clay_dial      #dedbd4 rough=0.65
+mat glass_pane     #c6e0f2 rough=0.08 trans=0.86 ior=1.45
+
+// ---- Reusable Bridge Architectural & Prop Modules ----
+
+// Spoked Art Deco Airship Helm Wheel + Fluted Pedestal
+def helm_station {
+  // Stepped Art Deco pedestal base
+  cyl clay_metal_dk 0 0.035 0 0.27 0.07 n=32
+  cyl clay_metal    0 0.095 0 0.21 0.06 n=32
+  // Tapered fluted central column
+  cyl clay_metal    0 0.56  0 0.125 0.88 0.088 n=24
+  for k 8 {
+    let ang = k * 45
+    at 0 0.56 0 ry=ang {
+      box clay_metal_dk 0.105 0 0 0.022 0.78 0.024 bevel=0.004
+    }
+  }
+  // Collar & steering gear head housing
+  cyl clay_metal_dk 0 1.03 0 0.115 0.07 n=24
+  at 0 1.15 0.01 rx=90 {
+    cyl clay_metal 0 0 0 0.105 0.24 n=28
+  }
+  cyl clay_metal_dk 0 1.15 -0.10 0.065 0.08 rx=90 n=24
+
+  // Spoked steering wheel mounted on aft (+Z) shaft face
+  at 0 1.15 0.17 {
+    // Center hub + brass cap
+    cyl clay_metal_dk 0 0 0 0.075 0.09 rx=90 n=28
+    ball clay_metal 0 0 0.055 0.045
+    // Outer double rim (ring lies in XZ by default, rotate rx=90 into XY)
+    at 0 0 0 rx=90 {
+      ring clay_wood    0 0 0 0.39 0.026 n=48
+      ring clay_metal   0 0 0 0.345 0.012 n=44
+      ring clay_metal   0 0 0 0.13 0.010 n=32
+    }
+    // 8 radial turned spokes with extending perimeter grip handles
+    for s 8 {
+      let ang = s * 45 + 22.5
+      at 0 0 0 rz=ang {
+        cyl clay_wood 0 0.24 0 0.014 0.36 0.012 n=14
+        cyl clay_wood_dk 0 0.455 0 0.017 0.11 0.012 n=14
+        ball clay_metal 0 0.515 0 0.016
+      }
+    }
+  }
+}
+
+// Binnacle Compass Housing (forward of helm wheel)
+def binnacle_compass {
+  // Stepped circular plinth & tapered Art Deco column
+  cyl clay_metal_dk 0 0.035 0 0.24 0.07 n=32
+  cyl clay_metal    0 0.10  0 0.18 0.07 n=32
+  cyl clay_metal    0 0.52  0 0.145 0.78 0.115 n=28
+  cyl clay_metal_dk 0 0.94  0 0.165 0.06 n=28
+  // Compass bowl & arched hood
+  cyl clay_metal    0 1.04  0 0.185 0.16 n=32
+  ball clay_metal   0 1.13  0 0.182 0.155 0.182 n=28
+  // Aft viewing visor aperture
+  at 0 1.11 0.14 rx=-28 {
+    cyl clay_metal_dk 0 0 0 0.095 0.09 n=24
+    disc clay_dial 0 0.048 0 0.078 h=0.008 n=24
+  }
+  // Twin side compensating Kelvin spheres on horizontal brackets
+  box clay_metal_dk 0 1.02 0 0.56 0.032 0.042 bevel=0.006
+  ball clay_metal -0.29 1.05 0 0.078 n=22
+  ball clay_metal  0.29 1.05 0 0.078 n=22
+}
+
+// Twin Pedestal Engine-Order Telegraph
+def engine_telegraph lever_a=28 lever_b=-22 {
+  // Flanged base + tapered Art Deco pedestal
+  cyl clay_metal_dk 0 0.03 0 0.21 0.06 n=28
+  cyl clay_metal    0 0.08 0 0.15 0.05 n=28
+  cyl clay_metal    0 0.54 0 0.085 0.88 0.062 n=24
+  cyl clay_metal_dk 0 1.00 0 0.095 0.05 n=24
+  // Circular dual-face brass dial head (faces +Z / -Z)
+  at 0 1.18 0 {
+    cyl clay_metal    0 0 0 0.175 0.11 rx=90 n=36
+    at 0 0 0.056 rx=90 {
+      ring clay_metal_dk 0 0 0 0.162 0.016 n=36
+      disc clay_dial 0 0 0 0.152 h=0.006 n=36
+    }
+    at 0 0 -0.056 rx=90 {
+      ring clay_metal_dk 0 0 0 0.162 0.016 n=36
+      disc clay_dial 0 0 0 0.152 h=0.006 n=36
+    }
+    // Port/starboard quadrant levers with turned T-grips
+    at 0 0 0.068 rz=lever_a {
+      box clay_metal_dk 0 0.14 0 0.022 0.29 0.016 bevel=0.004
+      cyl clay_wood_dk 0 0.285 0.02 0.016 0.075 rx=90 n=14
+    }
+    at 0 0 -0.068 rz=lever_b {
+      box clay_metal_dk 0 0.14 0 0.022 0.29 0.016 bevel=0.004
+      cyl clay_wood_dk 0 0.285 -0.02 0.016 0.075 rx=90 n=14
+    }
+  }
+}
+
+// Pedestal Brass Speaking Tube Horn (classic curved ship/airship voice pipe)
+def speaking_tube {
+  cyl clay_metal_dk 0 0.025 0 0.10 0.05 n=24
+  cyl clay_metal    0 0.48  0 0.026 0.90 n=16
+  // Curved S-bend voice pipe rising and curving toward the helmsman (+X, +Z)
+  tube clay_metal 0.020 0,0.90,0 0.01,1.10,0.02 0.08,1.22,0.08 0.20,1.24,0.16 0.28,1.22,0.22 n=16
+  // Brass mouthpiece collar & classic trumpet flare with whistle plug chain ring
+  at 0.28 1.22 0.22 ry=52 rx=96 {
+    lathe clay_metal 0.018,0.00 0.024,0.03 0.032,0.07 0.048,0.12 0.070,0.155 0.076,0.165 0.068,0.168 0.044,0.125 0.018,0.03 0.00,0.01 n=24
+  }
+}
+
+// Central Angled Navigation Chart Table with Drawers, Edge Lip & Drafting Tools
+def chart_table {
+  // Recessed Art Deco plinth base
+  box clay_wood_dk 0 0.045 0 1.28 0.09 0.76 bevel=0.008
+  // Main cabinet body
+  box clay_wood    0 0.47  0 1.34 0.76 0.80 bevel=0.010
+  // Side architectural pilasters
+  box clay_wood_dk -0.65 0.47 0 0.06 0.78 0.83 bevel=0.008
+  box clay_wood_dk  0.65 0.47 0 0.06 0.78 0.83 bevel=0.008
+  box clay_wood_dk  0.00 0.47 0.39 0.05 0.74 0.04 bevel=0.006
+
+  // Aft (+Z) flat map-storage drawer banks (left 4 shallow, right 3 deeper)
+  for d 4 {
+    let dy = 0.20 + d * 0.175
+    box clay_wood_dk -0.325 dy 0.405 0.56 0.145 0.024 bevel=0.005
+    box clay_metal   -0.325 dy 0.425 0.16 0.018 0.022 bevel=0.004
+  }
+  for d 3 {
+    let dy = 0.22 + d * 0.23
+    box clay_wood_dk  0.325 dy 0.405 0.56 0.195 0.024 bevel=0.005
+    box clay_metal    0.325 dy 0.425 0.16 0.018 0.022 bevel=0.004
+  }
+
+  // Forward (-Z) recessed decorative paneling
+  box clay_wood_dk -0.32 0.47 -0.402 0.54 0.60 0.018 bevel=0.005
+  box clay_wood_dk  0.32 0.47 -0.402 0.54 0.60 0.018 bevel=0.005
+
+  // Angled drafting top assembly (sloped 6.5 deg down toward navigator at +Z)
+  at 0 0.89 0 rx=6.5 {
+    // Wedge riser block bridging horizontal cabinet to tilted top
+    box clay_wood_dk 0 -0.042 -0.02 1.36 0.065 0.82 bevel=0.006
+    // Main tabletop slab
+    box clay_wood 0 0.0 0 1.44 0.045 0.90 bevel=0.008
+    // Raised chart-retaining edge lips around perimeter
+    box clay_wood_dk  0.00 0.032  0.435 1.44 0.032 0.032 bevel=0.005
+    box clay_wood_dk  0.00 0.032 -0.435 1.44 0.032 0.032 bevel=0.005
+    box clay_wood_dk -0.705 0.032 0.00  0.032 0.032 0.84 bevel=0.005
+    box clay_wood_dk  0.705 0.032 0.00  0.032 0.032 0.84 bevel=0.005
+    // Brass corner brackets
+    for sx -1, 1 {
+      for sz -1, 1 {
+        box clay_metal sx*0.705 0.036 sz*0.435 0.055 0.040 0.055 bevel=0.004
+      }
+    }
+
+    // Large navigation chart sheet lying flat on angled tabletop
+    box clay_paper 0.0 0.026 0.0 1.18 0.005 0.72
+    // Corner brass chart weights
+    cyl clay_metal -0.53 0.042 -0.30 0.028 0.026 n=18
+    cyl clay_metal  0.53 0.042 -0.30 0.028 0.026 n=18
+    cyl clay_metal -0.53 0.042  0.30 0.028 0.026 n=18
+
+    // Drafting parallel ruler silhouette on chart
+    at 0.24 0.034 0.14 ry=22 {
+      box clay_metal_dk 0 0 -0.032 0.38 0.008 0.036 bevel=0.002
+      box clay_metal_dk 0 0  0.032 0.38 0.008 0.036 bevel=0.002
+      rod clay_metal -0.10 0.008 -0.032 -0.05 0.008 0.032 0.004
+      rod clay_metal  0.08 0.008 -0.032  0.13 0.008 0.032 0.004
+    }
+    // Brass drafting dividers / compass silhouette
+    at -0.28 0.035 -0.06 ry=-32 {
+      cyl clay_metal 0 0 -0.11 0.014 0.016 n=14
+      rod clay_metal 0 0 -0.11 -0.065 0 0.10 0.006 0.002
+      rod clay_metal 0 0 -0.11  0.065 0 0.10 0.006 0.002
+    }
+    // Brass protractor / azimuth disc
+    disc clay_metal 0.34 0.031 -0.14 0.085 inner_r=0.045 h=0.005 n=32
+  }
+}
+
+// Leather-Topped Swivel Navigator's Stool
+def navigator_stool {
+  // 4 splayed tubular legs with foot pads
+  for k 4 {
+    let ang = k * 90 + 45
+    at 0 0 0 ry=ang {
+      tube clay_metal_dk 0.015 0.24,0.015,0 0.19,0.22,0 0.11,0.44,0 0.04,0.52,0 n=12
+      cyl clay_metal 0.245 0.012 0 0.024 0.024 n=14
+    }
+  }
+  // Circular footring
+  ring clay_metal 0 0.22 0 0.195 0.012 n=36
+  // Central threaded swivel spindle & seat spider
+  cyl clay_metal_dk 0 0.38 0 0.032 0.42 n=18
+  cyl clay_metal    0 0.56 0 0.055 0.06 n=20
+  // Circular seat pan & plump leather cushion
+  cyl clay_wood_dk  0 0.605 0 0.215 0.035 bevel=0.006 n=36
+  cyl clay_leather  0 0.655 0 0.212 0.078 bevel=0.026 n=36
+}
+
+// Recessed Bulkhead Circular Instrument Housing (Chronometer / Barometer)
+def bulkhead_instrument r=0.20 depth=0.065 {
+  // Mounted on local YZ plane facing +X (rotate rz=-90 so cyl +Y points +X)
+  at 0 0 0 rz=-90 {
+    cyl clay_metal_dk 0 0.0 0 r+0.034 depth n=36
+    ring clay_metal   0 depth*0.52 0 r+0.014 0.024 n=36
+    disc clay_dial    0 depth*0.48 0 r-0.012 h=0.010 n=36
+    // Crisp clock/barometer needle hands standing proud of dial face
+    cyl clay_metal_dk 0 depth*0.56 0 0.016 0.014 n=14
+    at 0 depth*0.58 0 ry=35 {
+      box clay_trim r*0.28 0 0 r*0.60 0.008 0.014
+    }
+    at 0 depth*0.60 0 ry=-68 {
+      box clay_trim r*0.36 0 0 r*0.76 0.008 0.010
+    }
+    // 6 perimeter bezel mounting bolts
+    for b 6 {
+      let a = b * 60
+      cyl clay_metal_dk cos(a)*(r+0.018) depth*0.58 sin(a)*(r+0.018) 0.010 0.014 n=10
+    }
+  }
+}
+
+// Recessed Circular Bulkhead Porthole Frame
+def bulkhead_porthole r=0.26 {
+  at 0 0 0 rz=-90 {
+    cyl clay_rib   0 0.0  0 r+0.06 0.14 n=36
+    ring clay_metal 0 0.072 0 r+0.015 0.034 n=36
+    disc glass_pane 0 0.02 0 r-0.01 h=0.010 n=32
+    // Dog-bolt latches around porthole ring
+    for b 8 {
+      let a = b * 45 + 22.5
+      cyl clay_metal_dk cos(a)*(r+0.022) 0.088 sin(a)*(r+0.022) 0.014 0.024 n=12
+    }
+  }
+}
+
+// Faceted Observation Window Bay Segment (Lower coaming + sill)
+def window_bay_lower x0=0 z0=0 x1=0 z1=0 {
+  let mx = (x0 + x1) * 0.5
+  let mz = (z0 + z1) * 0.5
+  let dx = x1 - x0
+  let dz = z1 - z0
+  let seg_len = hypot(dx, dz) + 0.06
+  let yaw = atan2(-dz, dx)
+  at mx 0 mz ry=yaw {
+    // Lower coaming wall panel (y = 0..0.92)
+    box clay_wall  0 0.46 0 seg_len 0.92 0.16 bevel=0.008
+    // Inner recessed wainscot panel detail
+    box clay_panel 0 0.46 0.078 seg_len*0.82 0.66 0.024 bevel=0.006
+    // Baseboard kick strip
+    box clay_trim  0 0.055 0.085 seg_len 0.11 0.04 bevel=0.005
+    // Projecting beveled sill ledge (y = 0.93)
+    box clay_rib   0 0.935 0.06 seg_len+0.04 0.075 0.28 bevel=0.010
+  }
+}
+
+// Complete Airship Navigation Bridge Architecture & Furnishing
+def airship_bridge_blockout {
+  // ---- Deck Floor with Geometric Art Deco Inlay Borders ----
+  box clay_deck    0 -0.08  0.40 6.2 0.16 6.8
+  box clay_deck_in 0  0.002 -0.45 4.4 0.008 4.2 bevel=0.003
+  box clay_deck    0  0.006 -0.45 4.0 0.008 3.8 bevel=0.003
+  // Centerline deck runner leading from aft to helm
+  box clay_trim    0  0.009 -0.90 0.24 0.006 2.8
+
+  // ---- Aft & Side Riveted Bulkhead Walls (x = +-2.75, z = -0.35..+3.55) ----
+  box clay_wall -2.83 1.65 1.60 0.18 3.30 4.05
+  box clay_wall  2.83 1.65 1.60 0.18 3.30 4.05
+  box clay_wall  0.00 1.65 3.62 5.80 3.30 0.20
+
+  // Side Bulkhead Paneling, Dado Rails & Structural Ribs (Port & Starboard)
+  for side -1, 1 {
+    let bx = side * 2.72
+    let in_x = side * 2.66
+    box clay_trim bx 0.06 1.60 0.06 0.12 3.95 bevel=0.006
+    box clay_rib  bx 0.93 1.60 0.12 0.08 3.95 bevel=0.008
+    box clay_rib  bx 2.54 1.60 0.12 0.09 3.95 bevel=0.008
+    box clay_rib  bx 3.20 1.60 0.18 0.14 3.95 bevel=0.010
+
+    for rz -0.35, 0.55, 1.45, 2.35, 3.25 {
+      box clay_rib in_x 1.62 rz 0.16 3.24 0.14 bevel=0.010
+    }
+    for pz 0.10, 1.00, 1.90, 2.80 {
+      box clay_panel bx 0.48 pz 0.04 0.72 0.74 bevel=0.006
+      box clay_panel bx 1.74 pz 0.04 1.44 0.74 bevel=0.006
+      box clay_panel bx 2.86 pz 0.04 0.50 0.74 bevel=0.006
+    }
+  }
+
+  // ---- Port Bulkhead Recessed Instruments & Porthole (Clearly Visible on Left Wall) ----
+  // Chronometer (upper) + Aneroid Barometer (lower) in bay z=0.10
+  at -2.72 2.02 0.10 { bulkhead_instrument r=0.22 depth=0.07 }
+  at -2.72 1.40 0.10 { bulkhead_instrument r=0.17 depth=0.065 }
+  // Recessed Porthole housing in bay z=1.00 (visible on far-left wall)
+  at -2.74 1.80 1.00 { bulkhead_porthole r=0.26 }
+  // Starboard wall mirrored instruments
+  at 2.72 2.02 0.10 ry=180 { bulkhead_instrument r=0.22 depth=0.07 }
+  at 2.72 1.40 0.10 ry=180 { bulkhead_instrument r=0.17 depth=0.065 }
+
+  // ---- 5-Bay Faceted Panoramic Forward Observation Bay ----
+  window_bay_lower x0=-2.75 z0=-0.35 x1=-2.28 z1=-1.68
+  window_bay_lower x0=-2.28 z0=-1.68 x1=-1.12 z1=-2.68
+  window_bay_lower x0=-1.12 z0=-2.68 x1=1.12  z1=-2.68
+  window_bay_lower x0=1.12  z0=-2.68 x1=2.28  z1=-1.68
+  window_bay_lower x0=2.28  z0=-1.68 x1=2.75  z1=-0.35
+
+  // 6 Main Outward-Canted Structural Observation Ribs (Sill -> Transom -> Ceiling)
+  beam clay_rib -2.75 0.92 -0.35 -2.90 2.54 -0.38 0.14 0.16
+  beam clay_rib -2.90 2.54 -0.38 -2.75 3.22 -0.35 0.14 0.16
+
+  beam clay_rib -2.28 0.92 -1.68 -2.46 2.54 -1.80 0.14 0.16
+  beam clay_rib -2.46 2.54 -1.80 -2.28 3.22 -1.68 0.14 0.16
+
+  beam clay_rib -1.12 0.92 -2.68 -1.18 2.54 -2.88 0.15 0.17
+  beam clay_rib -1.18 2.54 -2.88 -1.12 3.22 -2.68 0.15 0.17
+
+  beam clay_rib  1.12 0.92 -2.68  1.18 2.54 -2.88 0.15 0.17
+  beam clay_rib  1.18 2.54 -2.88  1.12 3.22 -2.68 0.15 0.17
+
+  beam clay_rib  2.28 0.92 -1.68  2.46 2.54 -1.80 0.14 0.16
+  beam clay_rib  2.46 2.54 -1.80  2.28 3.22 -1.68 0.14 0.16
+
+  beam clay_rib  2.75 0.92 -0.35  2.90 2.54 -0.38 0.14 0.16
+  beam clay_rib  2.90 2.54 -0.38  2.75 3.22 -0.35 0.14 0.16
+
+  // Slender intermediate canted window mullions bisecting each bay
+  beam clay_trim -2.515 0.94 -1.015 -2.68 2.54 -1.09 0.055 0.065
+  beam clay_trim -1.700 0.94 -2.180 -1.82 2.54 -2.34 0.055 0.065
+  beam clay_trim -0.560 0.94 -2.680 -0.59 2.54 -2.88 0.048 0.060
+  beam clay_trim  0.560 0.94 -2.680  0.59 2.54 -2.88 0.048 0.060
+  beam clay_trim  1.700 0.94 -2.180  1.82 2.54 -2.34 0.055 0.065
+  beam clay_trim  2.515 0.94 -1.015  2.68 2.54 -1.09 0.055 0.065
+
+  // Horizontal Transom Rails (y = 2.54) & Ceiling Eave Header Beams (y = 3.22)
+  beam clay_rib -2.90 2.54 -0.38 -2.46 2.54 -1.80 0.10 0.13
+  beam clay_rib -2.46 2.54 -1.80 -1.18 2.54 -2.88 0.10 0.13
+  beam clay_rib -1.18 2.54 -2.88  1.18 2.54 -2.88 0.11 0.14
+  beam clay_rib  1.18 2.54 -2.88  2.46 2.54 -1.80 0.10 0.13
+  beam clay_rib  2.46 2.54 -1.80  2.90 2.54 -0.38 0.10 0.13
+
+  beam clay_rib -2.75 3.22 -0.35 -2.28 3.22 -1.68 0.14 0.16
+  beam clay_rib -2.28 3.22 -1.68 -1.12 3.22 -2.68 0.14 0.16
+  beam clay_rib -1.12 3.22 -2.68  1.12 3.22 -2.68 0.15 0.17
+  beam clay_rib  1.12 3.22 -2.68  2.28 3.22 -1.68 0.14 0.16
+  beam clay_rib  2.28 3.22 -1.68  2.75 3.22 -0.35 0.14 0.16
+
+  // ---- Decorative Art Deco Transom Panel Slot Above the Helm (Center Prow) ----
+  box clay_trim  0.00 2.57 -2.74 2.18 0.06 0.14 bevel=0.008
+  box clay_trim  0.00 3.16 -2.74 2.18 0.06 0.14 bevel=0.008
+  box clay_trim -1.06 2.86 -2.74 0.07 0.62 0.14 bevel=0.008
+  box clay_trim  1.06 2.86 -2.74 0.07 0.62 0.14 bevel=0.008
+  // Greybox Art Deco sunburst/chevron placeholder ribs inside the transom slot
+  for k 7 {
+    let ang = -60 + k * 20
+    at 0.0 2.60 -2.74 rz=ang {
+      box clay_metal 0 0.26 0 0.028 0.52 0.045 bevel=0.004
+    }
+  }
+  box clay_metal -0.74 2.86 -2.74 0.42 0.032 0.045 bevel=0.004
+  box clay_metal  0.74 2.86 -2.74 0.42 0.032 0.045 bevel=0.004
+  box clay_metal  0.00 2.86 -2.74 2.04 0.026 0.040 bevel=0.004
+
+  // Side transom bay horizontal louver bar (Bays 2 & 4)
+  beam clay_trim -2.37 2.88 -1.74 -1.15 2.88 -2.78 0.045 0.055
+  beam clay_trim  1.15 2.88 -2.78  2.37 2.88 -1.74 0.045 0.055
+
+  // ---- Tapered Faceted Art Deco Ceiling Vault (Strictly Inside 5-Bay Prow Footprint) ----
+  // Exact 5-bay polygon roof slab extruded vertically from y=3.26..3.44 (zero overhang past prow!)
+  at 0 3.36 0 rx=90 {
+    extrude clay_ceil 0.18 -2.78,3.62 -2.78,-0.35 -2.30,-1.68 -1.14,-2.70 1.14,-2.70 2.30,-1.68 2.78,-0.35 2.78,3.62
+  }
+  // Transverse stepped Art Deco overhead ribs (clipped to cabin width at each z)
+  for cz -0.35, 0.55, 1.45, 2.35 {
+    box clay_rib  0 3.27 cz 5.44 0.14 0.14 bevel=0.010
+    box clay_trim 0 3.19 cz 2.24 0.05 0.17 bevel=0.008
+  }
+  // Forward prow radial ceiling ribs converging cleanly from eave corners to central beam
+  beam clay_rib -2.28 3.24 -1.68  2.28 3.24 -1.68 0.14 0.14
+  beam clay_rib -1.12 3.24 -2.68 -1.00 3.26 -0.35 0.13 0.14
+  beam clay_rib  1.12 3.24 -2.68  1.00 3.26 -0.35 0.13 0.14
+  // Longitudinal ceiling spine ribs over aft cabin
+  box clay_rib -1.00 3.27 1.60 0.13 0.14 3.95 bevel=0.010
+  box clay_rib  1.00 3.27 1.60 0.13 0.14 3.95 bevel=0.010
+
+  // ---- Interior Furnishings & Navigation Instruments ----
+  // Center-Forward Helm Wheel + Pedestal
+  at 0.0 0.0 -1.48 { helm_station }
+
+  // Forward Binnacle Compass Housing
+  at 0.0 0.0 -2.10 { binnacle_compass }
+
+  // Twin Pedestal Engine-Order Telegraphs flanking the helm
+  at -0.94 0.0 -1.56 ry=18 { engine_telegraph lever_a=32 lever_b=-18 }
+  at  0.94 0.0 -1.56 ry=-18 { engine_telegraph lever_a=-24 lever_b=36 }
+
+  // Pedestal Brass Speaking Tube Horn (port-forward flank, curved toward helm)
+  at -1.58 0.0 -0.92 { speaking_tube }
+
+  // Central Angled Navigation Chart Table (mid-foreground right-of-center)
+  at 0.24 0.0 0.36 ry=-5 { chart_table }
+
+  // Leather-Topped Swivel Navigator's Stool (port side of chart table)
+  at -0.78 0.0 0.56 ry=15 { navigator_stool }
+}
+
+scene airship_blockout {
+  // Open clear blue high-altitude sky outside panoramic observation bay
+  sky #74aee0 0.56 0.003
+  // Crisp directional sunlight pouring through forward-port observation windows
+  sun #fff3de 3.2 -0.36 0.38 -0.85
+  // Soft cool daylight bounce from panoramic forward glazing (no lamp fixtures)
+  light #cfe4f8 0.0 2.0 -1.8 6.5 1.8
+  light #e8edf2 0.8 2.2  1.4 5.5 0.85
+
+  // Interior 3/4 helm vantage: captures left riveted bulkhead + chronometer/barometer/porthole,
+  // central chart table + stool in foreground, spoked helm + twin telegraphs + binnacle
+  // in midground, panoramic observation windows + Art Deco transom above.
+  camera 1.98 1.84 2.46 -0.38 1.24 -1.40 55
+
+  airship_bridge_blockout
+}

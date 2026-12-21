@@ -26,6 +26,58 @@ pub struct Texture2d {
     pub height: u32,
     pub size: u32, // max(width, height) for backwards compatibility
     pub rgba: Vec<u8>, // width * height * 4, unpremultiplied straight RGBA8
+    pub is_linear: bool, // true for normal/roughness/height maps (skip sRGB->linear decode)
+}
+
+/// Load an external PNG/JPEG image into a `Texture2d`, with optional normalized UV crop `[u0, v0, u1, v1]`
+/// (where `(0,0)` is top-left and `(1,1)` is bottom-right), `is_linear` flag, and optional max dimension resize.
+pub fn load_image_texture(
+    name: String,
+    path: &std::path::Path,
+    crop: Option<[f32; 4]>,
+    is_linear: bool,
+    max_size: Option<u32>,
+) -> Result<Texture2d, Canvas2dError> {
+    let dyn_img = image::open(path).map_err(|e| {
+        Canvas2dError::Invalid(format!("failed to load image '{}': {e}", path.display()))
+    })?;
+    let mut rgba_img = dyn_img.to_rgba8();
+    if let Some([u0, v0, u1, v1]) = crop {
+        let (iw, ih) = rgba_img.dimensions();
+        let x0 = (u0.clamp(0.0, 1.0) * iw as f32).round() as u32;
+        let y0 = (v0.clamp(0.0, 1.0) * ih as f32).round() as u32;
+        let x1 = (u1.clamp(0.0, 1.0) * iw as f32).round() as u32;
+        let y1 = (v1.clamp(0.0, 1.0) * ih as f32).round() as u32;
+        let cw = x1.saturating_sub(x0).max(1).min(iw.saturating_sub(x0).max(1));
+        let ch = y1.saturating_sub(y0).max(1).min(ih.saturating_sub(y0).max(1));
+        let x0 = x0.min(iw.saturating_sub(1));
+        let y0 = y0.min(ih.saturating_sub(1));
+        rgba_img = image::imageops::crop_imm(&rgba_img, x0, y0, cw, ch).to_image();
+    }
+    let cap = max_size.unwrap_or(1024).clamp(16, 1024);
+    let (mut width, mut height) = rgba_img.dimensions();
+    if width > cap || height > cap {
+        let scale = (cap as f32 / width.max(height) as f32).min(1.0);
+        let nw = ((width as f32 * scale).round() as u32).clamp(16, cap);
+        let nh = ((height as f32 * scale).round() as u32).clamp(16, cap);
+        let filter = if is_linear {
+            image::imageops::FilterType::Triangle
+        } else {
+            image::imageops::FilterType::CatmullRom
+        };
+        rgba_img = image::imageops::resize(&rgba_img, nw, nh, filter);
+        width = nw;
+        height = nh;
+    }
+    let size = width.max(height);
+    Ok(Texture2d {
+        name,
+        width,
+        height,
+        size,
+        rgba: rgba_img.into_raw(),
+        is_linear,
+    })
 }
 
 fn parse_color_rgba(s: &str) -> Result<Color, Canvas2dError> {
@@ -162,6 +214,7 @@ pub fn render_texture_with_ctx(
         height,
         size,
         rgba,
+        is_linear: false,
     })
 }
 

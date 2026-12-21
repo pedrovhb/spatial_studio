@@ -47,6 +47,10 @@ pub struct MaterialIr {
     pub sss: f32,
     pub bump_scale: f32,
     pub alpha_cut: f32,
+    #[serde(default = "default_normal_strength")]
+    pub normal_strength: f32,
+    #[serde(default)]
+    pub has_alpha_cut: bool,
     /// Optional static emissive RGB color (when `emit` or `emit_color` uses a color/vec3 expression).
     pub emit_color: Option<[f32; 3]>,
     /// Optional texture index if the material primarily references a 2D canvas texture (for glTF export / path tracer).
@@ -56,6 +60,10 @@ pub struct MaterialIr {
     /// Compiled WGSL vertex deformation statements evaluated inside `evalDeform(id, ...)`. Empty => rigid.
     pub deform_wgsl_body: String,
     pub content_hash: String,
+}
+
+fn default_normal_strength() -> f32 {
+    1.0
 }
 
 impl MaterialIr {
@@ -75,6 +83,8 @@ impl MaterialIr {
             sss: 0.0,
             bump_scale: 0.0,
             alpha_cut: 0.0,
+            normal_strength: 1.0,
+            has_alpha_cut: false,
             emit_color: None,
             primary_tex: None,
             wgsl_body: String::new(),
@@ -108,7 +118,16 @@ pub struct LightIr {
     pub cast_shadow: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// Equirectangular linear-HDR environment map (`width * height * 3` f32 RGB).
+#[derive(Debug, Clone)]
+pub struct EnvMapHdr {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<f32>,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkyIr {
     pub color: [f32; 3],
     pub ambient: f32,
@@ -117,6 +136,22 @@ pub struct SkyIr {
     pub sun_strength: f32,
     pub sun_dir: [f32; 3],
     pub studio_ibl: bool,
+    #[serde(default)]
+    pub envmap_path: Option<String>,
+    #[serde(default = "default_one")]
+    pub env_exposure: f32,
+    #[serde(default)]
+    pub env_rot: f32,
+    #[serde(default = "default_true")]
+    pub env_bg: bool,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for SkyIr {
@@ -129,6 +164,10 @@ impl Default for SkyIr {
             sun_strength: 2.8,
             sun_dir: Vec3::new(-0.45, 0.78, 0.43).normalize().to_array(),
             studio_ibl: false,
+            envmap_path: None,
+            env_exposure: 1.0,
+            env_rot: 0.0,
+            env_bg: true,
         }
     }
 }
@@ -157,6 +196,7 @@ pub struct CompiledWorld {
     pub meshes: Vec<Arc<Mesh>>,
     pub materials: Vec<MaterialIr>,
     pub textures: Vec<Arc<Texture2d>>,
+    pub envmap: Option<Arc<EnvMapHdr>>,
     pub instances: Vec<InstanceIr>,
     pub lights: Vec<LightIr>,
     pub camera: Option<CameraSpec>,

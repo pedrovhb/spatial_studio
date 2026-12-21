@@ -29,8 +29,8 @@ pub struct WgslEmitCtx {
 impl WgslEmitCtx {
     pub fn builtin_scalar_vars() -> HashSet<&'static str> {
         [
-            "x", "y", "z", "wx", "wy", "wz", "nx", "ny", "nz", "u", "v", "ao", "curv", "t", "pi",
-            "tau",
+            "x", "y", "z", "wx", "wy", "wz", "nx", "ny", "nz", "vnx", "vny", "vnz", "u", "v", "ao",
+            "curv", "t", "pi", "tau",
         ]
         .into_iter()
         .collect()
@@ -105,6 +105,9 @@ pub fn emit_wgsl_expr(
                 "nx" => return Ok(("in_normal.x".into(), WgslType::F32)),
                 "ny" => return Ok(("in_normal.y".into(), WgslType::F32)),
                 "nz" => return Ok(("in_normal.z".into(), WgslType::F32)),
+                "vnx" => return Ok(("dot(in_normal, frame.camRight.xyz)".into(), WgslType::F32)),
+                "vny" => return Ok(("dot(in_normal, frame.camUp.xyz)".into(), WgslType::F32)),
+                "vnz" => return Ok(("dot(in_normal, normalize(frame.eye.xyz - in_world))".into(), WgslType::F32)),
                 "u" => return Ok(("in_uv.x".into(), WgslType::F32)),
                 "v" => return Ok(("in_uv.y".into(), WgslType::F32)),
                 "ao" => return Ok(("in_ao".into(), WgslType::F32)),
@@ -387,6 +390,66 @@ fn emit_wgsl_call(
             Ok((
                 format!("sampleTex({layer}u,vec2f({u},{v})).a"),
                 WgslType::F32,
+            ))
+        }
+        "sample_clamp" if args.len() == 3 => {
+            let tex_name = match &args[0] {
+                Expr::Ident(id) => id,
+                _ => {
+                    return Err(ShaderExprError::TypeMismatch(
+                        "sample_clamp(texName, u, v) expects texture identifier".into(),
+                    ))
+                }
+            };
+            let &layer = ctx.textures.get(tex_name).ok_or_else(|| {
+                ShaderExprError::UnknownVar(format!("texture '{tex_name}'"))
+            })?;
+            let u = expect_f32(&args[1], ctx)?;
+            let v = expect_f32(&args[2], ctx)?;
+            Ok((
+                format!("sampleTexClamp({layer}u,vec2f({u},{v})).rgb"),
+                WgslType::Vec3,
+            ))
+        }
+        "sample_alpha_clamp" if args.len() == 3 => {
+            let tex_name = match &args[0] {
+                Expr::Ident(id) => id,
+                _ => {
+                    return Err(ShaderExprError::TypeMismatch(
+                        "sample_alpha_clamp(texName, u, v) expects texture identifier".into(),
+                    ))
+                }
+            };
+            let &layer = ctx.textures.get(tex_name).ok_or_else(|| {
+                ShaderExprError::UnknownVar(format!("texture '{tex_name}'"))
+            })?;
+            let u = expect_f32(&args[1], ctx)?;
+            let v = expect_f32(&args[2], ctx)?;
+            Ok((
+                format!("sampleTexClamp({layer}u,vec2f({u},{v})).a"),
+                WgslType::F32,
+            ))
+        }
+        "matcap" if args.len() == 1 || args.len() == 2 => {
+            let tex_name = match &args[0] {
+                Expr::Ident(id) => id,
+                _ => {
+                    return Err(ShaderExprError::TypeMismatch(
+                        "matcap(texName [, radius]) expects texture identifier".into(),
+                    ))
+                }
+            };
+            let &layer = ctx.textures.get(tex_name).ok_or_else(|| {
+                ShaderExprError::UnknownVar(format!("texture '{tex_name}'"))
+            })?;
+            let rad = if args.len() == 2 {
+                expect_f32(&args[1], ctx)?
+            } else {
+                "0.47".to_string()
+            };
+            Ok((
+                format!("sampleMatcap({layer}u,in_normal,{rad})"),
+                WgslType::Vec3,
             ))
         }
         "choose" if args.len() == 3 => {

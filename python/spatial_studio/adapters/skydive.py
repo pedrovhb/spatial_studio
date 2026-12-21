@@ -16,7 +16,8 @@ from typing import Any
 
 import numpy as np
 
-from spatial_studio.tools import SYSTEM_PROMPT, TOOL_SCHEMAS, StudioSession, ToolResult
+from spatial_studio.image_gen import ImageGenConfig
+from spatial_studio.tools import StudioSession, ToolResult
 
 
 @dataclass
@@ -29,19 +30,25 @@ class TimedFrame:
 class SkydiveStudioAdapter:
     """Bridges a StudioSession to a Skydive WebRTC video stream + tool handler."""
 
-    def __init__(self, session: StudioSession | None = None, width: int = 768, height: int = 768) -> None:
-        self.session = session or StudioSession(width=width, height=height)
+    def __init__(
+        self,
+        session: StudioSession | None = None,
+        width: int = 768,
+        height: int = 768,
+        image_gen: ImageGenConfig | bool | None = None,
+    ) -> None:
+        self.session = session or StudioSession(width=width, height=height, image_gen=image_gen)
         self.frame_history: list[TimedFrame] = []
         self._queue: asyncio.Queue[TimedFrame] = asyncio.Queue(maxsize=64)
         self._t0 = time.monotonic()
 
     @property
     def system_prompt(self) -> str:
-        return SYSTEM_PROMPT
+        return self.session.system_prompt
 
     @property
     def tool_schemas(self) -> list[dict[str, Any]]:
-        return TOOL_SCHEMAS
+        return self.session.tool_schemas
 
     def _emit_rgb(self, raw_rgb: bytes, w: int, h: int, pts_s: float | None = None, label: str = "") -> TimedFrame:
         arr = np.frombuffer(raw_rgb, dtype=np.uint8).reshape((h, w, 3)).copy()

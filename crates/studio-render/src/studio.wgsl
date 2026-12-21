@@ -14,16 +14,21 @@ struct MaterialUniform {
     baseRough: vec4f,      // rgb = base color, w = rough
     metalEmitAlphaCoat: vec4f, // x = metal, y = emit, z = alpha, w = coat
     coatTransIorSss: vec4f,    // x = coat_rough, y = trans, z = ior, w = sss
-    bumpCutTexPad: vec4f,      // x = bump_scale, y = alpha_cut, z = has_wgsl, w = unused
+    bumpCutTexPad: vec4f,      // x = bump_scale, y = alpha_cut, z = normal_strength, w = has_alpha_cut
 }
 
 struct Frame {
     camera: mat4x4f,
+    invCamera: mat4x4f,
     sunShadow: mat4x4f,
     eye: vec4f,            // xyz = eye, w = studio_ibl (1.0 or 0.0)
+    camRight: vec4f,       // xyz = camera right basis (world), w = 0
+    camUp: vec4f,          // xyz = camera up basis (world), w = 0
     sunDirStrength: vec4f, // xyz = dir toward sun, w = strength
     sunColorAmbient: vec4f,// rgb = sun color, w = ambient
     skyFog: vec4f,         // rgb = sky color, w = fog density
+    envMeta: vec4f,        // x = has_envmap (1/0), y = env_exposure, z = env_rot_rad, w = env_bg (1/0)
+    texLinearMask: vec4u,  // 128-bit mask: bit i == 1 -> texture layer i is linear (skip sRGB decode)
     cutLights: vec4f,      // xyz = max cut planes, w = num_lights
     cutMin: vec4f,         // xyz = min cut planes, w = unused
     lens: vec4f,           // x = near, y = far, z = ortho_span, w = persp_tan_half_fov
@@ -40,6 +45,8 @@ struct Frame {
 @group(0) @binding(6) var texSampler: sampler;
 @group(0) @binding(7) var hdrTex: texture_2d<f32>;
 @group(0) @binding(8) var depthTex: texture_depth_multisampled_2d;
+@group(0) @binding(9) var envTex: texture_2d<f32>;
+@group(0) @binding(10) var envSampler: sampler;
 
 // ---- Math & Procedural Noise Library ----
 fn sind(x: f32) -> f32 { return sin(radians(x)); }
@@ -65,6 +72,10 @@ fn sanitize3(c: vec3f) -> vec3f {
 fn linearToSrgb(c: vec3f) -> vec3f {
     let cl = clamp(sanitize3(c), vec3f(0.0), vec3f(1.0));
     return select(vec3f(0.0), pow(max(vec3f(1e-6), cl), vec3f(1.0 / 2.2)), cl > vec3f(1e-6));
+}
+fn srgbToLinear(c: vec3f) -> vec3f {
+    let cl = clamp(c, vec3f(0.0), vec3f(1.0));
+    return select(pow((cl + vec3f(0.055)) / 1.055, vec3f(2.4)), cl / 12.92, cl <= vec3f(0.04045));
 }
 fn hsvToLinearRgb(h: f32, s: f32, v: f32) -> vec3f {
     let k = vec3f(1.0, 2.0 / 3.0, 1.0 / 3.0);
@@ -157,8 +168,36 @@ fn weaveMask(u: f32, v: f32) -> f32 {
     return mix(warp, weft, parity);
 }
 
+fn isTexLinear(layer: u32) -> bool {
+    let word = layer >> 5u;
+    let bit = 1u << (layer & 31u);
+    if (word == 0u) { return (frame.texLinearMask.x & bit) != 0u; }
+    if (word == 1u) { return (frame.texLinearMask.y & bit) != 0u; }
+    if (word == 2u) { return (frame.texLinearMask.z & bit) != 0u; }
+    if (word == 3u) { return (frame.texLinearMask.w & bit) != 0u; }
+    return false;
+}
+
 fn sampleTex(layer: u32, uv: vec2f) -> vec4f {
-    return textureSampleLevel(texArray, texSampler, fract(uv), i32(layer), 0.0);
+    let raw = textureSampleLevel(texArray, texSampler, fract(uv), i32(layer), 0.0);
+    if (isTexLinear(layer)) { return raw; }
+    return vec4f(srgbToLinear(raw.rgb), raw.a);
+}
+
+fn sampleTexClamp(layer: u32, uv: vec2f) -> vec4f {
+    let raw = textureSampleLevel(texArray, texSampler, clamp(uv, vec2f(0.001), vec2f(0.999)), i32(layer), 0.0);
+    if (isTexLinear(layer)) { return raw; }
+    return vec4f(srgbToLinear(raw.rgb), raw.a);
+}
+
+fn sampleMatcap(layer: u32, world_n: vec3f, rad: f32) -> vec3f {
+    let vx = dot(world_n, frame.camRight.xyz);
+    let vy = dot(world_n, frame.camUp.xyz);
+    let xy = vec2f(vx, vy);
+    let r = length(xy);
+    let clamped = select(xy, xy * (0.98 / max(r, 1e-5)), r > 0.98);
+    let uv = vec2f(0.5 + clamped.x * rad, 0.5 - clamped.y * rad);
+    return sampleTexClamp(layer, uv).rgb;
 }
 
 struct PbrEval {
@@ -178,6 +217,9 @@ struct PbrEval {
     bump_scale: f32,
     ao_mul: f32,
     alpha_cut: f32,
+    normal_map: vec3f,
+    has_normal_map: f32,
+    normal_strength: f32,
 }
 
 fn evalMaterial(
@@ -206,7 +248,10 @@ fn evalMaterial(
         0.0,
         m.bumpCutTexPad.x,
         in_ao,
-        m.bumpCutTexPad.y
+        m.bumpCutTexPad.y,
+        vec3f(0.5, 0.5, 1.0),
+        0.0,
+        m.bumpCutTexPad.z
     );
     switch mat_id {
         // MATERIAL_CASES
@@ -262,6 +307,11 @@ fn instNormal(v: VertexIn) -> vec3f {
 struct ShadowOut {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
+    @location(1) local: vec3f,
+    @location(2) normal: vec3f,
+    @location(3) uv: vec2f,
+    @location(4) aoCurv: vec2f,
+    @location(5) @interpolate(flat) matId: u32,
 }
 
 @vertex fn castSunShadow(v: VertexIn) -> ShadowOut {
@@ -269,14 +319,18 @@ struct ShadowOut {
     let n = instNormal(v);
     let d0 = evalDeform(v.matMeta.x, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
     w += d0.xyz;
-    return ShadowOut(frame.sunShadow * vec4f(w, 1.0), w);
+    return ShadowOut(frame.sunShadow * vec4f(w, 1.0), w, v.pos, n, v.uv, v.aoCurv, v.matMeta.x);
 }
 
 @fragment fn clipShadow(i: ShadowOut) {
     if (any(i.world > frame.cutLights.xyz) || any(i.world < frame.cutMin.xyz)) { discard; }
+    if (materials[i.matId].bumpCutTexPad.w > 0.5) {
+        let pbr = evalMaterial(i.matId, i.local, i.world, normalize(i.normal), i.uv, i.aoCurv.x, i.aoCurv.y);
+        if (pbr.alpha_cut > 0.0 && pbr.alpha < pbr.alpha_cut) { discard; }
+    }
 }
 
-// Dual-paraboloid local point light shadow pass (slot passed via frame.timeParams.w in shadow pass or uniform)
+// Dual-paraboloid local point light shadow pass
 struct LocalShadowUniform {
     lightPos: vec4f, // xyz = pos, w = far
     hemiSign: vec4f, // x = +1 or -1 hemisphere
@@ -286,6 +340,12 @@ struct LocalShadowUniform {
 struct LocalShadowOut {
     @builtin(position) clip: vec4f,
     @location(0) clipZ: f32,
+    @location(1) world: vec3f,
+    @location(2) local: vec3f,
+    @location(3) normal: vec3f,
+    @location(4) uv: vec2f,
+    @location(5) aoCurv: vec2f,
+    @location(6) @interpolate(flat) matId: u32,
 }
 
 @vertex fn castLocalShadow(v: VertexIn) -> LocalShadowOut {
@@ -301,11 +361,15 @@ struct LocalShadowOut {
     let px = (dir.x * localShadow.hemiSign.x) / denom;
     let py = dir.y / denom;
     let depth = clamp(dist / max(localShadow.lightPos.w, 0.01), 0.0, 1.0);
-    return LocalShadowOut(vec4f(px, py, depth, 1.0), hemi);
+    return LocalShadowOut(vec4f(px, py, depth, 1.0), hemi, w, v.pos, n, v.uv, v.aoCurv, v.matMeta.x);
 }
 
 @fragment fn clipLocalShadow(i: LocalShadowOut) {
     if (i.clipZ < -0.15) { discard; }
+    if (materials[i.matId].bumpCutTexPad.w > 0.5) {
+        let pbr = evalMaterial(i.matId, i.local, i.world, normalize(i.normal), i.uv, i.aoCurv.x, i.aoCurv.y);
+        if (pbr.alpha_cut > 0.0 && pbr.alpha < pbr.alpha_cut) { discard; }
+    }
 }
 
 // ---- Main PBR Pass ----
@@ -392,9 +456,22 @@ fn localLightVisibility(light: Light, p: vec3f, n: vec3f) -> f32 {
     return textureSampleCompareLevel(localShadowAtlas, shadowSampler, atlas_uv, cmp_depth);
 }
 
-// Procedural Nishita-inspired atmospheric / studio softbox IBL environment
+fn dirToEquirectUv(dir: vec3f) -> vec2f {
+    let d = normalize(dir);
+    let phi = atan2(d.x, -d.z) + frame.envMeta.z;
+    let u = fract(phi / 6.2831853 + 0.5);
+    let v = clamp(acos(clamp(d.y, -1.0, 1.0)) / 3.14159265, 0.002, 0.998);
+    return vec2f(u, v);
+}
+
+// Equirectangular HDRI (7-mip prefiltered) OR procedural Nishita/Studio IBL environment
 fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
     let d = normalize(dir);
+    if (frame.envMeta.x > 0.5) {
+        let uv = dirToEquirectUv(d);
+        let lod = clamp(rough * rough * 5.2 + rough * 0.8, 0.0, 6.0);
+        return textureSampleLevel(envTex, envSampler, uv, lod).rgb * frame.envMeta.y;
+    }
     let up = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
     if (frame.eye.w > 0.5) {
         // High-contrast 3-softbox studio dome for crisp hero-asset reflections
@@ -461,6 +538,29 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
     let pbr = evalMaterial(i.matId, i.local, i.world, n, i.uv, i.aoCurv.x, i.aoCurv.y);
     if (pbr.alpha_cut > 0.0 && pbr.alpha < pbr.alpha_cut) { discard; }
 
+    // Screen-space UV Jacobian tangent-space normal mapping (OpenGL tangent convention: +X right, +Y up, +Z out)
+    if (pbr.has_normal_map > 0.5 && pbr.normal_strength > 1e-4) {
+        let dp1 = dpdx(i.world);
+        let dp2 = dpdy(i.world);
+        let duv1 = dpdx(i.uv);
+        let duv2 = dpdy(i.uv);
+        let det_uv = duv1.x * duv2.y - duv1.y * duv2.x;
+        if (abs(det_uv) > 1e-10) {
+            let inv_det = 1.0 / det_uv;
+            let t_raw = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+            let b_raw = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+            let t_perp = t_raw - n * dot(n, t_raw);
+            let b_perp = b_raw - n * dot(n, b_raw);
+            if (length(t_perp) > 1e-6 && length(b_perp) > 1e-6) {
+                let T = normalize(t_perp);
+                let B = normalize(b_perp);
+                var map_n = pbr.normal_map * 2.0 - vec3f(1.0);
+                map_n = normalize(vec3f(map_n.xy * pbr.normal_strength, max(0.05, map_n.z)));
+                n = normalize(T * map_n.x - B * map_n.y + n * map_n.z);
+            }
+        }
+    }
+
     // Screen-space derivative bump mapping
     if (abs(pbr.bump_scale) > 1e-6) {
         let dx = dpdx(i.world);
@@ -516,7 +616,7 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
         return vec4f(sanitize3(mix(pocheRgb, frame.skyFog.rgb, fog)), 1.0);
     }
 
-    // Full Multi-Channel PBR + Procedural IBL + Sun & Local Shadows
+    // Full Multi-Channel PBR + HDRI/Procedural IBL + Sun & Local Shadows
     let refl = reflect(-v, n);
     let envDiff = sampleEnvIBL(n, 0.95);
     let envSpec = sampleEnvIBL(refl, pbr.rough);
@@ -566,6 +666,28 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
     // Exponential distance fog
     let fog = 1.0 - exp(-frame.skyFog.w * distance(frame.eye.xyz, i.world));
     return vec4f(sanitize3(mix(rgb, frame.skyFog.rgb, fog)), outAlpha);
+}
+
+// ---- Equirectangular HDRI Skybox Pass ----
+struct SkyOut {
+    @builtin(position) clip: vec4f,
+    @location(0) ndc: vec2f,
+}
+
+@vertex fn vsSky(@builtin(vertex_index) id: u32) -> SkyOut {
+    let xy = vec2f(f32((id << 1u) & 2u), f32(id & 2u)) * 2.0 - 1.0;
+    return SkyOut(vec4f(xy, 0.99999, 1.0), xy);
+}
+
+@fragment fn fsSky(i: SkyOut) -> @location(0) vec4f {
+    let mode = i32(round(frame.timeParams.y));
+    if (mode != 0 || frame.envMeta.x < 0.5 || frame.envMeta.w < 0.5) { discard; }
+    let p_near = frame.invCamera * vec4f(i.ndc, 0.0, 1.0);
+    let p_far = frame.invCamera * vec4f(i.ndc, 1.0, 1.0);
+    let dir = normalize(p_far.xyz / p_far.w - p_near.xyz / p_near.w);
+    let uv = dirToEquirectUv(dir);
+    let col = textureSampleLevel(envTex, envSampler, uv, 0.35).rgb * frame.envMeta.y;
+    return vec4f(sanitize3(col), 1.0);
 }
 
 // ---- Post-Processing: GTAO + Bloom + AgX Filmic Tone Mapping ----

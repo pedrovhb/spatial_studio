@@ -150,6 +150,16 @@ fn load_project(path: &PathBuf, screen_override: Option<String>) -> Result<(Proj
     Ok((project, screen))
 }
 
+fn make_compiler(source: &PathBuf) -> SceneCompiler {
+    let mut compiler = SceneCompiler::new();
+    if let Some(parent) = source.parent() {
+        if !parent.as_os_str().is_empty() {
+            compiler.base_dir = Some(parent.to_path_buf());
+        }
+    }
+    compiler
+}
+
 fn resolve_view(
     world: &studio_ir::CompiledWorld,
     az: Option<f32>,
@@ -196,7 +206,7 @@ fn main() -> Result<()> {
             let (project, scr) = load_project(&source, screen)?;
             let rmode = RenderMode::from_name(&mode)
                 .ok_or_else(|| anyhow::anyhow!("unknown render mode '{mode}'"))?;
-            let mut compiler = SceneCompiler::new();
+            let mut compiler = make_compiler(&source);
             let world = compiler.compile(&project, &scr, time)?;
             let mut renderer = WgpuRenderer::new(width, height)?;
             let view = resolve_view(&world, az, el, ortho);
@@ -233,7 +243,7 @@ fn main() -> Result<()> {
             let (project, scr) = load_project(&source, screen)?;
             let rmode = RenderMode::from_name(&mode)
                 .ok_or_else(|| anyhow::anyhow!("unknown render mode '{mode}'"))?;
-            let mut compiler = SceneCompiler::new();
+            let mut compiler = make_compiler(&source);
             let world = compiler.compile(&project, &scr, time)?;
             let mut renderer = WgpuRenderer::new(size, size)?;
             let (img, gpu_ms) = renderer.render_sheet(&world, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), rmode)?;
@@ -265,7 +275,7 @@ fn main() -> Result<()> {
             time,
         } => {
             let (project, scr) = load_project(&source, screen)?;
-            let mut compiler = SceneCompiler::new();
+            let mut compiler = make_compiler(&source);
             let world = compiler.compile(&project, &scr, time)?;
             let space = world.build_space();
             let renderer = WgpuRenderer::new(64, 64)?;
@@ -303,7 +313,7 @@ fn main() -> Result<()> {
             let (project, scr) = load_project(&source, screen)?;
             let rmode = RenderMode::from_name(&mode)
                 .ok_or_else(|| anyhow::anyhow!("unknown render mode '{mode}'"))?;
-            let mut compiler = SceneCompiler::new();
+            let mut compiler = make_compiler(&source);
             let world = compiler.compile(&project, &scr, 0.0)?;
             let mut renderer = WgpuRenderer::new(size, size)?;
             std::fs::create_dir_all(&out_dir)?;
@@ -336,7 +346,7 @@ fn main() -> Result<()> {
             let (project, scr) = load_project(&source, screen)?;
             let rmode = RenderMode::from_name(&mode)
                 .ok_or_else(|| anyhow::anyhow!("unknown render mode '{mode}'"))?;
-            let mut compiler = SceneCompiler::new();
+            let mut compiler = make_compiler(&source);
             let first = compiler.compile(&project, &scr, t0)?;
             let end_t = t1.unwrap_or(first.timeline.duration);
             let mut renderer = WgpuRenderer::new(size, size)?;
@@ -369,7 +379,7 @@ fn main() -> Result<()> {
             format,
         } => {
             let (project, scr) = load_project(&source, screen)?;
-            let mut compiler = SceneCompiler::new();
+            let mut compiler = make_compiler(&source);
             let world = compiler.compile(&project, &scr, time)?;
             let fmt = format.unwrap_or_else(|| {
                 out.extension()
@@ -405,7 +415,7 @@ fn main() -> Result<()> {
             time,
         } => {
             let (project, scr) = load_project(&source, screen)?;
-            let mut compiler = SceneCompiler::new();
+            let mut compiler = make_compiler(&source);
             let world = compiler.compile(&project, &scr, time)?;
             let space = world.build_space();
             println!("{}", space.measure(&path)?);
@@ -416,7 +426,7 @@ fn main() -> Result<()> {
             size,
         } => {
             let (project, scr) = load_project(&source, screen)?;
-            let mut compiler = SceneCompiler::new();
+            let mut compiler = make_compiler(&source);
             let cold = compiler.compile(&project, &scr, 0.0)?;
             let warm_same = compiler.compile(&project, &scr, 0.0)?;
             let warm_t = compiler.compile(&project, &scr, 1.25)?;

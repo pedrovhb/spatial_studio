@@ -1212,6 +1212,7 @@ dependencies = [
 name = "studio-canvas2d"
 version = "0.1.0"
 dependencies = [
+ "image",
  "serde",
  "studio-lang",
  "thiserror 2.0.21",
@@ -1268,6 +1269,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "glam",
+ "image",
  "rayon",
  "serde",
  "studio-canvas2d",

@@ -60,7 +60,11 @@ impl Project {
     }
 
     fn normalize_kind(op: &str) -> &str {
-        if op == "let" { "const" } else { op }
+        match op {
+            "let" => "const",
+            "image" => "tex",
+            other => other,
+        }
     }
 
     fn upsert(&mut self, entry: TopLevel) -> Result<()> {
@@ -79,7 +83,7 @@ impl Project {
             self.order.push(entry.name.clone());
         }
         self.sources.insert(entry.name.clone(), entry.source);
-        if matches!(entry.kind.as_str(), "tex" | "mat" | "def" | "scene") {
+        if matches!(entry.kind.as_str(), "tex" | "image" | "mat" | "def" | "scene") {
             self.screen = entry.name;
         }
         self.inspection.clear();

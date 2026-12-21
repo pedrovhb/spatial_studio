@@ -380,7 +380,7 @@ pub fn parse_program(src: &str) -> Result<Vec<TopLevel>> {
                 };
                 ("scene".to_string(), sname)
             }
-            "mat" | "def" | "tex" => {
+            "mat" | "def" | "tex" | "image" => {
                 let name = stmt.words.first().cloned().ok_or_else(|| LangError::Syntax {
                     line: stmt.span.line,
                     message: format!("'{}' requires a name", stmt.op),
@@ -388,7 +388,7 @@ pub fn parse_program(src: &str) -> Result<Vec<TopLevel>> {
                 if !is_ident(&name)
                     || matches!(
                         name.as_str(),
-                        "scene" | "mat" | "def" | "tex" | "const" | "let" | "fn"
+                        "scene" | "mat" | "def" | "tex" | "image" | "const" | "let" | "fn"
                     )
                 {
                     return Err(LangError::Syntax {

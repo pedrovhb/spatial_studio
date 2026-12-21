@@ -1,0 +1,87 @@
+// Proof A: Oblique Grazing-Angle A/B — Paper-Thin Alpha Card vs True Thick Beveled 3D cutout_mesh
+image iron_tex "assets/iron_filigree_rgba.png"
+
+mat warm_stone {
+  let g = fbm(wx * 5, wy * 5, wz * 5) * 0.08
+  let grain = fbm(wx * 18, wy * 18, wz * 18) * 0.03
+  color = #d8ccb8 * (0.80 + ao * 0.20 + g + grain)
+  rough = 0.80
+}
+
+mat dark_plinth {
+  let g = fbm(wx * 6, wy * 6, wz * 6) * 0.06
+  color = #6e6459 * (0.78 + ao * 0.22 + g)
+  rough = 0.72
+}
+
+// Left bay: paper-thin alpha-cutout card (identical forged patina shader, normalized box UVs)
+mat iron_card_mat {
+  let uu = u / 1.34
+  let vv = 1.0 - v / 1.34
+  let c = sample_clamp(iron_tex, uu, vv)
+  let a = sample_alpha_clamp(iron_tex, uu, vv)
+  let lum = c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
+  let bronze_tint = mix(#2c251e, #987346, smooth(0.06, 0.40, lum))
+  alpha = a
+  alpha_cut = 0.48
+  color = mix(c * 1.12, bronze_tint, 0.24) * (0.78 + ao * 0.22)
+  rough = clamp(0.40 - lum * 0.26, 0.20, 0.54)
+  metal = 0.86
+}
+
+// Right bay: true thick beveled 3D forged-iron cutout_mesh (no alpha_cut needed — real 3D geometry!)
+mat iron_3d_mat {
+  let c = sample_clamp(iron_tex, u, v)
+  let lum = c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
+  // Subtle forged patina + warm bronze sheen on raised ridges & extruded side walls
+  let bronze_tint = mix(#2c251e, #987346, smooth(0.06, 0.40, lum))
+  color = mix(c * 1.12, bronze_tint, 0.24) * (0.78 + ao * 0.22)
+  rough = clamp(0.40 - lum * 0.26, 0.20, 0.54)
+  metal = 0.86
+}
+
+def gallery_balustrade {
+  // Extended warm gallery floor & backdrop wall (no frame edge cutoffs) to catch crisp filigree shadows
+  box warm_stone 0 -0.05 0.5 16.0 0.10 10.0
+  box warm_stone 0 2.00 -1.08 16.0 4.2 0.16
+
+  // Stone balcony curb & three beveled piers separating the two bays
+  box dark_plinth 0 0.10 0 3.32 0.20 0.28 bevel=0.015
+  box warm_stone -1.52 0.61 0 0.20 1.02 0.26 bevel=0.016
+  box warm_stone  0.00 0.61 0 0.20 1.02 0.26 bevel=0.016
+  box warm_stone  1.52 0.61 0 0.20 1.02 0.26 bevel=0.016
+
+  // Pier caps
+  box warm_stone -1.52 1.155 0 0.26 0.07 0.32 bevel=0.012
+  box warm_stone  0.00 1.155 0 0.26 0.07 0.32 bevel=0.012
+  box warm_stone  1.52 1.155 0 0.26 0.07 0.32 bevel=0.012
+
+  // LEFT BAY: Paper-thin alpha-cutout card (thickness = 0.002)
+  box iron_card_mat -0.76 0.605 0 1.34 1.34 0.002
+
+  // RIGHT BAY: True thick beveled 3D forged-iron cutout_mesh (thickness = 0.062)
+  cutout_mesh iron_3d_mat iron_tex 0.76 0.605 0 1.34 1.34 0.062 res=260 bevel=0.68 sculpt=0.45 alpha_cut=0.48
+}
+
+// Primary oblique 3/4 view framing all three piers and comparing Left (thin card) vs Right (thick 3D beveled cutout_mesh)
+scene iron_ab {
+  sky {
+    color: #cfe0f2
+    ambient: 0.36
+  }
+  // Low warm raking sunlight from front-right for dramatic 3D bevel highlights, side-wall contrast & cast shadows
+  sun #ffe2b4 4.2 0.74 0.34 0.58
+  camera 2.15 0.90 2.28 0.04 0.56 -0.02 38
+  gallery_balustrade
+}
+
+// Grazing macro closeup focused on the thick beveled 3D cutout_mesh bars, floral crest, and smooth perpendicular side walls
+scene iron_edge_closeup {
+  sky {
+    color: #cfe0f2
+    ambient: 0.36
+  }
+  sun #ffe2b4 4.2 0.74 0.34 0.58
+  camera 1.46 0.78 0.56 0.75 0.68 0.00 35
+  gallery_balustrade
+}

@@ -153,6 +153,14 @@ impl StudioEngine {
         }
     }
 
+    pub fn set_base_dir(&mut self, dir: &str) {
+        if dir.is_empty() {
+            self.compiler.base_dir = None;
+        } else {
+            self.compiler.base_dir = Some(std::path::PathBuf::from(dir));
+        }
+    }
+
     pub fn build<'py>(&mut self, py: Python<'py>, code: &str) -> PyResult<Bound<'py, PyDict>> {
         let prev = self.project.clone();
         let touched = self

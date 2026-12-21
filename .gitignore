@@ -1,5 +1,6 @@
 /target
 /artifacts
+/renders/
 __pycache__/
 *.pyc
 *.egg-info/

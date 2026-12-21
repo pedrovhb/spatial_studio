@@ -8,6 +8,15 @@ from pathlib import Path
 from typing import Any
 
 from spatial_studio._core import StudioEngine
+from spatial_studio.image_gen import (
+    IMAGE_GEN_WORKFLOW_GUIDE,
+    IMAGINE_TOOL_SCHEMA,
+    ImageAssetResult,
+    ImageGenClient,
+    ImageGenConfig,
+    _sanitize_name,
+    coerce_image_gen_config,
+)
 from spatial_studio.replay import ReplayLog, ToolCallRecord
 
 SYSTEM_PROMPT = """\
@@ -275,13 +284,43 @@ class ToolResult:
 
 
 class StudioSession:
-    """High-level stateful session implementing the 5-tool agent surface with replay logging."""
+    """High-level stateful session implementing the 5-tool agent surface (+ strictly opt-in `imagine`)."""
 
-    def __init__(self, width: int = 768, height: int = 768, bake_ao_rays: int = 12) -> None:
+    def __init__(
+        self,
+        width: int = 768,
+        height: int = 768,
+        bake_ao_rays: int = 12,
+        image_gen: ImageGenConfig | bool | None = None,
+        workdir: str | Path | None = None,
+    ) -> None:
         self.engine = StudioEngine(width=width, height=height, bake_ao_rays=bake_ao_rays)
         self.width = width
         self.height = height
         self.replay = ReplayLog()
+        self.image_gen: ImageGenConfig = coerce_image_gen_config(image_gen)
+        self.workdir: Path | None = Path(workdir) if workdir is not None else None
+        self._image_client: ImageGenClient | None = None
+        if self.workdir is not None:
+            self.engine.set_base_dir(str(self.workdir))
+
+    @property
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        if self.image_gen.enabled:
+            return [*TOOL_SCHEMAS, IMAGINE_TOOL_SCHEMA]
+        return list(TOOL_SCHEMAS)
+
+    @property
+    def system_prompt(self) -> str:
+        if self.image_gen.enabled:
+            return f"{SYSTEM_PROMPT}\n{IMAGE_GEN_WORKFLOW_GUIDE}"
+        return SYSTEM_PROMPT
+
+    @property
+    def image_client(self) -> ImageGenClient:
+        if self._image_client is None:
+            self._image_client = ImageGenClient(self.image_gen, workdir=self.workdir)
+        return self._image_client
 
     def dispatch(self, tool_name: str, args: dict[str, Any]) -> ToolResult:
         if tool_name == "build":
@@ -294,7 +333,131 @@ class StudioSession:
             return self.view(**args)
         if tool_name == "query":
             return self.query(**args)
+        if tool_name == "imagine":
+            if not self.image_gen.enabled:
+                return ToolResult(
+                    ok=False,
+                    text=(
+                        "Tool 'imagine' is disabled by default. Opt in via "
+                        "ImageGenConfig(enabled=True), SPATIAL_STUDIO_IMAGE_GEN=1, or `--enable-image-gen`."
+                    ),
+                )
+            return self.imagine(**args)
         return ToolResult(ok=False, text=f"Unknown tool '{tool_name}'.")
+
+    def imagine(
+        self,
+        mode: str = "generate",
+        prompt: str = "",
+        name: str = "",
+        size: str | None = None,
+        transparent: bool = False,
+        source_view: str | None = None,
+        postprocess: str = "none",
+    ) -> ToolResult:
+        """Strictly opt-in image generation / blockout-paintover tool."""
+        if not self.image_gen.enabled:
+            raise RuntimeError(
+                "Image generation is disabled by default. Opt in via "
+                "ImageGenConfig(enabled=True), SPATIAL_STUDIO_IMAGE_GEN=1, or `--enable-image-gen`."
+            )
+
+        mode_l = mode.strip().lower()
+        if mode_l not in ("generate", "edit"):
+            return ToolResult(ok=False, text=f"imagine error: mode must be 'generate' or 'edit', got '{mode}'")
+        if not prompt.strip():
+            return ToolResult(ok=False, text="imagine error: prompt cannot be empty")
+        if not name.strip():
+            return ToolResult(ok=False, text="imagine error: name cannot be empty")
+
+        try:
+            client = self.image_client
+            if self.workdir is None:
+                self.engine.set_base_dir(str(client.asset_dir))
+
+            asset: ImageAssetResult
+            if mode_l == "generate":
+                eff_size = size or "1024x1024"
+                asset = client.generate(
+                    prompt=prompt,
+                    name=name,
+                    size=eff_size,
+                    transparent=transparent,
+                    postprocess=postprocess,
+                )
+            else:
+                eff_size = size or "1536x1024"
+                src_spec = source_view or "current"
+                if src_spec in ("current", "clay", "lit"):
+                    prev_mode: str | None = None
+                    if src_spec in ("clay", "lit"):
+                        cam = self.engine.camera_state()
+                        prev_mode = str(cam.get("mode", "lit"))
+                        if prev_mode != src_spec:
+                            self.engine.set_view(mode=src_spec)
+                    try:
+                        raw_png, _ = self.engine.render_png()
+                    finally:
+                        if prev_mode is not None and prev_mode != src_spec:
+                            self.engine.set_view(mode=prev_mode)
+                    safe = _sanitize_name(name)
+                    src_path = client.asset_dir / f"_source_{safe}.png"
+                    src_path.write_bytes(bytes(raw_png))
+                else:
+                    cand = Path(src_spec)
+                    if not cand.is_file() and self.workdir is not None and (self.workdir / src_spec).is_file():
+                        cand = self.workdir / src_spec
+                    elif not cand.is_file() and (client.asset_dir / src_spec).is_file():
+                        cand = client.asset_dir / src_spec
+                    src_path = cand
+
+                asset = client.edit(
+                    prompt=prompt,
+                    name=name,
+                    source_image_path=src_path,
+                    size=eff_size,
+                    transparent=transparent,
+                    postprocess=postprocess,
+                )
+
+            call_args = {
+                k: v
+                for k, v in {
+                    "mode": mode_l,
+                    "prompt": prompt,
+                    "name": name,
+                    "size": size,
+                    "transparent": transparent if transparent else None,
+                    "source_view": source_view,
+                    "postprocess": postprocess if postprocess != "none" else None,
+                }.items()
+                if v is not None
+            }
+            self.replay.record(ToolCallRecord(tool="imagine", args=call_args))
+
+            file_lines = "\n".join(f"  - {k}: {v}" for k, v in asset.files.items())
+            text = (
+                f"Imagined ({asset.mode}, {asset.width}x{asset.height}, {asset.postprocess}) "
+                f"with {asset.model} in {asset.elapsed_s:.2f}s:\n"
+                f"{file_lines}\n"
+                f"DSL:\n{asset.dsl_snippet}"
+            )
+            stats: dict[str, Any] = {
+                "name": asset.name,
+                "mode": asset.mode,
+                "path": asset.path,
+                "files": dict(asset.files),
+                "width": asset.width,
+                "height": asset.height,
+                "postprocess": asset.postprocess,
+                "model": asset.model,
+                "elapsed_s": asset.elapsed_s,
+                "dsl_snippet": asset.dsl_snippet,
+                **asset.metadata,
+            }
+            return ToolResult(ok=True, text=text, stats=stats, png=asset.png)
+        except Exception as exc:
+            return ToolResult(ok=False, text=f"imagine error: {exc}")
 
     def build(self, code: str, render: bool = True) -> ToolResult:
         try:
