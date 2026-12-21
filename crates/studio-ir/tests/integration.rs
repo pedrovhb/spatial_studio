@@ -298,7 +298,7 @@ scene tier1_scene {
     assert!(crystal.wgsl_body.contains("luma3("));
     assert!(crystal.wgsl_body.contains("dot("));
     assert!(crystal.wgsl_body.contains("cross("));
-    assert!(crystal.wgsl_body.contains("normalize("));
+    assert!(crystal.wgsl_body.contains("safeNorm3("));
     assert!(crystal.wgsl_body.contains("length("));
     assert!(crystal.wgsl_body.contains("clamp("));
 }
@@ -756,6 +756,898 @@ scene tier4_scene {
     );
 }
 
+#[test]
+fn test_spatial_verifier_flush_overlap_floating_and_determinism() {
+    use studio_ir::{FindingKind, VerifyConfig};
 
+    // 1. Clean flush-seated stack (gap = 0): zero overlaps, zero floating, zero near-miss gaps
+    let clean_src = r#"
+scene clean_stack {
+  group floor { box #555 0 -0.05 0 2.0 0.10 2.0 }
+  group base  { box #888 0  0.10 0 0.6 0.20 0.6 }
+  group top   { box #aaa 0  0.30 0 0.3 0.20 0.3 }
+}
+"#;
+    let p_clean = Project::from_source(clean_src).expect("parse clean");
+    let mut comp = SceneCompiler::new();
+    comp.bake_ao_rays = 0;
+    let w_clean = comp.compile(&p_clean, "clean_stack", 0.0).expect("compile clean");
+    let rep_clean = w_clean.verify(&VerifyConfig::default());
+    assert_eq!(rep_clean.overlaps, 0, "flush boxes must have 0 overlaps: {:?}", rep_clean.findings);
+    assert_eq!(rep_clean.floating, 0, "flush stack must have 0 floating: {:?}", rep_clean.findings);
+    assert_eq!(rep_clean.near_miss_gaps, 0, "flush stack must have 0 near-miss gaps: {:?}", rep_clean.findings);
 
+    // 2. Deliberate overlaps (box + dense sphere penetrating wall by 15mm) + floating + near-miss + bounds=0 backdrop
+    let defect_src = r#"
+scene defect_scene {
+  // Huge backdrop wall intersecting everything, excluded via bounds=0
+  group backdrop bounds=0 { box #224466 0 0.5 0 10.0 10.0 10.0 }
+
+  group floor { box #555 0 -0.05 0 4.0 0.10 4.0 }
+  group wall  { box #777 0  0.50 -0.10 2.0 1.00 0.20 }
+  // Dense curved sphere (r=0.10, n=48) penetrating wall front face (z=0.0) by 15 mm (z in [-0.015, 0.185])
+  group dense_orb { ball #cc6633 0.0 0.50 0.085 0.10 n=48 }
+
+  // Floating box 50 mm above floor (y in [0.05, 0.25])
+  group floater { box #cc3333 1.0 0.15 0.5 0.2 0.2 0.2 }
+
+  // Near-miss box 3 mm above floor (y in [0.003, 0.203])
+  group near_box { box #33cc33 -1.0 0.103 0.5 0.2 0.2 0.2 }
+}
+"#;
+    let p_def = Project::from_source(defect_src).expect("parse defect");
+    let w_def = comp.compile(&p_def, "defect_scene", 0.0).expect("compile defect");
+    let cfg = VerifyConfig::default(); // tol_mm=1.0, gap_mm=5.0
+    let rep1 = w_def.verify(&cfg);
+    let rep2 = w_def.verify(&cfg);
+
+    // Backdrop excluded via bounds=0
+    assert_eq!(rep1.parts_excluded_bounds0, 1);
+    assert_eq!(rep1.parts_checked, 5);
+    assert!(
+        !rep1.findings.iter().any(|f| f.part_a.contains("backdrop") || f.part_b.contains("backdrop")),
+        "bounds=0 backdrop must never be flagged: {:?}",
+        rep1.findings
+    );
+
+    // Dense sphere <-> wall overlap detected with accurate ~15 mm penetration depth and focus point
+    let orb_hit = rep1
+        .findings
+        .iter()
+        .find(|f| {
+            f.kind == FindingKind::Overlap
+                && ((f.part_a.contains("dense_orb") && f.part_b.contains("wall"))
+                    || (f.part_b.contains("dense_orb") && f.part_a.contains("wall")))
+        })
+        .expect("dense sphere penetrating wall must be detected");
+    assert!(
+        (orb_hit.metric_mm - 15.0).abs() < 1.5,
+        "expected ~15 mm penetration depth, got {:.2} mm",
+        orb_hit.metric_mm
+    );
+    assert!(
+        orb_hit.point[2].abs() < 0.02 && (orb_hit.point[1] - 0.50).abs() < 0.05,
+        "unexpected intersection focus point: {:?}",
+        orb_hit.point
+    );
+    assert!(orb_hit.suggested_cut.starts_with("view(cuts="));
+
+    // Floating box 50 mm above floor detected
+    let float_hit = rep1
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::Floating && f.part_a.contains("floater"))
+        .expect("floating box must be detected");
+    assert!(
+        (float_hit.metric_mm - 50.0).abs() < 0.5,
+        "expected 50 mm floating gap, got {:.2} mm",
+        float_hit.metric_mm
+    );
+    assert!(float_hit.part_b.contains("floor"), "expected floor support, got {}", float_hit.part_b);
+
+    // Near-miss box 3 mm above floor detected
+    let near_hit = rep1
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::NearMissGap && f.part_a.contains("near_box"))
+        .expect("near-miss box must be detected");
+    assert!(
+        (near_hit.metric_mm - 3.0).abs() < 0.5,
+        "expected 3 mm near-miss gap, got {:.2} mm",
+        near_hit.metric_mm
+    );
+
+    // Strict deterministic reproducibility across repeated runs (ignoring wall-clock verify_ms)
+    assert_eq!(rep1.overlaps, rep2.overlaps);
+    assert_eq!(rep1.floating, rep2.floating);
+    assert_eq!(rep1.near_miss_gaps, rep2.near_miss_gaps);
+    assert_eq!(rep1.pairs_broadphase, rep2.pairs_broadphase);
+    assert_eq!(rep1.pairs_narrowphase, rep2.pairs_narrowphase);
+    assert_eq!(rep1.findings.len(), rep2.findings.len());
+    for (a, b) in rep1.findings.iter().zip(rep2.findings.iter()) {
+        assert_eq!(a.kind, b.kind);
+        assert_eq!(a.part_a, b.part_a);
+        assert_eq!(a.part_b, b.part_b);
+        assert_eq!(a.metric_mm, b.metric_mm);
+        assert_eq!(a.point, b.point);
+        assert_eq!(a.suggested_cut, b.suggested_cut);
+    }
+
+    // 3. Deterministic budget cap test
+    let tight_cfg = VerifyConfig {
+        max_pair_node_visits: 2,
+        max_pair_tri_tests: 2,
+        ..VerifyConfig::default()
+    };
+    let rep_capped = w_def.verify(&tight_cfg);
+    assert!(rep_capped.budget_capped, "expected budget_capped=true under tiny visit cap");
+    assert!(rep_capped.budget_capped_pairs >= 1);
+}
+
+#[test]
+fn test_spatial_verifier_unmarked_backdrop_decal_and_balanced_quotas() {
+    use studio_ir::{FindingKind, VerifyConfig};
+
+    let src = r#"
+mat label #eee rough=0.8
+scene tuned_edge_cases {
+  // Distant unmarked sky panel dipping below y=0 (forgets bounds=0)
+  group sky_panel { box #6699cc -8.0 1.0 -6.0 6.0 6.0 0.05 }
+
+  // Canonical room floor straddling y=0 (y in [-0.10, 0.00])
+  group floor { box #555 0 -0.05 0 4.0 0.10 4.0 }
+  // Wall seated flush on floor (front face at z = -0.50)
+  group wall  { box #777 0 0.50 -0.60 2.0 1.0 0.20 }
+
+  // Intentional 3 mm anti-z-fighting decal in front of wall (z = -0.497) -> NOT a defect
+  group good_sign { decal label 0 0.50 -0.497 0.30 0.20 }
+  // Truly detached decal 50 mm in front of wall (z = -0.45) -> MUST be flagged as floating!
+  group bad_sign  { decal label 0.6 0.50 -0.450 0.30 0.20 }
+
+  // Deliberately overlapping boxes to generate multiple overlap errors + test balanced truncation
+  group ov_a { box #aa4444 -0.8 0.10 0.5 0.30 0.20 0.30 }
+  group ov_b { box #44aa44 -0.7 0.10 0.5 0.30 0.20 0.30 }
+  group ov_c { box #4444aa -0.6 0.10 0.5 0.30 0.20 0.30 }
+  group ov_d { box #aaaa44 -0.5 0.10 0.5 0.30 0.20 0.30 }
+}
+"#;
+    let p = Project::from_source(src).expect("parse tuned_edge_cases");
+    let mut comp = SceneCompiler::new();
+    comp.bake_ao_rays = 2;
+    let w = comp.compile(&p, "tuned_edge_cases", 0.0).expect("compile");
+
+    let rep = w.verify(&VerifyConfig::default());
+    // Floor and wall must be grounded despite sky_panel dipping to y=-2.0
+    assert_eq!(
+        rep.floating, 1,
+        "only bad_sign should be floating, got {:?}",
+        rep.findings
+    );
+    assert_eq!(
+        rep.near_miss_gaps, 0,
+        "good_sign (3mm decal) must not be a near_miss_gap"
+    );
+    let bad = rep
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::Floating)
+        .expect("bad_sign floating finding");
+    assert!(bad.part_a.contains("bad_sign"));
+    assert!(
+        (bad.metric_mm - 50.0).abs() < 1.0,
+        "expected ~50 mm detached decal gap, got {:.2} mm",
+        bad.metric_mm
+    );
+
+    // Balanced truncation: even with max_findings=3 and 4+ overlaps, floating finding survives!
+    let tiny_cap = VerifyConfig {
+        max_findings: 3,
+        ..VerifyConfig::default()
+    };
+    let rep_small = w.verify(&tiny_cap);
+    assert_eq!(rep_small.findings.len(), 3);
+    assert!(
+        rep_small.findings.iter().any(|f| f.kind == FindingKind::Floating),
+        "balanced truncation must preserve floating findings when overlaps exceed max_findings: {:?}",
+        rep_small.findings
+    );
+}
+
+#[test]
+fn test_v2_unemitted_let_bindings_emit_zero_instances() {
+    let src = r#"
+mat brass { color #c99b49; metal 0.85; rough 0.25 }
+def Spacer(h=0.08) {
+  cyl brass 0.03 h
+}
+scene main {
+  let raw_box = box brass 0.20 0.10 0.20
+  let raw_def = Spacer(h=0.12)
+  let raw_grp = group {
+    box brass 0.10 0.05 0.10
+  }
+  let sentinel_p = box brass 0.05 0.05 0.05
+  let sentinel = place sentinel_p 0 0.025 0
+}
+"#;
+    let p = Project::from_source(src).expect("parse unemitted let");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile unemitted let");
+    assert_eq!(
+        w.instances.len(),
+        1,
+        "pure unemitted `let` bindings must emit 0 instances (only sentinel should emit): {:?}",
+        w.instances.iter().map(|i| &i.path).collect::<Vec<_>>()
+    );
+    assert!(w.instances[0].path.contains("sentinel"));
+}
+
+#[test]
+fn test_v2_distal_joint_port_animation_and_lexical_paint_group_isolation() {
+    let src = r#"
+mat steel { color #424852; metal 0.85; rough 0.35 }
+mat brass { color #d4a64a; metal 0.90; rough 0.22 }
+mat copper { color #c8643a; metal 0.88; rough 0.28 }
+
+scene main {
+  timeline duration=2.0 fps=24 loop=1
+  let post_part = cyl steel 0.03 0.40
+  let arm_part  = box steel 0.04 0.30 0.04
+  let tip_part  = cyl brass 0.025 0.12
+
+  let post = place post_part 0 0.20 0
+
+  // Joint sits inside a `paint steel` + `group mechanism` lexical scope
+  // Side-mounted trunnion hinge at post.front so +30 deg Z swing never clips post
+  group mechanism {
+    paint steel {
+      joint arm_j at post.front axis=(0,0,1) angle=60*t {
+        let arm = attach arm_part.back to post.front offset=(0, 0.12, 0)
+        port distal = arm.top
+      }
+    }
+  }
+
+  // External attachment outside `paint steel` and `group mechanism`:
+  // MUST animate with `arm_j` at t=0.5, MUST have copper paint (not steel),
+  // and MUST have lexical group path `optics/...` (not `mechanism/...`)!
+  group optics {
+    paint copper {
+      let eyepiece = attach tip_part.bottom to arm_j.distal
+    }
+  }
+}
+"#;
+    let p = Project::from_source(src).expect("parse distal joint");
+    let mut comp = SceneCompiler::new();
+    let w0 = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile t=0");
+    let w5 = comp
+        .compile_with_options(&p, "main", 0.5, studio_ir::CompileOptions::geometry_only())
+        .expect("compile t=0.5");
+
+    assert_eq!(w0.instances.len(), 3);
+    assert_eq!(w5.instances.len(), 3);
+
+    let eye0 = w0
+        .instances
+        .iter()
+        .find(|i| i.path.contains("eyepiece"))
+        .expect("eyepiece at t=0");
+    let eye5 = w5
+        .instances
+        .iter()
+        .find(|i| i.path.contains("eyepiece"))
+        .expect("eyepiece at t=0.5");
+
+    // Lexical group path isolation
+    assert!(
+        eye0.path.starts_with("optics"),
+        "expected lexical group 'optics', got '{}'",
+        eye0.path
+    );
+    assert!(
+        !eye0.path.contains("mechanism"),
+        "distal attachment must NOT inherit joint's lexical group: '{}'",
+        eye0.path
+    );
+
+    // Lexical paint material isolation (must be copper, not steel or brass)
+    let eye_mat = &w0.materials[eye0.material_id as usize];
+    assert_eq!(
+        eye_mat.name, "copper",
+        "distal attachment must preserve its own lexical paint ('copper'), got '{}'",
+        eye_mat.name
+    );
+
+    // Kinematic animation: at t=0.5, angle = 30 deg about Z at post.top -> eyepiece moves in -X and lowers in Y!
+    let c0 = eye0.world_bounds.center();
+    let c5 = eye5.world_bounds.center();
+    let disp = (c5 - c0).length();
+    assert!(
+        disp > 0.15,
+        "distal eyepiece must animate with joint at t=0.5 (c0={c0:?}, c5={c5:?}, disp={disp:.4})"
+    );
+    assert!(
+        c5.x < -0.10,
+        "expected +30 deg Z rotation to swing eyepiece into -X, got c5={c5:?}"
+    );
+    // Verify spatial cleanliness at both t=0 and t=0.5
+    let rep0 = w0.verify(&studio_ir::VerifyConfig::default());
+    let rep5 = w5.verify(&studio_ir::VerifyConfig::default());
+    assert_eq!(rep0.overlaps, 0, "t=0 overlaps: {:?}", rep0.findings);
+    assert_eq!(rep0.floating, 0, "t=0 floating: {:?}", rep0.findings);
+    assert_eq!(rep5.overlaps, 0, "t=0.5 overlaps: {:?}", rep5.findings);
+    assert_eq!(rep5.floating, 0, "t=0.5 floating: {:?}", rep5.findings);
+}
+
+#[test]
+fn test_v2_non_uniform_parent_scale_does_not_shear_child() {
+    use glam::Mat3;
+
+    let src = r#"
+mat oak { color #8b6239; rough 0.65 }
+mat brass { color #d4a64a; metal 0.9; rough 0.25 }
+
+scene main {
+  let beam_p = box oak 0.20 0.10 0.20
+  let peg_p  = box brass 0.08 0.12 0.08
+
+  // Parent is stretched 3x along X and tilted 20 deg around Z
+  let beam = place beam_p 0 0.05 0 sx=3 sy=1 sz=1 rz=20
+  let peg  = attach peg_p.bottom to beam.top inherit_scale=0
+}
+"#;
+    let p = Project::from_source(src).expect("parse scale isolation");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile scale isolation");
+    assert_eq!(w.instances.len(), 2);
+
+    let peg = w
+        .instances
+        .iter()
+        .find(|i| i.path.contains("peg"))
+        .expect("peg instance");
+    let lin = Mat3::from_mat4(peg.matrix);
+    // Columns must be orthonormal (length == 1, pairwise dot == 0, det == +1): zero shear, zero stretch!
+    assert!((lin.x_axis.length() - 1.0).abs() < 1e-4, "peg x_axis length = {}", lin.x_axis.length());
+    assert!((lin.y_axis.length() - 1.0).abs() < 1e-4, "peg y_axis length = {}", lin.y_axis.length());
+    assert!((lin.z_axis.length() - 1.0).abs() < 1e-4, "peg z_axis length = {}", lin.z_axis.length());
+    assert!(lin.x_axis.dot(lin.y_axis).abs() < 1e-4, "peg sheared: x·y = {}", lin.x_axis.dot(lin.y_axis));
+    assert!(lin.y_axis.dot(lin.z_axis).abs() < 1e-4, "peg sheared: y·z = {}", lin.y_axis.dot(lin.z_axis));
+    assert!(lin.x_axis.dot(lin.z_axis).abs() < 1e-4, "peg sheared: x·z = {}", lin.x_axis.dot(lin.z_axis));
+    assert!((lin.determinant() - 1.0).abs() < 1e-4, "peg det = {}", lin.determinant());
+}
+
+#[test]
+fn test_v2_odd_parity_mirror_preserves_right_handed_det_and_outward_normals() {
+    use glam::Mat3;
+
+    let src = r#"
+mat steel { color #505864; metal 0.85; rough 0.3 }
+mat brass { color #d4a64a; metal 0.9; rough 0.25 }
+
+scene main {
+  let leg_p = box steel 0.06 0.30 0.06
+  let cap_p = cyl brass 0.035 0.04
+
+  mirror x keep=1 {
+    let leg = place leg_p 0.20 0.15 0 rz=-15
+  }
+  // Attach to the mirrored leg's top port (`leg_m1.top`)
+  let cap_r = attach cap_p.bottom to leg.top
+  let cap_l = attach cap_p.bottom to leg_m1.top
+}
+"#;
+    let p = Project::from_source(src).expect("parse odd mirror");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile odd mirror");
+    assert_eq!(w.instances.len(), 4);
+
+    for inst in &w.instances {
+        let det = Mat3::from_mat4(inst.matrix).determinant();
+        assert!(
+            det > 0.99,
+            "every emitted instance (including mirrored & attached) must have det > 0, got {} for {}",
+            det,
+            inst.path
+        );
+    }
+
+    let cap_l = w
+        .instances
+        .iter()
+        .find(|i| i.path.contains("cap_l"))
+        .expect("cap_l");
+    let cap_r = w
+        .instances
+        .iter()
+        .find(|i| i.path.contains("cap_r"))
+        .expect("cap_r");
+    // Mirrored cap must sit symmetrically across X=0 with positive Y normal (upward, not inverted!)
+    assert!(
+        (cap_l.world_bounds.center().x + cap_r.world_bounds.center().x).abs() < 1e-3,
+        "mirrored caps must be X-symmetric: L={:?}, R={:?}",
+        cap_l.world_bounds.center(),
+        cap_r.world_bounds.center()
+    );
+    let cap_l_up = Mat3::from_mat4(cap_l.matrix).y_axis;
+    assert!(
+        cap_l_up.y > 0.8,
+        "mirrored cap must point upward (not inverted), got up={cap_l_up:?}"
+    );
+
+    let rep = w.verify(&studio_ir::VerifyConfig::default());
+    assert_eq!(rep.overlaps, 0, "mirror attach overlaps: {:?}", rep.findings);
+    assert_eq!(rep.floating, 0, "mirror attach floating: {:?}", rep.findings);
+}
+
+#[test]
+fn test_v2_seat_on_25_deg_tilted_board_zero_overlaps_zero_floaters() {
+    use glam::Mat3;
+
+    let src = r#"
+mat oak   { color #8a5e34; rough 0.65 }
+mat brass { color #cfa146; metal 0.9; rough 0.25 }
+
+def TransitBase {
+  let plate = cyl brass 0.10 0.024
+  let post  = cyl brass 0.025 0.16
+  let p = place plate 0 0.012 0
+  let s = attach post.bottom to p.top
+}
+
+scene main {
+  let bench_p = box oak 1.20 0.04 0.80
+  let board_p = box oak 0.80 0.03 0.56
+  let stand_p = TransitBase
+
+  // Ground bench + 25-degree tilted oak drawing board resting on bench
+  let bench = place bench_p 0 0.02 0
+  let board = seat board_p on bench rx=25
+  // Seat mechanical stand cleanly onto the 25-degree tilted board with align=normal
+  let stand = seat stand_p on board align=normal max_tilt=45
+}
+"#;
+    let p = Project::from_source(src).expect("parse tilted seat");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile tilted seat");
+
+    let stand_inst = w
+        .instances
+        .iter()
+        .find(|i| i.path.contains("stand"))
+        .expect("stand instance");
+    let lin = Mat3::from_mat4(stand_inst.matrix);
+    let up = lin.y_axis.normalize();
+    // 25 deg tilt around X gives normal (0, cos(25°), sin(25°)) ~ (0, 0.9063, 0.4226)
+    let expected_up = glam::Vec3::new(0.0, 25.0f32.to_radians().cos(), 25.0f32.to_radians().sin());
+    assert!(
+        up.dot(expected_up) > 0.99,
+        "seated stand must align upright with tilted board normal (got up={up:?}, expected={expected_up:?})"
+    );
+    assert!(
+        lin.determinant() > 0.99,
+        "seated stand must remain right-handed (det={})",
+        lin.determinant()
+    );
+
+    let rep = w.verify(&studio_ir::VerifyConfig::default());
+    assert_eq!(rep.overlaps, 0, "tilted seat overlaps: {:?}", rep.findings);
+    assert_eq!(rep.floating, 0, "tilted seat floating: {:?}", rep.findings);
+}
+
+#[test]
+fn test_v2_project_onto_curved_sdf_and_subd_loft_mounts_badge_flush() {
+    let src = r#"
+mat steel { color #3d4450; metal 0.85; rough 0.35 }
+mat brass { color #d8aa4a; metal 0.9; rough 0.22 }
+
+scene main {
+  let barrel_p = sdf steel res=40 {
+    smin 0.02 {
+      cyl 0 0.15 0 0.12 0.30
+      ball 0 0.15 0 0.135
+    }
+  }
+  let badge_p = box brass 0.05 0.03 0.008
+
+  let barrel = place barrel_p 0 0 0
+  // Project horizontally from +Z onto the curved SDF belly
+  let mount = project((0, 0.15, 0.40), on=barrel, dir=(0, 0, -1))
+  let badge = attach badge_p.back to mount
+}
+"#;
+    let p = Project::from_source(src).expect("parse curved project");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile curved project");
+    assert_eq!(w.instances.len(), 2);
+
+    let badge = w
+        .instances
+        .iter()
+        .find(|i| i.path.contains("badge"))
+        .expect("badge instance");
+    // Curved SDF belly around y=0.15 has radius ~0.135 -> badge center should sit near z ~ 0.139
+    let bc = badge.world_bounds.center();
+    assert!(
+        bc.z > 0.12 && bc.z < 0.17,
+        "projected badge must sit flush on curved SDF belly (z={:.4})",
+        bc.z
+    );
+
+    let rep = w.verify(&studio_ir::VerifyConfig::default());
+    assert_eq!(rep.overlaps, 0, "projected badge overlaps: {:?}", rep.findings);
+    assert_eq!(rep.floating, 0, "projected badge floating: {:?}", rep.findings);
+}
+
+#[test]
+fn test_v2_determinism_10x_rayon_compile_verify_byte_identical() {
+    let src = r#"
+mat oak   { color #8a5e34; rough 0.65 }
+mat steel { color #3d4450; metal 0.85; rough 0.35 }
+mat brass { color #d4a64a; metal 0.90; rough 0.22 }
+
+verify {
+  tol_mm = 1.0
+  gap_mm = 5.0
+}
+
+scene main {
+  let board_p = box oak 0.80 0.03 0.50
+  let col_p   = cyl steel 0.03 0.24
+  let cap_p   = cyl brass 0.04 0.03
+
+  let board = place board_p 0 0.015 0
+  let c1 = attach col_p.bottom to board.top offset=(-0.18, 0, 0)
+  let c2 = attach col_p.bottom to board.top offset=(0.18, 0, 0)
+  let cap1 = attach cap_p.bottom to c1.top
+  let cap2 = attach cap_p.bottom to c2.top
+  let tie  = span rod brass from c1.right to c2.left r=0.010
+}
+"#;
+    let p = Project::from_source(src).expect("parse determinism scene");
+    let mut baseline_json: Option<String> = None;
+
+    for run in 0..10 {
+        let mut comp = SceneCompiler::new();
+        let w = comp
+            .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+            .expect("compile");
+        let cfg = w.verify_config.clone().unwrap_or_default();
+        let mut rep = w.verify(&cfg);
+        assert_eq!(rep.overlaps, 0, "run {run} overlaps: {:?}", rep.findings);
+        assert_eq!(rep.floating, 0, "run {run} floating: {:?}", rep.findings);
+        // Zero wall-clock timing field before checking byte-identical JSON determinism
+        rep.verify_ms = 0.0;
+        let payload = serde_json::json!({
+            "ir_hash": w.ir_hash,
+            "mesh_hashes": w.meshes.iter().map(|m| blake3::Hash::from(m.content_hash).to_hex().to_string()).collect::<Vec<_>>(),
+            "report": rep,
+        });
+        let js = serde_json::to_string(&payload).expect("serialize");
+        if let Some(ref base) = baseline_json {
+            assert_eq!(
+                &js, base,
+                "run {run} diverged from run 0 deterministic compile+verify JSON!"
+            );
+        } else {
+            baseline_json = Some(js);
+        }
+    }
+}
+
+#[test]
+fn test_v2_geometry_only_check_mode_skips_ao_and_pbr_tex_but_keeps_relief_tex() {
+    let src = r#"
+tex pbr_grain 128 {
+  clear #886644
+  rect #775533 0.1 0.1 0.8 0.2
+}
+tex dial_height 64 {
+  clear #404040
+  circle #ffffff 0.5 0.5 0.35
+}
+mat oak {
+  color = sample(pbr_grain, u, v)
+  rough = 0.7
+}
+mat brass { color #cfa146; metal 0.9; rough 0.25 }
+
+scene main {
+  let slab = box oak 0.40 0.04 0.40
+  let plate = relief_mesh brass dial_height 0.16 0.16 0.012 res=32 base=0.006
+  let b = place slab 0 0.02 0
+  let r = attach plate.bottom to b.top
+}
+"#;
+    let p = Project::from_source(src).expect("parse geom_only test");
+    let mut comp = SceneCompiler::new();
+    let w_fast = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile geometry_only");
+    let w_full = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::full())
+        .expect("compile full");
+
+    // Fast mode skips AO baking (ao_bake_ms == 0)
+    assert_eq!(w_fast.stats.ao_bake_ms, 0.0, "geometry_only must skip AO baking");
+
+    // PBR-only texture `pbr_grain` should be placeholder 1x1 in fast mode, while `dial_height` (used by relief_mesh) MUST stay 64x64!
+    let pbr_t = w_fast.textures.iter().find(|t| t.name == "pbr_grain").expect("pbr_grain");
+    let rel_t = w_fast.textures.iter().find(|t| t.name == "dial_height").expect("dial_height");
+    assert_eq!((pbr_t.width, pbr_t.height), (1, 1), "PBR-only texture must be skipped in geometry_only mode");
+    assert_eq!((rel_t.width, rel_t.height), (64, 64), "relief_mesh texture must still be decoded in geometry_only mode");
+
+    // Identical triangle counts & bounds between fast and full compile
+    assert_eq!(w_fast.triangle_count, w_full.triangle_count);
+    let rep_fast = w_fast.verify(&studio_ir::VerifyConfig::default());
+    let rep_full = w_full.verify(&studio_ir::VerifyConfig::default());
+    assert_eq!(rep_fast.overlaps, rep_full.overlaps);
+    assert_eq!(rep_fast.floating, rep_full.floating);
+    assert_eq!(rep_fast.overlaps, 0);
+    assert_eq!(rep_fast.floating, 0);
+}
+
+#[test]
+fn test_v2_pr6_material_extends_param_hoisting_and_shader_hash_invariance() {
+    let src_v1 = r#"
+mat brass_base {
+  base metal
+  color = #c89d42
+  rough = 0.25
+  coat = 0.60
+  emit = 0.40
+}
+
+mat aged_brass extends brass_base {
+  grime 0.45 color=#241e18 rough=0.92
+  wear 0.35 rough=0.22
+  layer patina {
+    mask cavity * 0.5
+    color = #3e6b58
+    rough = 0.78
+    metal = 0.0
+  }
+}
+
+scene main {
+  let b = box aged_brass 0.3 0.3 0.3 bevel=0.02
+  place b 0 0.15 0
+}
+"#;
+    let src_v2 = r#"
+mat brass_base {
+  base metal
+  color = #e0b85c
+  rough = 0.48
+  coat = 0.60
+  emit = 0.40
+}
+
+mat aged_brass extends brass_base {
+  grime 0.80 color=#1a1510 rough=0.96
+  wear 0.65 rough=0.18
+  layer patina {
+    mask cavity * 0.85
+    color = #2a5948
+    rough = 0.84
+    metal = 0.0
+  }
+}
+
+scene main {
+  let b = box aged_brass 0.3 0.3 0.3 bevel=0.02
+  place b 0 0.15 0
+}
+"#;
+
+    let p1 = Project::from_source(src_v1).expect("parse v1");
+    let p2 = Project::from_source(src_v2).expect("parse v2");
+    let mut comp = SceneCompiler::new();
+    let w1 = comp
+        .compile_with_options(&p1, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile v1");
+    let w2 = comp
+        .compile_with_options(&p2, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile v2");
+
+    assert_eq!(
+        w1.shader_hash(),
+        w2.shader_hash(),
+        "editing rough/color/grime/wear literals must keep shader_hash identical (0 GPU shader rebuilds)"
+    );
+    assert_ne!(
+        w1.mat_params, w2.mat_params,
+        "editing literals must update GpuMatParams buffer contents"
+    );
+    let aged = w1
+        .materials
+        .iter()
+        .find(|m| m.name == "aged_brass")
+        .expect("aged_brass");
+    assert!(
+        aged.wgsl_body.contains("mat_params[p_base +"),
+        "expected hoisted mat_params references in wgsl_body:\n{}",
+        aged.wgsl_body
+    );
+    assert!(
+        aged.wgsl_body.contains("in_cavity") && aged.wgsl_body.contains("in_edge"),
+        "expected grime/wear to reference normalized in_cavity and in_edge"
+    );
+
+    // Cycle check in `mat extends`
+    let cyclic = r#"
+mat a extends b { rough = 0.3 }
+mat b extends a { rough = 0.4 }
+scene main { box a 0 0 0 0.2 0.2 0.2 }
+"#;
+    let pc = Project::from_source(cyclic).expect("parse cyclic");
+    let err = comp
+        .compile_with_options(&pc, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect_err("expected cycle error");
+    let emsg = err.to_string().to_lowercase();
+    assert!(
+        emsg.contains("cyclic") || emsg.contains("cycle"),
+        "expected cycle diagnostic, got: {err}"
+    );
+}
+
+#[test]
+fn test_v2_pr6_grime_coupled_attenuation_of_coat_and_emit() {
+    let src = r#"
+mat coated_emitter {
+  base ceramic
+  color = #d8a040
+  metal = 0.90
+  coat = 0.85
+  emit = 1.50
+  trans = 0.40
+  grime 1.0
+}
+
+scene main {
+  let b = box coated_emitter 0.3 0.3 0.3
+  place b 0 0.15 0
+}
+"#;
+    let p = Project::from_source(src).expect("parse grime test");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile grime test");
+    let m = w
+        .materials
+        .iter()
+        .find(|m| m.name == "coated_emitter")
+        .expect("coated_emitter");
+
+    // WGSL must couple-attenuate coat, emit, emit_color, trans, metal
+    assert!(m.wgsl_body.contains("out.coat = mix(out.coat, 0.0, lm)"));
+    assert!(m.wgsl_body.contains("out.emit = mix(out.emit, 0.0, lm)"));
+    assert!(m.wgsl_body.contains("out.trans = mix(out.trans, 0.0, lm)"));
+    assert!(m.wgsl_body.contains("out.metal = mix(out.metal, 0.0, lm)"));
+
+    // CPU exact layer evaluator at full cavity & fbm=1.0 -> mask == 1.0 -> coat=0, emit=0, metal=0, trans=0
+    let prog = studio_lang::parse_program(src).expect("parse program");
+    let mat_defs: std::collections::BTreeMap<String, studio_lang::Statement> = prog
+        .into_iter()
+        .filter(|t| t.kind == "mat")
+        .map(|t| (t.name, t.stmt))
+        .collect();
+    let env = studio_lang::EvalContext::default();
+    let evaluated = studio_ir::material::eval_weather_layers_cpu(
+        &mat_defs,
+        "coated_emitter",
+        &env,
+        m,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+    )
+    .expect("eval weather cpu");
+    assert!(evaluated.coat.abs() < 1e-5, "grime 1.0 must zero coat, got {}", evaluated.coat);
+    assert!(evaluated.emit.abs() < 1e-5, "grime 1.0 must zero emit, got {}", evaluated.emit);
+    assert!(evaluated.metal.abs() < 1e-5, "grime 1.0 must zero metal, got {}", evaluated.metal);
+    assert!(evaluated.trans.abs() < 1e-5, "grime 1.0 must zero trans, got {}", evaluated.trans);
+    assert!(evaluated.rough > 0.90, "grime 1.0 must raise roughness, got {}", evaluated.rough);
+}
+
+#[test]
+fn test_v2_pr6_rig_wall_clearance_and_post_pullin_irradiance() {
+    let src = r#"
+mat wall_mat { base matte; color = #666a70 }
+mat hero_mat { base metal; color = #cfa048; rough = 0.25 }
+
+rig studio_3pt {
+  subject hero
+  frame world
+  auto_clear 1 margin=0.15
+  key  az=35  elev=25 dist=8.0 ev=0.5 color=#fff4e4 shadow=1
+  fill az=-55 elev=20 dist=8.0 ratio=0.25 color=#c8dcff shadow=0
+  rim  az=165 elev=35 dist=8.0 ratio=0.45 color=#ffe8c8 shadow=0
+  ambient 0.22
+}
+
+response toon {
+  bands 4
+  softness 0.05
+  shadow_tint #1a2238
+  spec_band 0.60
+  ink_width 1.5
+  ink_color #141210
+  gi_weight 0.75
+}
+
+scene main {
+  // Enclosing room box: inner clearance roughly [-0.95, 0.95] in X/Z, [0.05, 1.95] in Y
+  group room {
+    box wall_mat 0 0 0 2.0 0.1 2.0 bounds=0
+    box wall_mat 0 2.0 0 2.0 0.1 2.0 bounds=0
+    box wall_mat -1.0 1.0 0 0.1 2.0 2.0 bounds=0
+    box wall_mat  1.0 1.0 0 0.1 2.0 2.0 bounds=0
+    box wall_mat  0 1.0 -1.0 2.0 2.0 0.1 bounds=0
+    box wall_mat  0 1.0  1.0 2.0 2.0 0.1 bounds=0
+  }
+
+  group hero {
+    box hero_mat 0 0.5 0 0.30 0.30 0.30
+  }
+
+  rig studio_3pt
+}
+"#;
+    let p = Project::from_source(src).expect("parse rig scene");
+    let mut comp = SceneCompiler::new();
+    let w = comp
+        .compile_with_options(&p, "main", 0.0, studio_ir::CompileOptions::geometry_only())
+        .expect("compile rig scene");
+
+    assert_eq!(w.lights.len(), 3, "expected key, fill, rim point lights");
+    assert_eq!(w.response.mode, studio_ir::ResponseMode::Toon);
+    assert!((w.response.bands - 4.0).abs() < 1e-5);
+    assert!((w.response.ink_width - 1.5).abs() < 1e-5);
+    assert!((w.response.gi_weight - 0.75).abs() < 1e-5);
+
+    let center = glam::Vec3::new(0.0, 0.5, 0.0);
+    // Cube 0.3x0.3x0.3 -> bounding sphere radius R_s = 0.5 * sqrt(3 * 0.3^2) ~ 0.2598
+    let r_s = 0.5 * (0.3f32 * 0.3 * 3.0).sqrt();
+    let e_key_expected = 2.0f32.powf(0.5) * studio_ir::rig::RIG_E_REF;
+    let expected_irrad = [e_key_expected, 0.25 * e_key_expected, 0.45 * e_key_expected];
+
+    for (idx, (l, e_exp)) in w.lights.iter().zip(expected_irrad.iter()).enumerate() {
+        let lp = glam::Vec3::from(l.position);
+        // Must be pulled strictly inside the enclosing walls (inner wall face at +/- 0.95)
+        assert!(
+            lp.x.abs() < 0.90 && lp.z.abs() < 0.90 && lp.y > 0.10 && lp.y < 1.90,
+            "light {idx} was not pulled clear of enclosing room walls: pos={lp:?}"
+        );
+        // Must stay outside subject sphere (>= 1.15 * R_s)
+        let d_eff = (lp - center).length();
+        assert!(
+            d_eff >= 1.14 * r_s,
+            "light {idx} pulled inside subject clearance: d_eff={d_eff:.4}, 1.15*R_s={:.4}",
+            1.15 * r_s
+        );
+        // Post-pull-in irradiance at subject surface must match E_target
+        let d_surf = (d_eff - 0.65 * r_s).max(0.10 * r_s);
+        let actual_e = studio_ir::eval_light_atten(d_surf, l.radius) * l.power;
+        assert!(
+            (actual_e - e_exp).abs() / e_exp < 0.02,
+            "light {idx} post-pull-in irradiance mismatch: actual={actual_e:.4}, expected={e_exp:.4}"
+        );
+    }
+}
 

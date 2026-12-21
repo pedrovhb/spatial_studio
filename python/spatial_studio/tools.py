@@ -21,19 +21,20 @@ from spatial_studio.replay import ReplayLog, ToolCallRecord
 
 SYSTEM_PROMPT = """\
 You are modeling in Spatial Studio (right-handed, Y-up, meters; unit suffixes mm/cm/m/km/ms/s/deg/rad).
-Work declaratively with `.studio` blocks (supports trailing `\\` line continuations and multiline `(...)` expressions):
+Work declaratively with `.studio` v2 blocks (supports trailing `\\` line continuations and multiline `(...)` expressions):
 - `const NAME = expr` and `fn name(a, b) = expr` for shared parameters, palettes, and math/easing helpers (usable in `tex`, `mat`, `def`, `scene`). Trig: `sin`/`cos`/`tan` (and `sind`/`cosd`/`tand`) take degrees; `sinr`/`cosr`/`tanr` take radians.
 - `tex <name> W [H] | WxH { clear/grad/rgrad/rect/circle/ellipse/line/arc/poly/ring/text/arc_text/clip_circle/clip_rect/checker/stripes/for/if/else/let ... }` for crisp rectangular (16..1024) 2D decals, gauges, dials, and vector typography (`text #col x y h "STR" align=center rot=deg max_w=..`, `arc_text #col cx cy r start end h "STR" [flip=1]`) in [0,1] UV space.
-- `mat <name> #hex [rough=.. metal=.. coat=.. trans=.. ior=.. sss=.. emit=..]` or multi-channel block:
+- `mat <name> #hex [rough=.. metal=.. coat=.. trans=.. ior=.. sss=.. emit=..]`, layered `mat <name> [extends <parent>] { base ...; layer ...; grime ...; wear ...; dust ...; }`, or procedural multi-channel block:
   `mat <name> { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; ior = ...; sss = ...; emit = scalar_or_color; deform = vec3(...) | deform_x/deform_y/deform_z = ...; }`
   Shader builtins: `x,y,z` (local pos), `wx,wy,wz` (world pos), `nx,ny,nz` (normal), `u,v` (UV), `ao`, `curv`, `t`, `fbm`, `voronoi` (`.dist/.edge/.cell`), `ridged`, `brick`, `weave`, `noise`, `sample(tex_name, u, v)`, `mix`/`lerp`, `remap`, `step`, `ramp`, `smooth`, `smoother`, `clamp`, `saturate`, `hypot`, `rgb`/`vec3`, `hsv`, `luma`, `dot`, `cross`, `normalize`, `length`, `sind`/`sinr`.
-- `def <name> [param=default ...] { ... }` reusable parametric assemblies (supports recursion up to depth 16), `scene <name> { sky/sun/camera/light/timeline ... }`.
+- `def <name> [param=default ...] { ... }` reusable parametric assemblies (supports recursion up to depth 16) with named 6-DOF `port <name> at x y z dir nx ny nz [up ux uy uz]`, `scene <name> { sky/sun/rig/response/verify/camera/light/timeline ... }`.
+- `.studio` v2 composition & assembly: pure non-emitting `let var = part(...)` values vs. explicit placement `place`, 6-DOF port mating `attach A.port to B.port [roll=.. offset=..]`, two-point `span` bridges, gravity-resting `seat A on B`, surface `project`, `rig` 3-point/studio lighting, `response` look-dev (`pbr`/`toon`/`gouache`/`ink`), and `verify` thresholds.
 - Spatial combinators & control flow: `at`, `group <name>`, `paint <mat>` or `paint old -> new ...`, `mirror x|y|z|xz [keep=1]`, `radial N [r=0 start=0 span=360 axis=y face=1]` (binds `i,a,u`), `grid nx [ny] nz [dx= dy= dz= centered=1]` (binds `ix,iy,iz,i`), `for var N | a,b,c | start..end[..step]`, `if/else if/else`, `let`, `joint name px py pz ax ay az angle [local=1] { ... }`. Add `bounds=0` on decorative backdrop groups/parts to exclude them from auto-framing bounds.
 - Geometry: `box` (`bevel=`), `cyl` (`bevel=`, `r0`/`r1`), `disc` (`inner_r=`, `h=`, `n=`), `band` (`thickness=`, `start=`, `span=`, `n=`), `ball`, `ring`, `rod`, `beam`, `lathe`, `extrude`, `tube` (tapered `x,y,z:r_i`, elliptical `aspect=`, `roll=`), `sweep`, `loft`, `surface` (`thickness=`, `back_mat=`, `flip=1`), `shell`, `warp`, `catenary`, `branch`, `hull`, `union`/`diff`/`intersect`, `sdf M [res=40] { ... }` (`ball`, `box`, `cyl`, `cone`, `capsule`, `torus`, `smin`, `sdiff`, `sinter`, `round`, `onion`, `displace [seed=...]`, `mirror`, `for`, `if/else`, `let`), `subd M [levels=2 mirror=x|y|z] { v/f/crease }`, `subd_loft M [levels=2 sharp=70 closed=0 cap=1 mirror=x|y|z crease_cols=i0,i1 crease_weight=2.0 thickness=0 back_mat=M2] { ring [z=...] [crease=...] ... }`, `scatter` (`exclude=`, `exclude_pad=`, `avoid_occluded=1`, cached across `time`), `drop`, `drape`, `decal`.
 Workflow:
-1. Author named `const`, `fn`, `tex`, `mat`, `def`, and `scene` blocks with `build`.
-2. Inspect silhouettes with `view(mode="sheet")` or `view(mode="clay")`, slice interiors with signed `cuts` (e.g. `["+x=0.0", "-z=-0.8"]` with matte pochè cut faces), verify contacts/clearances with `query` (supports bare names & globs like `**/saturn`), then refine surgically with `edit` or `add`.
-3. For look-dev realism, inspect with `view(mode="pathtrace", spp=16)` and for 4D motion use `view(mode="play", t0=0, t1=6)`.
+1. Author named `const`, `fn`, `tex`, `mat`, `def`, and `scene` blocks with `build` (each `build`/`add`/`edit` reports compact spatial verification counts: overlaps, floating, near_miss_gaps).
+2. Inspect silhouettes with `view(mode="sheet")` or `view(mode="clay")`, inspect intrinsic AOV passes with `view(pass="albedo"|"normal"|"direct"|"shadow"|"indirect"|"final")`, slice interiors with signed `cuts` (e.g. `["+x=0.0", "-z=-0.8"]` with matte pochè cut faces), verify contacts/overlaps with `query(kind="verify")` or `query(path=...)` (supports bare names & globs like `**/saturn`), then refine surgically with `edit` or `add`.
+3. For look-dev realism, inspect with `view(mode="pathtrace", spp=16)` (supports `pass`) and for 4D motion use `view(mode="play", t0=0, t1=6)`.
 """
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -42,7 +43,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "build",
         "description": (
             "Define or replace one or more top-level `.studio` blocks (`const`, `fn`, `tex`, `mat`, `def`, `scene`). "
-            "Compiles incrementally and renders the last supplied entry."
+            "Compiles incrementally, runs spatial verification, and renders the last supplied entry."
         ),
         "parameters": {
             "type": "object",
@@ -88,6 +89,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Inspect the active or named screen: change camera/orbit/focus/bidirectional section cuts/time `t`, "
             "switch diagnostic modes (`lit`, `clay`, `wire`, `albedo`, `rough`, `normal`, `ao`, `curv`, `depth`), "
+            "inspect intrinsic AOV passes (`final`, `albedo`, `normal`, `direct`, `shadow`, `indirect`), "
             "request a 2x2 turnaround `sheet`, a 360-deg `turntable` burst, a 4D `play` animation clip, "
             "or a GPU `pathtrace` look-dev frame."
         ),
@@ -112,6 +114,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "play",
                         "pathtrace",
                     ],
+                },
+                "pass": {
+                    "type": "string",
+                    "enum": ["final", "albedo", "normal", "direct", "shadow", "indirect"],
+                    "description": "Intrinsic AOV render pass (supported by both raster and pathtrace modes).",
                 },
                 "az": {"type": "number", "description": "Camera azimuth angle in degrees."},
                 "el": {"type": "number", "description": "Camera elevation angle in degrees."},
@@ -158,12 +165,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "query",
         "description": (
             "Query exact world-space geometry via the BVH spatial index: measure bounds/children/support/overlap "
-            "at `path` (supports bare names and `*`/`**` globs), ray-pick at image pixel `[px, py]`, "
+            "at `path` (supports bare names and `*`/`**` globs), run deterministic spatial verification "
+            "(`kind=\"verify\"` or `verify=true`) for overlaps/floaters/gaps, ray-pick at image pixel `[px, py]`, "
             "read `.studio` source, or export `.glb`/`.usda`/`.html`."
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["measure", "verify"],
+                    "description": "Query kind: 'measure' (default) or 'verify' for structured overlap/floating/gap diagnostics.",
+                },
+                "verify": {
+                    "type": "boolean",
+                    "description": "Shorthand flag to run deterministic BVH spatial verification (same as kind='verify').",
+                },
+                "tol_mm": {"type": "number", "description": "Optional overlap/contact tolerance override in mm for verify."},
+                "gap_mm": {"type": "number", "description": "Optional floating gap threshold override in mm for verify."},
+                "check_internal": {"type": "boolean", "description": "Also check sibling overlaps inside the same parent group/def."},
                 "path": {"type": "string", "description": "Instance path or glob pattern to measure (empty string for root)."},
                 "pick": {
                     "type": "array",
@@ -330,7 +350,10 @@ class StudioSession:
         if tool_name == "edit":
             return self.edit(**args)
         if tool_name == "view":
-            return self.view(**args)
+            vargs = dict(args)
+            if "pass" in vargs and "pass_name" not in vargs:
+                vargs["pass_name"] = vargs.pop("pass")
+            return self.view(**vargs)
         if tool_name == "query":
             return self.query(**args)
         if tool_name == "imagine":
@@ -498,6 +521,7 @@ class StudioSession:
         self,
         screen: str | None = None,
         mode: str | None = None,
+        pass_name: str | None = None,
         az: float | None = None,
         el: float | None = None,
         eye: list[float] | None = None,
@@ -519,6 +543,7 @@ class StudioSession:
             for k, v in {
                 "screen": screen,
                 "mode": mode,
+                "pass": pass_name,
                 "az": az,
                 "el": el,
                 "eye": eye,
@@ -555,6 +580,7 @@ class StudioSession:
                 cuts=parsed_max,
                 cuts_min=parsed_min,
                 time=time,
+                pass_name=pass_name,
             )
 
             self.replay.record(ToolCallRecord(tool="view", args=call_args))
@@ -595,19 +621,27 @@ class StudioSession:
             if mode == "pathtrace":
                 pt_w = min(self.width, 512)
                 pt_h = min(self.height, 512)
-                png, stats = self.engine.pathtrace_png(width=pt_w, height=pt_h, spp=spp, bounces=bounces)
+                png, stats = self.engine.pathtrace_png(
+                    width=pt_w,
+                    height=pt_h,
+                    spp=spp,
+                    bounces=bounces,
+                    pass_name=pass_name,
+                )
+                p_label = stats.get("pass", pass_name or "final")
                 return ToolResult(
                     ok=True,
-                    text=f"Path-traced {stats.get('screen')} ({pt_w}x{pt_h}, {spp} spp, {bounces} bounces) in {stats.get('gpu_ms', 0.0):.1f} ms.",
+                    text=f"Path-traced {stats.get('screen')} ({pt_w}x{pt_h}, pass={p_label}, {spp} spp, {bounces} bounces) in {stats.get('gpu_ms', 0.0):.1f} ms.",
                     stats=stats,
                     png=png,
                 )
 
-            png, stats = self.engine.render_png()
+            png, stats = self.engine.render_png(pass_name=pass_name)
             extra = f"\n{view_stats['focus_info']}" if "focus_info" in view_stats else ""
+            label = f"pass={pass_name}" if pass_name and mode is None else (mode or stats.get("mode", "lit"))
             return ToolResult(
                 ok=True,
-                text=self._format_summary(f"View ({mode or 'lit'})", stats) + extra,
+                text=self._format_summary(f"View ({label})", stats) + extra,
                 stats=stats,
                 png=png,
             )
@@ -620,10 +654,39 @@ class StudioSession:
         pick: list[float] | None = None,
         read_source: str | None = None,
         export_path: str | None = None,
+        kind: str | None = None,
+        verify: bool = False,
+        tol_mm: float | None = None,
+        gap_mm: float | None = None,
+        check_internal: bool = False,
+        max_findings: int = 200,
+        geometry_only: bool = False,
     ) -> ToolResult:
         try:
             lines: list[str] = []
             stats: dict[str, Any] = {}
+            do_verify = verify or (kind is not None and kind.strip().lower() == "verify")
+            if do_verify:
+                rep = self.engine.query_verify(
+                    tol_mm=tol_mm,
+                    gap_mm=gap_mm,
+                    check_internal=check_internal,
+                    max_findings=max_findings,
+                    geometry_only=geometry_only,
+                )
+                stats["verify"] = rep
+                lines.append(
+                    f"Verify '{rep['screen']}': {rep['overlaps']} overlaps (> {rep['tol_mm']:.1f}mm), "
+                    f"{rep['floating']} floating (> {rep['gap_mm']:.1f}mm), "
+                    f"{rep['near_miss_gaps']} near_miss_gaps "
+                    f"(parts_checked={rep['parts_checked']}, verify={rep['verify_ms']:.2f}ms)"
+                )
+                for idx, f in enumerate(rep.get("findings", [])[:25], 1):
+                    pt = f.get("point", [0.0, 0.0, 0.0])
+                    lines.append(
+                        f"  {idx:2d}. [{f['severity']}/{f['kind']}] {f['part_a']} <-> {f['part_b']} | "
+                        f"{f['metric_mm']:.2f} mm @ [{pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f}] | {f['suggested_cut']}"
+                    )
             if read_source is not None:
                 src = self.engine.source(None if read_source == "*" else read_source)
                 lines.append(src)
@@ -636,11 +699,29 @@ class StudioSession:
                 lines.append(
                     f"Exported {exp['format']} -> {exp['path']} ({exp['bytes']} bytes, {exp['triangles']} tris)."
                 )
-            if read_source is None and pick is None and export_path is None:
+            if not do_verify and read_source is None and pick is None and export_path is None:
                 lines.append(self.engine.query_measure(path))
             return ToolResult(ok=True, text="\n".join(lines), stats=stats)
         except Exception as exc:
             return ToolResult(ok=False, text=f"query error: {exc}")
+
+    def query_verify(
+        self,
+        tol_mm: float | None = None,
+        gap_mm: float | None = None,
+        check_internal: bool = False,
+        max_findings: int = 200,
+        geometry_only: bool = False,
+    ) -> ToolResult:
+        """Convenience wrapper for structured spatial verification (`query(kind='verify')`)."""
+        return self.query(
+            kind="verify",
+            tol_mm=tol_mm,
+            gap_mm=gap_mm,
+            check_internal=check_internal,
+            max_findings=max_findings,
+            geometry_only=geometry_only,
+        )
 
     def save_source(self, path: str | Path) -> Path:
         p = Path(path)
@@ -650,6 +731,13 @@ class StudioSession:
 
     @staticmethod
     def _format_summary(prefix: str, stats: dict[str, Any]) -> str:
+        verify_str = ""
+        if "verify_overlaps" in stats:
+            verify_str = (
+                f" | verify: {stats.get('verify_overlaps', 0)} overlaps, "
+                f"{stats.get('verify_floating', 0)} floating, "
+                f"{stats.get('verify_near_miss_gaps', 0)} near_miss_gaps"
+            )
         return (
             f"{prefix}: {stats.get('screen', '?')} | "
             f"{stats.get('parts', 0)} parts ({stats.get('unique_meshes', 0)} unique), "
@@ -657,4 +745,5 @@ class StudioSession:
             f"compile {stats.get('compile_ms', 0.0):.1f} ms "
             f"(mesh hits {stats.get('mesh_cache_hits', 0)}/{stats.get('mesh_cache_hits', 0) + stats.get('mesh_cache_misses', 0)})"
             + (f", gpu {stats['gpu_ms']:.1f} ms" if "gpu_ms" in stats else "")
+            + verify_str
         )

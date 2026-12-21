@@ -566,5 +566,5 @@ pub fn polygonize_sdf(node: &SdfNode, resolution: usize) -> Result<Mesh> {
         }
     }
 
-    Mesh::new(vertices, indices)
+    Ok(Mesh::new(vertices, indices)?.with_provenance(crate::mesh::SolidProvenance::ClosedSolid))
 }

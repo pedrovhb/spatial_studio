@@ -12,3 +12,7 @@ studio-ir = { path = "../studio-ir" }
 studio-render = { path = "../studio-render" }
 thiserror.workspace = true
 wgpu.workspace = true
+
+[dev-dependencies]
+studio-lang = { path = "../studio-lang" }
+

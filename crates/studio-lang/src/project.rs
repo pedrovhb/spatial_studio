@@ -125,7 +125,9 @@ impl Project {
             return Err(LangError::Edit(format!("add corrupted definition '{name}'")));
         }
         self.sources.insert(name.to_string(), reparsed[0].source.clone());
-        self.screen = name.to_string();
+        if matches!(reparsed[0].kind.as_str(), "tex" | "image" | "mat" | "def" | "scene") {
+            self.screen = name.to_string();
+        }
         self.inspection.clear();
         self.check_limits()
     }
@@ -164,7 +166,9 @@ impl Project {
             )));
         }
         self.sources.insert(name.to_string(), reparsed[0].source.clone());
-        self.screen = name.to_string();
+        if matches!(reparsed[0].kind.as_str(), "tex" | "image" | "mat" | "def" | "scene") {
+            self.screen = name.to_string();
+        }
         self.inspection.clear();
         self.check_limits()
     }

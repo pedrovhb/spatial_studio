@@ -179,6 +179,12 @@ pub fn subdivide_catmull_clark(cage: &ControlCage, levels: usize, sharp_deg: f32
             [p.x, p.y]
         };
     }
+    mesh.recompute_content_hash();
+    mesh.provenance = if mesh.audit_welded_closed_solid() {
+        crate::mesh::SolidProvenance::ClosedSolid
+    } else {
+        crate::mesh::SolidProvenance::OpenSheet
+    };
     Ok(mesh)
 }
 

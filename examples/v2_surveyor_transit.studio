@@ -1,0 +1,198 @@
+// Spatial Studio v2 Wave 1 Showcase: Articulated Brass & Steel Surveyor's Transit
+// Seated on a 25-degree tilted oak drafting board using pure v2 spatial algebra:
+//   - pure unemitted `let` part templates & `def` sub-assemblies
+//   - `seat ... align=normal` onto a 25-degree tilted oak drawing board
+//   - canonical `port` + `attach` (exact SO(3), zero manual trigonometry)
+//   - `project(...)` mounting an engraved brass serial plaque onto a curved `sdf` barrel
+//   - `span` stabilizer cross-brace between twin yoke standards
+//   - animated `joint` telescope elevation arm with a separately `paint`-ed distal eyepiece
+
+verify {
+  tol_mm = 1.0
+  gap_mm = 5.0
+}
+
+tex brass_plaque 256 {
+  clear #c89840
+  rect #2c2112 0.05 0.08 0.90 0.84
+  rect #d6aa54 0.09 0.14 0.82 0.72
+  circle #2c2112 0.17 0.50 0.04
+  circle #2c2112 0.83 0.50 0.04
+  text #1e150b 0.50 0.42 0.14 "TRANSIT IV"
+  text #2c2112 0.50 0.64 0.11 "NO. 042"
+}
+
+tex azimuth_dial 256 {
+  clear #e8dfc8
+  ring #241d15 0.5 0.5 0.46 0.025
+  ring #6d532c 0.5 0.5 0.34 0.015
+  arc_text #1e1710 0.5 0.5 0.39 -120 -60 0.09 "000"
+  arc_text #1e1710 0.5 0.5 0.39 -30 30 0.09 "090"
+  arc_text #1e1710 0.5 0.5 0.39 60 120 0.09 "180" flip=1
+  arc_text #1e1710 0.5 0.5 0.39 150 210 0.09 "270" flip=1
+}
+
+mat dark_slate {
+  let n = fbm(wx * 3.5, wy * 3.5, wz * 3.5)
+  color = mix(#262a31, #353b44, n)
+  rough = 0.74
+  metal = 0.04
+}
+
+mat oak_board {
+  let grain = sin(wx * 48.0 + fbm(wx * 4.0, wy * 4.0, wz * 14.0) * 6.0) * 0.5 + 0.5
+  color = mix(#6e4624, #9b6c3e, grain)
+  rough = 0.56
+  metal = 0.02
+}
+
+mat aged_brass {
+  let pat = fbm(wx * 14.0, wy * 14.0, wz * 14.0)
+  color = mix(#b88934, #deb45a, clamp(pat * 0.7 + edge * 0.4, 0.0, 1.0))
+  rough = 0.24
+  metal = 0.92
+}
+
+mat dark_steel {
+  let grain = fbm(wx * 18.0, wy * 18.0, wz * 18.0)
+  color = mix(#252a32, #3c4450, grain)
+  rough = 0.34
+  metal = 0.86
+}
+
+mat copper_eyepiece {
+  let pat = fbm(wx * 16.0, wy * 16.0, wz * 16.0)
+  color = mix(#a95331, #d87a4e, pat)
+  rough = 0.22
+  metal = 0.90
+}
+
+mat optical_lens {
+  color = #173b5c
+  rough = 0.05
+  metal = 0.15
+}
+
+mat plaque_mat {
+  color = sample(brass_plaque, u, v)
+  rough = 0.28
+  metal = 0.84
+}
+
+mat dial_mat {
+  color = sample(azimuth_dial, u, v)
+  rough = 0.46
+  metal = 0.08
+}
+
+// Reusable T-square drafting scale template (pure `def`, emits only when attached/placed)
+def DraftingRule {
+  let head_p  = box aged_brass 0.030 0.012 0.16 bevel=0.002
+  let blade_p = box dark_steel 0.026 0.005 0.44 bevel=0.001
+  let h = place head_p 0 0.006 0
+  let b = attach blade_p.top to h.top offset=(0, 0, 0) align=coalign
+  port bottom = h.bottom
+}
+
+scene main {
+  timeline duration=2.0 fps=24 loop=1
+
+  sky #d6dde6 0.45 studio=1
+  sun #fff6e6 2.6 0.65 0.85 0.55
+  light #dce8ff -1.2 1.4 1.2 3.5 1.2
+  light #ffe8cc 1.4 0.9 -1.1 3.5 0.9
+  camera 0.62 0.62 0.82 0.02 0.27 0.02 36
+
+  // --- Pure unemitted `let` part templates (0 instances emitted until placed/attached/seated) ---
+  let workbench_p = box dark_slate 1.60 0.040 1.10 bevel=0.004
+  let board_p     = box oak_board  0.96 0.032 0.64 bevel=0.004
+  let ledge_p     = box aged_brass 0.96 0.022 0.016 bevel=0.002
+  let rule_p      = box aged_brass 0.044 0.006 0.48 bevel=0.001
+  let rule_head_p = box dark_steel 0.120 0.012 0.032 bevel=0.002
+
+  // Transit pedestal & curved SDF azimuth barrel
+  let base_disc_p    = cyl dark_steel 0.110 0.018 bevel=0.002 n=36
+  let vernier_p      = cyl aged_brass 0.095 0.014 bevel=0.002 n=36
+  let dial_face_p    = cyl dial_mat   0.088 0.003 n=36
+  let barrel_p = sdf aged_brass res=36 {
+    smin 0.014 {
+      cyl 0 0.060 0 0.056 0.120
+      ball 0 0.060 0 0.068
+    }
+  }
+  let plaque_p       = box plaque_mat 0.056 0.028 0.005 bevel=0.001
+
+  // Yoke & twin A-frame standards
+  let yoke_bar_p     = box aged_brass 0.220 0.022 0.050 bevel=0.003
+  let std_p          = box dark_steel 0.028 0.190 0.042 bevel=0.002
+  let cap_p          = cyl aged_brass 0.018 0.016 bevel=0.002 n=24
+  let trunnion_p     = cyl aged_brass 0.014 0.028 bevel=0.002 n=24
+  let elev_wheel_p   = cyl aged_brass 0.046 0.008 bevel=0.002 n=36
+
+  // Telescope elevation assembly parts (local Y-axis cylinders rotated via attach ports)
+  let cradle_p       = box aged_brass 0.044 0.046 0.064 bevel=0.003
+  let scope_front_p  = cyl aged_brass 0.022 0.150 bevel=0.002 n=32
+  let obj_hood_p     = cyl aged_brass 0.026 0.044 bevel=0.002 n=32
+  let obj_lens_p     = cyl optical_lens 0.022 0.006 n=32
+  let scope_rear_p   = cyl aged_brass 0.018 0.080 bevel=0.002 n=32
+
+  // Distal eyepiece parts (painted burnished copper outside the dark_steel mechanism block)
+  let eye_collar_p   = cyl aged_brass 0.021 0.018 bevel=0.002 n=32
+  let eye_cup_p      = cyl aged_brass 0.015 0.036 bevel=0.002 n=32
+
+  // --- 1. Workbench & 25-degree tilted oak drawing board ---
+  let workbench = place workbench_p 0 -0.020 0
+  let board = seat board_p on workbench rx=25
+
+  // Drafting board front pencil ledge (mounted flush on top surface near front edge) and brass T-square
+  let ledge = attach ledge_p.bottom to board.top offset=(0.0, -0.30, 0.0)
+  let tsquare_blade = attach rule_p.bottom to board.top offset=(-0.34, 0.0, 0.0)
+  let tsquare_head  = attach rule_head_p.bottom to tsquare_blade.top offset=(0.0, 0.21, 0.0)
+
+  // --- 2. Surveyor's transit seated flush (`align=normal`) on the 25-deg tilted oak board ---
+  let base    = seat base_disc_p on board align=normal max_tilt=40
+  let vernier = attach vernier_p.bottom to base.top
+  let dial    = attach dial_face_p.bottom to vernier.top
+  let barrel  = attach barrel_p.bottom to dial.top
+
+  // --- 3. `project(...)` engraved brass serial plaque flush onto the curved SDF barrel ---
+  let plaque_frame = project(barrel.front.p + barrel.front.n * 0.20, on=barrel, dir=-barrel.front.n)
+  let plaque = attach plaque_p.back to plaque_frame
+
+  // --- 4. Horizontal yoke, twin standards, bearing caps, vernier wheel & `span` stabilizer brace ---
+  let yoke  = attach yoke_bar_p.bottom to barrel.top
+  let std_l = attach std_p.bottom to yoke.top offset=(-0.082, 0.0, 0.0)
+  let std_r = attach std_p.bottom to yoke.top offset=( 0.082, 0.0, 0.0)
+  let cap_l = attach cap_p.bottom to std_l.top
+  let cap_r = attach cap_p.bottom to std_r.top
+
+  // Stabilizer cross-brace spanning flush between inner faces of the twin standards
+  let brace = span rod aged_brass from std_l.right to std_r.left r=0.008 segs=24
+
+  // Left-side azimuth vernier wheel & right-side elevation trunnion axle
+  let elev_wheel = attach elev_wheel_p.bottom to std_l.left
+  let trunnion   = attach trunnion_p.bottom to std_r.right
+
+  // --- 5. Animated `joint` telescope elevation arm (dark_steel paint block) ---
+  group elevation_mech {
+    paint dark_steel {
+      joint scope_elev at trunnion.top axis=(1, 0, 0) angle=-45*t {
+        let cradle      = attach cradle_p.left to trunnion.top
+        let scope_front = attach scope_front_p.bottom to cradle.front
+        let obj_hood    = attach obj_hood_p.bottom to scope_front.top
+        let obj_lens    = attach obj_lens_p.bottom to obj_hood.top
+        let scope_rear  = attach scope_rear_p.bottom to cradle.back
+        port eyepiece_mount = scope_rear.top
+      }
+    }
+  }
+
+  // --- 6. Separately `paint`-ed burnished copper eyepiece attached to distal joint port ---
+  // Animates cleanly with `scope_elev` at t=0.5 while preserving copper paint & `optics_eyepiece` group!
+  group optics_eyepiece {
+    paint copper_eyepiece {
+      let eye_collar = attach eye_collar_p.bottom to scope_elev.eyepiece_mount
+      let eye_cup    = attach eye_cup_p.bottom to eye_collar.top
+    }
+  }
+}

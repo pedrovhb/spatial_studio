@@ -66,6 +66,14 @@ impl Aabb {
             && self.max.z >= other.min.z - tol
             && self.min.z <= other.max.z + tol
     }
+
+    pub fn is_valid(&self) -> bool {
+        self.min.x <= self.max.x
+            && self.min.y <= self.max.y
+            && self.min.z <= self.max.z
+            && self.min.is_finite()
+            && self.max.is_finite()
+    }
 }
 
 /// 32-byte GPU-compatible BVH node (aligned for direct WGSL `array<BvhNode>` upload).
@@ -119,16 +127,44 @@ pub struct RayHit {
     pub tri_index: u32,
 }
 
-/// Flat binary SAH-binned BVH usable both on CPU (picking, drop, scatter, AO, contacts)
+/// Result of a closest-point query on a `Bvh`.
+#[derive(Debug, Clone, Copy)]
+pub struct BvhHit {
+    pub dist: f32,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub bary: [f32; 2],
+    pub item_index: u32,
+    pub tri_index: u32,
+}
+
+/// Per-node dipole moment (area-weighted centroid, integrated outward area vector, bounding radius)
+/// enabling fast hierarchical Generalized Winding Number evaluation without altering `BvhNode`'s 32-byte GPU layout.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BvhDipole {
+    pub centroid: Vec3,
+    pub area_vec: Vec3,
+    pub radius: f32,
+}
+
+/// Flat binary SAH-binned BVH usable both on CPU (picking, drop, scatter, AO, contacts, GWN)
 /// and uploaded directly to GPU storage buffers for the WGSL compute path tracer.
 #[derive(Debug, Clone)]
 pub struct Bvh {
     pub nodes: Vec<BvhNode>,
     pub tris: Vec<BvhTri>,
     pub prim_indices: Vec<u32>,
+    pub dipoles: Vec<BvhDipole>,
 }
 
 impl Bvh {
+    pub fn bounds(&self) -> Aabb {
+        self.nodes
+            .first()
+            .map(|n| Aabb::from_min_max(Vec3::from(n.min), Vec3::from(n.max)))
+            .unwrap_or_else(Aabb::empty)
+    }
+
     pub fn build_from_mesh(mesh: &Mesh) -> Self {
         let mut tris = Vec::with_capacity(mesh.tri_count());
         for (ti, tri) in mesh.indices.chunks_exact(3).enumerate() {
@@ -161,6 +197,7 @@ impl Bvh {
                 nodes,
                 tris,
                 prim_indices,
+                dipoles: Vec::new(),
             };
         }
         let centroids: Vec<Vec3> = tris.iter().map(|t| t.centroid()).collect();
@@ -174,10 +211,71 @@ impl Bvh {
         });
         Self::update_bounds(0, &mut nodes, &prim_indices, &tri_aabbs);
         Self::subdivide(0, &mut nodes, &mut prim_indices, &centroids, &tri_aabbs);
+
+        let mut dipoles = vec![BvhDipole::default(); nodes.len()];
+        Self::compute_dipoles(0, &nodes, &tris, &prim_indices, &mut dipoles);
+
         Self {
             nodes,
             tris,
             prim_indices,
+            dipoles,
+        }
+    }
+
+    fn compute_dipoles(
+        node_idx: usize,
+        nodes: &[BvhNode],
+        tris: &[BvhTri],
+        prims: &[u32],
+        dipoles: &mut [BvhDipole],
+    ) -> (Vec3, Vec3, f32) {
+        let node = nodes[node_idx];
+        let aabb = Aabb::from_min_max(Vec3::from(node.min), Vec3::from(node.max));
+        let radius = aabb.extent().length() * 0.5;
+        if node.count > 0 {
+            let first = node.left_or_first as usize;
+            let end = first + node.count as usize;
+            let mut area_vec = Vec3::ZERO;
+            let mut weighted_c = Vec3::ZERO;
+            let mut total_area = 0.0f32;
+            for &pi in &prims[first..end] {
+                let t = tris[pi as usize];
+                let av = 0.5 * (t.v1 - t.v0).cross(t.v2 - t.v0);
+                let area = av.length();
+                area_vec += av;
+                weighted_c += t.centroid() * area;
+                total_area += area;
+            }
+            let centroid = if total_area > 1e-12 {
+                weighted_c / total_area
+            } else {
+                aabb.center()
+            };
+            dipoles[node_idx] = BvhDipole {
+                centroid,
+                area_vec,
+                radius,
+            };
+            (centroid, area_vec, total_area)
+        } else {
+            let left = node.left_or_first as usize;
+            let right = left + 1;
+            let (lc, la, larea) = Self::compute_dipoles(left, nodes, tris, prims, dipoles);
+            let (rc, ra, rarea) = Self::compute_dipoles(right, nodes, tris, prims, dipoles);
+            let total_area = larea + rarea;
+            let area_vec = la + ra;
+            let centroid = if total_area > 1e-12 {
+                (lc * larea + rc * rarea) / total_area
+            } else {
+                aabb.center()
+            };
+            dipoles[node_idx] = BvhDipole {
+                centroid,
+                area_vec,
+                radius,
+            };
+            (centroid, area_vec, total_area)
         }
     }
 
@@ -454,6 +552,222 @@ impl Bvh {
         }
         best
     }
+
+    /// Closest point on the BVH surface to `p` within `max_dist`, using closest-child-first AABB pruning.
+    pub fn closest_point(&self, p: Vec3, max_dist: f32) -> Option<BvhHit> {
+        if self.nodes.is_empty() || max_dist <= 0.0 {
+            return None;
+        }
+        let mut best_d2 = max_dist * max_dist;
+        let mut best: Option<BvhHit> = None;
+
+        let mut stack: Vec<(usize, f32)> = Vec::with_capacity(64);
+        let root_d2 = aabb_point_dist_sq(
+            Vec3::from(self.nodes[0].min),
+            Vec3::from(self.nodes[0].max),
+            p,
+        );
+        if root_d2 > best_d2 {
+            return None;
+        }
+        stack.push((0, root_d2));
+
+        while let Some((node_idx, lb_d2)) = stack.pop() {
+            if lb_d2 > best_d2 {
+                continue;
+            }
+            let node = self.nodes[node_idx];
+            if node.count > 0 {
+                let first = node.left_or_first as usize;
+                let end = first + node.count as usize;
+                for &pi in &self.prim_indices[first..end] {
+                    let tri = self.tris[pi as usize];
+                    let (q, u, v) = closest_point_on_tri_bary(p, tri.v0, tri.v1, tri.v2);
+                    let d2 = p.distance_squared(q);
+                    if d2 <= best_d2 {
+                        best_d2 = d2;
+                        let w = 1.0 - u - v;
+                        let n_interp = tri.n0 * w + tri.n1 * u + tri.n2 * v;
+                        let normal = if n_interp.length_squared() > 1e-12 {
+                            n_interp.normalize()
+                        } else {
+                            (tri.v1 - tri.v0).cross(tri.v2 - tri.v0).normalize_or_zero()
+                        };
+                        best = Some(BvhHit {
+                            dist: d2.sqrt(),
+                            point: q,
+                            normal,
+                            bary: [u, v],
+                            item_index: tri.item_index,
+                            tri_index: tri.tri_index,
+                        });
+                    }
+                }
+            } else {
+                let left = node.left_or_first as usize;
+                let right = left + 1;
+                let dl = aabb_point_dist_sq(
+                    Vec3::from(self.nodes[left].min),
+                    Vec3::from(self.nodes[left].max),
+                    p,
+                );
+                let dr = aabb_point_dist_sq(
+                    Vec3::from(self.nodes[right].min),
+                    Vec3::from(self.nodes[right].max),
+                    p,
+                );
+                // Push farther child first so closer child is popped first
+                if dl <= dr {
+                    if dr <= best_d2 {
+                        stack.push((right, dr));
+                    }
+                    if dl <= best_d2 {
+                        stack.push((left, dl));
+                    }
+                } else {
+                    if dl <= best_d2 {
+                        stack.push((left, dl));
+                    }
+                    if dr <= best_d2 {
+                        stack.push((right, dr));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Evaluate the Generalized Winding Number `w(p)` via exact Van Oosterom–Strackee solid angles
+    /// on near triangles and dipole approximation on far interior nodes (`dist > 2 * radius`),
+    /// bounded by deterministic `visit_cap`.
+    ///
+    /// Returns `(winding_number, capped)` where `winding_number ≈ 1.0` inside an outward-wound
+    /// closed solid and `≈ 0.0` outside.
+    pub fn winding_number(&self, p: Vec3, visit_cap: u32) -> (f32, bool) {
+        if self.nodes.is_empty() {
+            return (0.0, false);
+        }
+        let pd = glam::DVec3::new(p.x as f64, p.y as f64, p.z as f64);
+        let mut solid_angle_sum = 0.0f64;
+        let mut visits = 0u32;
+        let mut capped = false;
+        let mut stack: Vec<usize> = Vec::with_capacity(64);
+        stack.push(0);
+
+        while let Some(node_idx) = stack.pop() {
+            if visits >= visit_cap {
+                capped = true;
+                break;
+            }
+            visits += 1;
+            let node = self.nodes[node_idx];
+            if node.count == 0 {
+                let dip = self.dipoles[node_idx];
+                let d_vec = glam::DVec3::new(
+                    dip.centroid.x as f64 - pd.x,
+                    dip.centroid.y as f64 - pd.y,
+                    dip.centroid.z as f64 - pd.z,
+                );
+                let dist_sq = d_vec.length_squared();
+                let thresh = 2.2 * (dip.radius as f64);
+                if dist_sq > thresh * thresh && dist_sq > 1e-12 {
+                    let dist = dist_sq.sqrt();
+                    let av = glam::DVec3::new(
+                        dip.area_vec.x as f64,
+                        dip.area_vec.y as f64,
+                        dip.area_vec.z as f64,
+                    );
+                    solid_angle_sum += d_vec.dot(av) / (dist_sq * dist);
+                    continue;
+                }
+                let left = node.left_or_first as usize;
+                stack.push(left + 1);
+                stack.push(left);
+            } else {
+                let first = node.left_or_first as usize;
+                let end = first + node.count as usize;
+                for &pi in &self.prim_indices[first..end] {
+                    let tri = self.tris[pi as usize];
+                    solid_angle_sum += tri_solid_angle(pd, tri.v0, tri.v1, tri.v2);
+                }
+            }
+        }
+        let w = (solid_angle_sum / (4.0 * std::f64::consts::PI)) as f32;
+        (w, capped)
+    }
+}
+
+#[inline]
+fn aabb_point_dist_sq(min: Vec3, max: Vec3, p: Vec3) -> f32 {
+    let clamped = p.clamp(min, max);
+    p.distance_squared(clamped)
+}
+
+/// Van Oosterom–Strackee (1983) exact signed solid angle of triangle `(v0, v1, v2)` as seen from `p`.
+#[inline]
+fn tri_solid_angle(p: glam::DVec3, v0: Vec3, v1: Vec3, v2: Vec3) -> f64 {
+    let a = glam::DVec3::new(v0.x as f64, v0.y as f64, v0.z as f64) - p;
+    let b = glam::DVec3::new(v1.x as f64, v1.y as f64, v1.z as f64) - p;
+    let c = glam::DVec3::new(v2.x as f64, v2.y as f64, v2.z as f64) - p;
+    let la = a.length();
+    let lb = b.length();
+    let lc = c.length();
+    if la < 1e-12 || lb < 1e-12 || lc < 1e-12 {
+        return 0.0;
+    }
+    let num = a.dot(b.cross(c));
+    let den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+    2.0 * num.atan2(den)
+}
+
+/// Closest point on triangle `(a, b, c)` returning `(point, bary_u, bary_v)` where `q = (1-u-v)*a + u*b + v*c`.
+#[inline]
+fn closest_point_on_tri_bary(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32, f32) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, 0.0, 0.0);
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, 1.0, 0.0);
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let u = d1 / (d1 - d3);
+        return (a + ab * u, u, 0.0);
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, 0.0, 1.0);
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let v = d2 / (d2 - d6);
+        return (a + ac * v, 0.0, v);
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (b + (c - b) * w, 1.0 - w, w);
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let u = vb * denom;
+    let v = vc * denom;
+    (a + ab * u + ac * v, u, v)
 }
 
 #[inline]

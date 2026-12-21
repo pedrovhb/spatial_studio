@@ -7,7 +7,7 @@ use studio_export::{export_glb, export_html, export_usda};
 use studio_ir::{CameraSpec, SceneCompiler, View};
 use studio_lang::Project;
 use studio_pathtrace::PathTracer;
-use studio_render::{RenderMode, WgpuRenderer};
+use studio_render::{PassMode, RenderMode, WgpuRenderer};
 
 #[derive(Parser)]
 #[command(
@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Render a single PBR or diagnostic frame to PNG.
+    /// Render a single PBR, stylized, or intrinsic AOV frame to PNG (raster or --pathtrace).
     Render {
         source: PathBuf,
         #[arg(short, long, default_value = "out.png")]
@@ -35,6 +35,16 @@ enum Commands {
         height: u32,
         #[arg(long, default_value = "lit")]
         mode: String,
+        /// Intrinsic AOV pass: albedo | normal | direct | shadow | indirect | final
+        #[arg(long)]
+        pass: Option<String>,
+        /// Use WGSL compute BVH path tracer instead of rasterizer.
+        #[arg(long, default_value_t = false)]
+        pathtrace: bool,
+        #[arg(long, default_value_t = 16)]
+        spp: u32,
+        #[arg(long, default_value_t = 5)]
+        bounces: u32,
         #[arg(long, default_value_t = 0.0)]
         time: f32,
         #[arg(long)]
@@ -43,6 +53,12 @@ enum Commands {
         el: Option<f32>,
         #[arg(long, default_value_t = false)]
         ortho: bool,
+        /// Run deterministic compile-time BVH spatial verification alongside rendering.
+        #[arg(long, default_value_t = false)]
+        verify: bool,
+        /// Optional path to write structured spatial verification JSON report.
+        #[arg(long)]
+        verify_json: Option<PathBuf>,
     },
     /// Render a 2x2 turnaround contact sheet (Front / Right / Top / 3-4 Hero).
     Sheet {
@@ -73,6 +89,9 @@ enum Commands {
         spp: u32,
         #[arg(long, default_value_t = 5)]
         bounces: u32,
+        /// Intrinsic AOV pass: albedo | normal | direct | shadow | indirect | final
+        #[arg(long, default_value = "final")]
+        pass: String,
         #[arg(long, default_value_t = 0.0)]
         time: f32,
     },
@@ -132,6 +151,32 @@ enum Commands {
         #[arg(long, default_value_t = 0.0)]
         time: f32,
     },
+    /// Run deterministic compile-time BVH spatial verification (overlaps, floating parts, gaps).
+    Check {
+        source: PathBuf,
+        #[arg(long)]
+        screen: Option<String>,
+        #[arg(long, default_value_t = 0.0)]
+        time: f32,
+        /// Emit structured machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Flush-contact / penetration threshold in mm (overlaps <= tol_mm ignored).
+        #[arg(long)]
+        tol_mm: Option<f32>,
+        /// Floating gap threshold in mm (gaps in (tol_mm, gap_mm] flagged as near_miss_gap; > gap_mm as floating).
+        #[arg(long)]
+        gap_mm: Option<f32>,
+        /// Also check overlaps between sibling primitives inside the same non-root parent group/def.
+        #[arg(long, default_value_t = false)]
+        check_internal: bool,
+        /// Maximum findings to report.
+        #[arg(long, default_value_t = 200)]
+        max_findings: usize,
+        /// Run full render compilation (CPU vertex-AO bake + PBR textures) instead of fast geometry-only check mode.
+        #[arg(long, default_value_t = false)]
+        full_compile: bool,
+    },
     /// Benchmark cold build vs. cached incremental single-definition edit vs. 4D time scrub.
     Bench {
         source: PathBuf,
@@ -188,6 +233,92 @@ fn resolve_view(
     }
 }
 
+fn verify_report_json(
+    source: &PathBuf,
+    scr: &str,
+    geometry_only: bool,
+    world: &studio_ir::CompiledWorld,
+    report: &studio_ir::VerifyReport,
+) -> serde_json::Value {
+    serde_json::json!({
+        "source": source.display().to_string(),
+        "screen": scr,
+        "geometry_only": geometry_only,
+        "parts": world.instances.len(),
+        "unique_meshes": world.meshes.len(),
+        "triangles": world.triangle_count,
+        "materials": world.materials.len(),
+        "textures": world.textures.len(),
+        "compile_stats": world.stats,
+        "parts_checked": report.parts_checked,
+        "parts_excluded_bounds0": report.parts_excluded_bounds0,
+        "pairs_broadphase": report.pairs_broadphase,
+        "pairs_narrowphase": report.pairs_narrowphase,
+        "unique_pairs_tested": report.unique_pairs_tested,
+        "budget_capped_pairs": report.budget_capped_pairs,
+        "budget_capped": report.budget_capped,
+        "verify_ms": report.verify_ms,
+        "overlaps": report.overlaps,
+        "floating": report.floating,
+        "near_miss_gaps": report.near_miss_gaps,
+        "tol_mm": report.tol_mm,
+        "gap_mm": report.gap_mm,
+        "findings": report.findings,
+    })
+}
+
+fn print_verify_report(
+    source: &PathBuf,
+    scr: &str,
+    geometry_only: bool,
+    world: &studio_ir::CompiledWorld,
+    report: &studio_ir::VerifyReport,
+) {
+    println!(
+        "Spatial check '{}' ({}): parts_checked={} (bounds=0 excluded={}), broadphase={}, narrowphase={} (unique={}), capped={}, verify={:.2}ms (compile={:.1}ms, geom_only={})",
+        scr,
+        source.display(),
+        report.parts_checked,
+        report.parts_excluded_bounds0,
+        report.pairs_broadphase,
+        report.pairs_narrowphase,
+        report.unique_pairs_tested,
+        report.budget_capped_pairs,
+        report.verify_ms,
+        world.stats.compile_ms,
+        geometry_only,
+    );
+    println!(
+        "Summary: overlaps={} (> {:.1}mm), floating={} (> {:.1}mm), near_miss_gaps={}",
+        report.overlaps,
+        report.tol_mm,
+        report.floating,
+        report.gap_mm,
+        report.near_miss_gaps
+    );
+    for (idx, f) in report.findings.iter().take(25).enumerate() {
+        println!(
+            "  {:2}. [{:?}/{:?}] {} <-> {} | {:.2} mm @ [{:.3}, {:.3}, {:.3}] | {}",
+            idx + 1,
+            f.severity,
+            f.kind,
+            f.part_a,
+            f.part_b,
+            f.metric_mm,
+            f.point[0],
+            f.point[1],
+            f.point[2],
+            f.suggested_cut
+        );
+    }
+    if report.findings.len() > 25 {
+        println!(
+            "  ... +{} more findings (use --json for full list)",
+            report.findings.len() - 25
+        );
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -198,39 +329,119 @@ fn main() -> Result<()> {
             width,
             height,
             mode,
+            pass,
+            pathtrace,
+            spp,
+            bounces,
             time,
             az,
             el,
             ortho,
+            verify,
+            verify_json,
         } => {
             let (project, scr) = load_project(&source, screen)?;
-            let rmode = RenderMode::from_name(&mode)
-                .ok_or_else(|| anyhow::anyhow!("unknown render mode '{mode}'"))?;
+            let pass_mode = match pass.as_deref() {
+                Some(p) => Some(
+                    PassMode::from_name(p).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unknown pass '{p}' (expected albedo|normal|direct|shadow|indirect|final)"
+                        )
+                    })?,
+                ),
+                None => None,
+            };
             let mut compiler = make_compiler(&source);
             let world = compiler.compile(&project, &scr, time)?;
-            let mut renderer = WgpuRenderer::new(width, height)?;
             let view = resolve_view(&world, az, el, ortho);
-            let (img, gpu_ms) = renderer.render(&world, view, (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)), rmode)?;
+            let cuts = (Vec3::splat(-1.0e6), Vec3::splat(1.0e6));
             if let Some(p) = out.parent() {
                 if !p.as_os_str().is_empty() {
                     std::fs::create_dir_all(p)?;
                 }
             }
-            img.save(&out)?;
-            println!(
-                "Rendered {} ({}x{}, mode={}, t={:.2}s) -> {} | parts={}, tris={}, compile={:.1}ms, gpu={:.1}ms, adapter={}",
-                scr,
-                width,
-                height,
-                mode,
-                time,
-                out.display(),
-                world.instances.len(),
-                world.triangle_count,
-                world.stats.compile_ms,
-                gpu_ms,
-                renderer.ctx.adapter_name
-            );
+            if pathtrace {
+                let pmode = pass_mode.unwrap_or(PassMode::Final);
+                let space = world.build_space();
+                let renderer = WgpuRenderer::new(64, 64)?;
+                let pt = PathTracer::new(&renderer.ctx);
+                let (img, pt_ms) = pt.render_with_options(
+                    &renderer.ctx,
+                    &world,
+                    &space,
+                    view,
+                    width,
+                    height,
+                    spp,
+                    bounces,
+                    cuts,
+                    pmode,
+                )?;
+                img.save(&out)?;
+                println!(
+                    "Path-traced {} ({}x{}, pass={}, {} spp, {} bounces, t={:.2}s) -> {} | parts={}, tris={}, compile={:.1}ms, pt={:.1}ms, adapter={}",
+                    scr,
+                    width,
+                    height,
+                    pmode.name(),
+                    spp,
+                    bounces,
+                    time,
+                    out.display(),
+                    world.instances.len(),
+                    world.triangle_count,
+                    world.stats.compile_ms,
+                    pt_ms,
+                    renderer.ctx.adapter_name
+                );
+            } else {
+                let rmode = if let Some(pm) = pass_mode {
+                    pm.to_render_mode()
+                } else {
+                    RenderMode::from_name(&mode)
+                        .ok_or_else(|| anyhow::anyhow!("unknown render mode '{mode}'"))?
+                };
+                let mut renderer = WgpuRenderer::new(width, height)?;
+                let (img, gpu_ms) = renderer.render(&world, view, cuts, rmode)?;
+                img.save(&out)?;
+                println!(
+                    "Rendered {} ({}x{}, mode={}, t={:.2}s) -> {} | parts={}, tris={}, compile={:.1}ms, gpu={:.1}ms, adapter={}",
+                    scr,
+                    width,
+                    height,
+                    rmode.name(),
+                    time,
+                    out.display(),
+                    world.instances.len(),
+                    world.triangle_count,
+                    world.stats.compile_ms,
+                    gpu_ms,
+                    renderer.ctx.adapter_name
+                );
+            }
+            if verify || verify_json.is_some() {
+                let cfg = world.verify_config.clone().unwrap_or_default();
+                let report = world.verify(&cfg);
+                if verify {
+                    print_verify_report(&source, &scr, false, &world, &report);
+                }
+                if let Some(vpath) = verify_json {
+                    if let Some(parent) = vpath.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let json_val = verify_report_json(&source, &scr, false, &world, &report);
+                    std::fs::write(&vpath, serde_json::to_string_pretty(&json_val)?)?;
+                    println!(
+                        "Verify JSON -> {} (overlaps={}, floating={}, near_miss_gaps={})",
+                        vpath.display(),
+                        report.overlaps,
+                        report.floating,
+                        report.near_miss_gaps
+                    );
+                }
+            }
         }
         Commands::Sheet {
             source,
@@ -272,16 +483,33 @@ fn main() -> Result<()> {
             height,
             spp,
             bounces,
+            pass,
             time,
         } => {
             let (project, scr) = load_project(&source, screen)?;
+            let pmode = PassMode::from_name(&pass).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown pass '{pass}' (expected albedo|normal|direct|shadow|indirect|final)"
+                )
+            })?;
             let mut compiler = make_compiler(&source);
             let world = compiler.compile(&project, &scr, time)?;
             let space = world.build_space();
             let renderer = WgpuRenderer::new(64, 64)?;
             let pt = PathTracer::new(&renderer.ctx);
             let view = resolve_view(&world, None, None, false);
-            let (img, pt_ms) = pt.render(&renderer.ctx, &world, &space, view, width, height, spp, bounces)?;
+            let (img, pt_ms) = pt.render_with_options(
+                &renderer.ctx,
+                &world,
+                &space,
+                view,
+                width,
+                height,
+                spp,
+                bounces,
+                (Vec3::splat(-1.0e6), Vec3::splat(1.0e6)),
+                pmode,
+            )?;
             if let Some(p) = out.parent() {
                 if !p.as_os_str().is_empty() {
                     std::fs::create_dir_all(p)?;
@@ -289,10 +517,11 @@ fn main() -> Result<()> {
             }
             img.save(&out)?;
             println!(
-                "Path-traced {} ({}x{}, {} spp, {} bounces) -> {} | tris={}, pt={:.1}ms, adapter={}",
+                "Path-traced {} ({}x{}, pass={}, {} spp, {} bounces) -> {} | tris={}, pt={:.1}ms, adapter={}",
                 scr,
                 width,
                 height,
+                pmode.name(),
                 spp,
                 bounces,
                 out.display(),
@@ -419,6 +648,45 @@ fn main() -> Result<()> {
             let world = compiler.compile(&project, &scr, time)?;
             let space = world.build_space();
             println!("{}", space.measure(&path)?);
+        }
+        Commands::Check {
+            source,
+            screen,
+            time,
+            json,
+            tol_mm,
+            gap_mm,
+            check_internal,
+            max_findings,
+            full_compile,
+        } => {
+            let (project, scr) = load_project(&source, screen)?;
+            let mut compiler = make_compiler(&source);
+            let compile_opts = if full_compile {
+                studio_ir::CompileOptions::full()
+            } else {
+                studio_ir::CompileOptions::geometry_only()
+            };
+            let world = compiler.compile_with_options(&project, &scr, time, compile_opts)?;
+            let mut cfg = world.verify_config.clone().unwrap_or_default();
+            if let Some(t) = tol_mm {
+                cfg.tol_mm = t;
+            }
+            if let Some(g) = gap_mm {
+                cfg.gap_mm = g;
+            }
+            if check_internal {
+                cfg.ignore_same_parent = false;
+                cfg.ignore_scatter_overlaps = false;
+            }
+            cfg.max_findings = max_findings;
+            let report = world.verify(&cfg);
+            if json {
+                let out = verify_report_json(&source, &scr, !full_compile, &world, &report);
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print_verify_report(&source, &scr, !full_compile, &world, &report);
+            }
         }
         Commands::Bench {
             source,

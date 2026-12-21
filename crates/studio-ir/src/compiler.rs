@@ -1,6 +1,6 @@
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,19 +16,65 @@ use studio_geom::primitives::{
 use studio_geom::scatter::{drape_cloth, scatter_on_mesh, ScatterSample};
 use studio_geom::sdf::{polygonize_sdf, NoiseKind, SdfNode};
 use studio_geom::subd::{build_subd_loft_cage, mirror_cage, subdivide_catmull_clark, ControlCage};
-use studio_lang::wgsl::{emit_wgsl_expr, hex_to_linear_rgb, WgslEmitCtx, WgslType};
+use studio_lang::wgsl::hex_to_linear_rgb;
 use studio_lang::{
-    eval_expr, parse_expr, parse_fn_decl, parse_program, EvalContext, Project, Statement, Value,
+    eval_expr, parse_attach_words, parse_expr, parse_fn_decl, parse_let_binding, parse_place_words,
+    parse_program, parse_project_call, parse_rig_stmt, parse_seat_words, parse_span_words,
+    EvalContext, Expr, Project, Statement, Value,
 };
 
-use crate::query::CameraSpec;
-use crate::{
-    CompiledWorld, EnvMapHdr, InstanceIr, IrError, LightIr, MaterialIr, Result, SkyIr, TimelineIr,
+use crate::material::compile_material_with_inheritance;
+use crate::ports::{
+    canonical_ports_for_aabb, canonical_ports_for_mesh, compute_attach_transform,
+    compute_seat_transform, extract_isotropic_scale, orthogonalize_tangent, project_onto_bvh,
+    AttachAlign, PortFrame, PortSnapKind,
 };
+use crate::query::CameraSpec;
+use crate::rig::{parse_response_ir, parse_rig_block, resolve_rig, RigSpec};
+use crate::{
+    CompiledWorld, ContactKind, ContactLink, EnvMapHdr, InstanceIr, IrError, JointSpec, LightIr,
+    MaterialIr, ResponseIr, Result, SkyIr, TimelineIr, TransformNode, VerifyConfig,
+};
+
+/// Optional compilation mode knobs (e.g., fast geometry-only compilation for `spatial-studio check`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CompileOptions {
+    /// Skip CPU vertex-AO/curvature baking (keeps exact geometry, bounds, provenance, and content_hash).
+    pub skip_ao_bake: bool,
+    /// Skip decoding/rendering PBR-only 2D textures & HDRI envmaps while STILL decoding any textures
+    /// referenced by geometry generators (`relief_mesh`, `cutout_mesh`).
+    pub skip_pbr_textures: bool,
+}
+
+impl CompileOptions {
+    pub const fn full() -> Self {
+        Self {
+            skip_ao_bake: false,
+            skip_pbr_textures: false,
+        }
+    }
+
+    pub const fn geometry_only() -> Self {
+        Self {
+            skip_ao_bake: true,
+            skip_pbr_textures: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileStats {
     pub compile_ms: f64,
+    #[serde(default)]
+    pub parse_eval_ms: f64,
+    #[serde(default)]
+    pub assets_ms: f64,
+    #[serde(default)]
+    pub geom_ms: f64,
+    #[serde(default)]
+    pub ao_bake_ms: f64,
+    #[serde(default)]
+    pub ir_overhead_ms: f64,
     pub mesh_cache_hits: usize,
     pub mesh_cache_misses: usize,
     pub tex_cache_hits: usize,
@@ -46,9 +92,11 @@ pub struct SceneCompiler {
     tex_cache: HashMap<String, Arc<Texture2d>>,
     envmap_cache: HashMap<String, Arc<EnvMapHdr>>,
     mesh_cache: HashMap<String, Arc<Mesh>>,
+    mesh_cache_noao: HashMap<String, Arc<Mesh>>,
     scatter_cache: HashMap<String, Vec<ScatterSample>>,
     pub bake_ao_rays: usize,
     pub base_dir: Option<PathBuf>,
+    skip_ao_bake_active: bool,
 }
 
 impl Default for SceneCompiler {
@@ -64,9 +112,11 @@ impl SceneCompiler {
             tex_cache: HashMap::new(),
             envmap_cache: HashMap::new(),
             mesh_cache: HashMap::new(),
+            mesh_cache_noao: HashMap::new(),
             scatter_cache: HashMap::new(),
             bake_ao_rays: 12,
             base_dir: None,
+            skip_ao_bake_active: false,
         }
     }
 
@@ -97,7 +147,18 @@ impl SceneCompiler {
     }
 
     pub fn compile(&mut self, project: &Project, screen: &str, time: f32) -> Result<CompiledWorld> {
+        self.compile_with_options(project, screen, time, CompileOptions::default())
+    }
+
+    pub fn compile_with_options(
+        &mut self,
+        project: &Project,
+        screen: &str,
+        time: f32,
+        options: CompileOptions,
+    ) -> Result<CompiledWorld> {
         let t0 = Instant::now();
+        self.skip_ao_bake_active = options.skip_ao_bake;
         let mut stats = CompileStats::default();
 
         // 1. Incrementally parse only definitions whose source text changed
@@ -123,9 +184,13 @@ impl SceneCompiler {
             return Err(IrError::Compile(format!("unknown target screen '{screen}'")));
         }
 
-        // 1.5 Evaluate top-level `const` / `let` constants and `fn` pure helper functions
+        // 1.5 Evaluate top-level `const` / `let` constants, `fn` pure helper functions, `verify`, `rig`, and `response`
         let mut base_env = EvalContext::default();
         let mut globals_hasher = blake3::Hasher::new();
+        let mut verify_config: Option<VerifyConfig> = None;
+        let mut rig_defs: HashMap<String, RigSpec> = HashMap::new();
+        let mut top_anon_rig: Option<RigSpec> = None;
+        let mut response = ResponseIr::default();
         for name in &project.order {
             if let Some(stmt) = defs.get(name) {
                 match stmt.op.as_str() {
@@ -140,61 +205,101 @@ impl SceneCompiler {
                         base_env.set_fn(fname, ufn);
                         globals_hasher.update(project.sources[name].as_bytes());
                     }
+                    "verify" => {
+                        verify_config = Some(parse_verify_block(stmt, &base_env)?);
+                    }
+                    "rig" => {
+                        let ruse = parse_rig_stmt(stmt)?;
+                        let spec = parse_rig_block(None, stmt, &ruse.opts, &base_env)?;
+                        if let Some(rname) = ruse.name {
+                            rig_defs.insert(rname, spec);
+                        } else {
+                            top_anon_rig = Some(spec);
+                        }
+                    }
+                    "response" => {
+                        response = parse_response_ir(stmt, &base_env)?;
+                    }
                     _ => {}
                 }
             }
         }
         let globals_hash = globals_hasher.finalize().to_hex().to_string();
+        stats.parse_eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Determine which textures are required by geometry generators (`relief_mesh` / `cutout_mesh`)
+        // so fast geometry-only check mode skips PBR-only textures while preserving exact geometry!
+        let geom_tex_needed: Option<HashSet<String>> = if options.skip_pbr_textures {
+            Some(collect_geom_texture_names(&defs, screen))
+        } else {
+            None
+        };
 
         // 2. Compile 2D textures (`tex` procedural blocks or external `image` / `tex name "path"`)
+        let t_assets = Instant::now();
         let mut textures: Vec<Arc<Texture2d>> = Vec::new();
         let mut tex_map: HashMap<String, u32> = HashMap::new();
         for name in &project.order {
             if let Some(stmt) = defs.get(name) {
                 if stmt.op == "tex" || stmt.op == "image" {
-                    let is_external = stmt.op == "image" || stmt.block.is_none();
-                    let tex = if is_external {
-                        let (raw_path, crop, is_linear, max_size) =
-                            parse_image_tex_stmt(stmt, &base_env)?;
-                        let resolved = self.resolve_asset_path(&raw_path);
-                        let sig = file_meta_sig(&resolved)?;
-                        let key = blake3::hash(
-                            format!(
-                                "img:{name}:{}:{sig}:{crop:?}:{is_linear}:{max_size:?}",
-                                resolved.display()
-                            )
-                            .as_bytes(),
-                        )
-                        .to_hex()
-                        .to_string();
-                        if let Some(hit) = self.tex_cache.get(&key) {
-                            stats.tex_cache_hits += 1;
-                            Arc::clone(hit)
-                        } else {
-                            stats.tex_cache_misses += 1;
-                            let loaded = Arc::new(load_image_texture(
-                                name.clone(),
-                                &resolved,
-                                crop,
-                                is_linear,
-                                max_size,
-                            )?);
-                            self.tex_cache.insert(key, Arc::clone(&loaded));
-                            loaded
-                        }
+                    let skip_this_tex = geom_tex_needed
+                        .as_ref()
+                        .map(|needed| !needed.contains(name))
+                        .unwrap_or(false);
+                    let tex = if skip_this_tex {
+                        Arc::new(Texture2d {
+                            name: name.clone(),
+                            width: 1,
+                            height: 1,
+                            size: 1,
+                            rgba: vec![255, 255, 255, 255],
+                            is_linear: false,
+                        })
                     } else {
-                        let src = &project.sources[name];
-                        let key = blake3::hash(format!("{globals_hash}:{src}").as_bytes())
+                        let is_external = stmt.op == "image" || stmt.block.is_none();
+                        if is_external {
+                            let (raw_path, crop, is_linear, max_size) =
+                                parse_image_tex_stmt(stmt, &base_env)?;
+                            let resolved = self.resolve_asset_path(&raw_path);
+                            let sig = file_meta_sig(&resolved)?;
+                            let key = blake3::hash(
+                                format!(
+                                    "img:{name}:{}:{sig}:{crop:?}:{is_linear}:{max_size:?}",
+                                    resolved.display()
+                                )
+                                .as_bytes(),
+                            )
                             .to_hex()
                             .to_string();
-                        if let Some(hit) = self.tex_cache.get(&key) {
-                            stats.tex_cache_hits += 1;
-                            Arc::clone(hit)
+                            if let Some(hit) = self.tex_cache.get(&key) {
+                                stats.tex_cache_hits += 1;
+                                Arc::clone(hit)
+                            } else {
+                                stats.tex_cache_misses += 1;
+                                let loaded = Arc::new(load_image_texture(
+                                    name.clone(),
+                                    &resolved,
+                                    crop,
+                                    is_linear,
+                                    max_size,
+                                )?);
+                                self.tex_cache.insert(key, Arc::clone(&loaded));
+                                loaded
+                            }
                         } else {
-                            stats.tex_cache_misses += 1;
-                            let rendered = Arc::new(render_texture_with_ctx(stmt, &base_env)?);
-                            self.tex_cache.insert(key, Arc::clone(&rendered));
-                            rendered
+                            let src = &project.sources[name];
+                            let key = blake3::hash(format!("{globals_hash}:{src}").as_bytes())
+                                .to_hex()
+                                .to_string();
+                            if let Some(hit) = self.tex_cache.get(&key) {
+                                stats.tex_cache_hits += 1;
+                                Arc::clone(hit)
+                            } else {
+                                stats.tex_cache_misses += 1;
+                                let rendered = Arc::new(render_texture_with_ctx(stmt, &base_env)?);
+                                self.tex_cache.insert(key, Arc::clone(&rendered));
+                                rendered
+                            }
                         }
                     };
                     let id = textures.len() as u32;
@@ -204,28 +309,45 @@ impl SceneCompiler {
             }
         }
 
-        // 3. Compile materials (`mat`)
+        // 3. Compile materials (`mat`) with `extends` inheritance, layered weathering & `mat_params` hoisting
         let mut materials: Vec<MaterialIr> = Vec::new();
         let mut mat_map: HashMap<String, u32> = HashMap::new();
+        let mut mat_params: Vec<[f32; 4]> = Vec::new();
         for name in &project.order {
             if let Some(stmt) = defs.get(name) {
                 if stmt.op == "mat" {
                     let id = materials.len() as u32;
-                    let mat = compile_material(id, name, stmt, &tex_map, &base_env)?;
+                    let mut mat =
+                        compile_material_with_inheritance(id, name, &defs, &tex_map, &base_env)?;
+                    mat.param_offset = mat_params.len() as u32;
+                    mat_params.extend_from_slice(&mat.param_slots);
                     mat_map.insert(name.clone(), id);
                     materials.push(mat);
                 }
             }
         }
+        stats.assets_ms = t_assets.elapsed().as_secs_f64() * 1000.0;
 
         // 4. Expand target screen (or `mat` preview sphere / `tex` preview quad)
         let mut meshes: Vec<Arc<Mesh>> = Vec::new();
-        let mut mesh_id_map: HashMap<usize, u32> = HashMap::new();
+        let mut mesh_id_map: HashMap<[u8; 32], u32> = HashMap::new();
         let mut instances: Vec<InstanceIr> = Vec::new();
+        let mut nodes: Vec<TransformNode> = vec![TransformNode {
+            id: 0,
+            name: "root".into(),
+            parent: None,
+            local_static: Mat4::IDENTITY,
+            joint: None,
+            world_matrix: Mat4::IDENTITY,
+        }];
+        let mut contact_links: Vec<ContactLink> = Vec::new();
         let mut lights: Vec<LightIr> = Vec::new();
         let mut camera: Option<CameraSpec> = None;
         let mut sky = SkyIr::default();
         let mut timeline = TimelineIr::default();
+        let mut pending_rigs: Vec<RigSpec> = Vec::new();
+        let mut explicit_sun_authored = false;
+        let mut rig_warnings: Vec<String> = Vec::new();
 
         let target_stmt = defs[screen].clone();
         if target_stmt.op == "mat" {
@@ -243,6 +365,7 @@ impl SceneCompiler {
                 material_id: mat_id,
                 path: "preview:1".into(),
                 include_in_bounds: true,
+                node_id: 0,
             });
         } else if target_stmt.op == "tex" || target_stmt.op == "image" {
             sky.studio_ibl = true;
@@ -270,6 +393,7 @@ impl SceneCompiler {
                 material_id: mat_id,
                 path: "tex_quad:1".into(),
                 include_in_bounds: true,
+                node_id: 0,
             });
         } else {
             if screen != "scene" {
@@ -294,27 +418,76 @@ impl SceneCompiler {
                 meshes: &mut meshes,
                 mesh_id_map: &mut mesh_id_map,
                 instances: &mut instances,
+                nodes: &mut nodes,
+                contact_links: &mut contact_links,
+                verify_config: &mut verify_config,
                 lights: &mut lights,
                 camera: &mut camera,
                 sky: &mut sky,
+                response: &mut response,
+                rig_defs: &rig_defs,
+                pending_rigs: &mut pending_rigs,
+                explicit_sun_authored: &mut explicit_sun_authored,
                 timeline: &mut timeline,
                 stats: &mut stats,
                 stack: Vec::new(),
                 work: 0,
                 include_in_bounds: true,
+                skip_ao_bake: options.skip_ao_bake,
+                current_node: 0,
+                active_joint_delta: Mat4::IDENTITY,
+                active_joint_node: None,
+                paint_stack: Vec::new(),
+                target_bvh_cache: HashMap::new(),
             };
-            state.expand_def(screen, &BTreeMap::new(), Mat4::IDENTITY, "", &env)?;
+            let mut root_scope = SpatialScope::default();
+            state.expand_def(
+                screen,
+                &BTreeMap::new(),
+                Mat4::IDENTITY,
+                "",
+                &env,
+                &mut root_scope,
+            )?;
         }
 
         if instances.is_empty() {
             return Err(IrError::Compile(format!("'{screen}' produced no geometry")));
         }
 
-        let envmap = if let Some(ref ep) = sky.envmap_path {
+        // Resolve deferred subject-relative `rig` lighting after all geometry & camera are finalized
+        if pending_rigs.is_empty() {
+            if let Some(ref anon) = top_anon_rig {
+                if target_stmt.op == "scene" {
+                    pending_rigs.push(anon.clone());
+                }
+            }
+        }
+        for rig_spec in &pending_rigs {
+            resolve_rig(
+                rig_spec,
+                &instances,
+                camera.as_ref(),
+                explicit_sun_authored,
+                &mut lights,
+                &mut sky,
+                &mut rig_warnings,
+            )?;
+        }
+
+        if mat_params.is_empty() {
+            mat_params.push([0.0; 4]);
+        }
+
+        let t_env = Instant::now();
+        let envmap = if options.skip_pbr_textures {
+            None
+        } else if let Some(ref ep) = sky.envmap_path {
             Some(self.load_envmap_cached(ep)?)
         } else {
             None
         };
+        stats.assets_ms += t_env.elapsed().as_secs_f64() * 1000.0;
 
         let mut bounds = Aabb::empty();
         let mut all_bounds = Aabb::empty();
@@ -333,6 +506,12 @@ impl SceneCompiler {
         }
 
         stats.compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        stats.ir_overhead_ms = (stats.compile_ms
+            - stats.parse_eval_ms
+            - stats.assets_ms
+            - stats.geom_ms
+            - stats.ao_bake_ms)
+            .max(0.0);
         stats.unique_meshes = meshes.len();
         stats.total_instances = instances.len();
         stats.total_triangles = tri_count;
@@ -354,12 +533,18 @@ impl SceneCompiler {
             time,
             meshes,
             materials,
+            mat_params,
             textures,
             envmap,
             instances,
+            nodes,
+            contact_links,
+            verify_config,
             lights,
             camera,
             sky,
+            response,
+            rig_warnings,
             timeline,
             bounds,
             triangle_count: tri_count,
@@ -372,13 +557,30 @@ impl SceneCompiler {
     where
         F: FnOnce() -> studio_geom::Result<Mesh>,
     {
+        if self.skip_ao_bake_active {
+            if let Some(hit) = self.mesh_cache.get(key).or_else(|| self.mesh_cache_noao.get(key)) {
+                stats.mesh_cache_hits += 1;
+                return Ok(Arc::clone(hit));
+            }
+            stats.mesh_cache_misses += 1;
+            let t_geom = Instant::now();
+            let mesh = f()?;
+            stats.geom_ms += t_geom.elapsed().as_secs_f64() * 1000.0;
+            let arc = Arc::new(mesh);
+            self.mesh_cache_noao.insert(key.to_string(), Arc::clone(&arc));
+            return Ok(arc);
+        }
         if let Some(hit) = self.mesh_cache.get(key) {
             stats.mesh_cache_hits += 1;
             return Ok(Arc::clone(hit));
         }
         stats.mesh_cache_misses += 1;
+        let t_geom = Instant::now();
         let mut mesh = f()?;
+        stats.geom_ms += t_geom.elapsed().as_secs_f64() * 1000.0;
+        let t_ao = Instant::now();
         bake_ao_and_curvature(&mut mesh, self.bake_ao_rays);
+        stats.ao_bake_ms += t_ao.elapsed().as_secs_f64() * 1000.0;
         let arc = Arc::new(mesh);
         self.mesh_cache.insert(key.to_string(), Arc::clone(&arc));
         Ok(arc)
@@ -387,402 +589,100 @@ impl SceneCompiler {
 
 fn register_mesh(
     meshes: &mut Vec<Arc<Mesh>>,
-    mesh_id_map: &mut HashMap<usize, u32>,
+    mesh_id_map: &mut HashMap<[u8; 32], u32>,
     mesh: &Arc<Mesh>,
 ) -> u32 {
-    let ptr = Arc::as_ptr(mesh) as usize;
-    if let Some(&id) = mesh_id_map.get(&ptr) {
+    if let Some(&id) = mesh_id_map.get(&mesh.content_hash) {
         return id;
     }
     let id = meshes.len() as u32;
     meshes.push(Arc::clone(mesh));
-    mesh_id_map.insert(ptr, id);
+    mesh_id_map.insert(mesh.content_hash, id);
     id
 }
 
-fn compile_material(
-    id: u32,
-    name: &str,
-    stmt: &Statement,
-    tex_map: &HashMap<String, u32>,
-    base_env: &EvalContext,
-) -> Result<MaterialIr> {
-    let (args, opts) = stmt.split_fields();
-    let mut mat = MaterialIr::solid_color(id, name.to_string(), [0.7, 0.7, 0.7]);
-    let mut wgsl_lines = Vec::new();
-    let mut deform_lines = Vec::new();
-    let mut has_deform = false;
-    let mut emit_ctx = WgslEmitCtx {
-        locals: HashMap::new(),
-        textures: tex_map.clone(),
-        consts: base_env.vars.clone(),
-        fns: base_env.fns.clone(),
-    };
-    let mut deform_emit_ctx = WgslEmitCtx {
-        locals: HashMap::new(),
-        textures: HashMap::new(),
-        consts: base_env.vars.clone(),
-        fns: base_env.fns.clone(),
-    };
-
-    // 1-line shorthand compatibility: `mat name #base [#second mask] [rough=.. metal=.. coat=.. trans=.. ior=.. sss=.. emit=.. alpha=.. bump=..]`
-    if args.len() >= 2 {
-        let c_val = eval_expr(&parse_expr(args[1])?, base_env)?;
-        mat.base_color = hex_to_linear_rgb(c_val.as_str()?).map_err(studio_lang::LangError::from)?;
-    }
-    if args.len() == 4 {
-        let s_val = eval_expr(&parse_expr(args[2])?, base_env)?;
-        let sec = hex_to_linear_rgb(s_val.as_str()?).map_err(studio_lang::LangError::from)?;
-        let mask_ast = parse_expr(args[3])?;
-        let (mask_wgsl, mask_ty) = emit_wgsl_expr(&mask_ast, &emit_ctx)
-            .map_err(|e| annotate_err(studio_lang::LangError::from(e).into(), &format!("mat {name}"), stmt.span.line))?;
-        if mask_ty != WgslType::F32 {
-            return Err(IrError::Compile(format!(
-                "in 'mat {name}' line {}: shorthand mask expression must evaluate to scalar f32, got color/vec3",
-                stmt.span.line
-            )));
-        }
-        wgsl_lines.push(format!("  let l_mask = clamp({mask_wgsl}, 0.0, 1.0);"));
-        wgsl_lines.push(format!(
-            "  out.color = mix(out.color, vec3f({:.6},{:.6},{:.6}), l_mask);",
-            sec[0], sec[1], sec[2]
-        ));
-        wgsl_lines.push("  out.bump = l_mask;".into());
-    }
-    for (k, v) in &opts {
-        let num = eval_expr(&parse_expr(v)?, base_env)?.as_num()? as f32;
-        match *k {
-            "rough" => mat.rough = num.clamp(0.02, 1.0),
-            "metal" => mat.metal = num.clamp(0.0, 1.0),
-            "emit" => mat.emit = num.clamp(0.0, 50.0),
-            "alpha" => mat.alpha = num.clamp(0.01, 1.0),
-            "coat" => mat.coat = num.clamp(0.0, 1.0),
-            "coat_rough" => mat.coat_rough = num.clamp(0.02, 1.0),
-            "trans" => mat.trans = num.clamp(0.0, 1.0),
-            "ior" => mat.ior = num.clamp(1.0, 2.6),
-            "sss" => mat.sss = num.clamp(0.0, 1.0),
-            "bump" => mat.bump_scale = num,
-            "normal_strength" => mat.normal_strength = num.clamp(0.0, 4.0),
-            "alpha_cut" => {
-                mat.alpha_cut = num.clamp(0.0, 1.0);
-                if mat.alpha_cut > 0.0 {
-                    mat.has_alpha_cut = true;
-                }
-            }
-            other => return Err(IrError::Compile(format!("mat '{name}': unknown option '{other}'"))),
+fn collect_geom_texture_names(defs: &BTreeMap<String, Statement>, screen: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    // If the target screen itself is a tex/image preview, keep it
+    if let Some(s) = defs.get(screen) {
+        if s.op == "tex" || s.op == "image" {
+            out.insert(screen.to_string());
         }
     }
-
-    // Block form: `mat name { let ...; color = ...; rough = ...; metal = ...; bump = ...; coat = ...; trans = ...; ior = ...; sss = ...; emit = ...; emit_color = ...; alpha = ...; deform = ...; }`
-    if let Some(block) = &stmt.block {
-        let mut block_hex_colors: Vec<[f32; 3]> = Vec::new();
-        let mut color_was_const = false;
-        for s in &block.statements {
-            if s.op == "let" {
-                // `let var expr` or `let var = expr`
-                let (var, expr_str) = parse_let_or_assign_rhs(&s.words)
-                    .map_err(|e| annotate_err(e, &format!("mat {name}"), s.span.line))?;
-                let ast = parse_expr(&expr_str)
-                    .map_err(|e| annotate_err(e.into(), &format!("mat {name}"), s.span.line))?;
-                collect_hex_colors(&ast, base_env, &mut block_hex_colors);
-                if mat.primary_tex.is_none() {
-                    if let Some(tid) = find_first_sample_tex(&ast, tex_map) {
-                        mat.primary_tex = Some(tid);
-                    }
-                }
-                let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx)
-                    .map_err(|e| annotate_err(studio_lang::LangError::from(e).into(), &format!("mat {name}"), s.span.line))?;
-                emit_ctx.locals.insert(var.clone(), ty);
-                wgsl_lines.push(format!("  let l_{var} = {w};"));
-                // Also expose texture-free locals to vertex `deform` expressions
-                if let Ok((dw, dty)) = emit_wgsl_expr(&ast, &deform_emit_ctx) {
-                    deform_lines.push(format!("  let l_{var} = {dw};"));
-                    deform_emit_ctx.locals.insert(var, dty);
-                }
-                continue;
+    fn walk_stmt(stmt: &Statement, out: &mut HashSet<String>) {
+        let op = stmt.op.as_str();
+        if op == "relief_mesh" || op == "cutout_mesh" {
+            let (args, _) = stmt.split_fields();
+            if args.len() >= 2 {
+                out.insert(strip_quotes(args[1]).to_string());
             }
-            // Channel assignment: `color = expr` or `color expr` or `color=expr`
-            let (chan, expr_str) = if let Some((k, v)) = split_inline_assign(&s.op) {
-                (k.to_string(), v.to_string())
-            } else if s.words.first().map(|w| w.as_str()) == Some("=") && s.words.len() >= 2 {
-                (s.op.clone(), s.words[1..].join(" "))
-            } else if !s.words.is_empty() {
-                (s.op.clone(), s.words.join(" "))
-            } else {
-                return Err(IrError::Compile(format!(
-                    "in 'mat {name}' line {}: expected channel assignment",
-                    s.span.line
-                )));
-            };
-            let ast = parse_expr(&expr_str)
-                .map_err(|e| annotate_err(e.into(), &format!("mat {name}"), s.span.line))?;
-
-            // Vertex deformation channels are evaluated in the vertex shader (`evalDeform`)
-            if matches!(chan.as_str(), "deform" | "deform_x" | "deform_y" | "deform_z") {
-                let (dw, dty) = emit_wgsl_expr(&ast, &deform_emit_ctx).map_err(|e| {
-                    let hint = if expr_str.contains("sample(") {
-                        " (texture sample() is not supported inside vertex deform)"
-                    } else {
-                        ""
-                    };
-                    IrError::Compile(format!(
-                        "in 'mat {name}' line {}: {e}{hint}",
-                        s.span.line
-                    ))
-                })?;
-                match chan.as_str() {
-                    "deform" => match dty {
-                        WgslType::F32 => deform_lines.push(format!("  d_out += in_normal * ({dw});")),
-                        WgslType::Vec3 => deform_lines.push(format!("  d_out += {dw};")),
-                    },
-                    "deform_x" => {
-                        if dty != WgslType::F32 {
-                            return Err(IrError::Compile(format!(
-                                "in 'mat {name}' line {}: channel 'deform_x' expects scalar f32, got vec3/color",
-                                s.span.line
-                            )));
-                        }
-                        deform_lines.push(format!("  d_out.x += {dw};"));
-                    }
-                    "deform_y" => {
-                        if dty != WgslType::F32 {
-                            return Err(IrError::Compile(format!(
-                                "in 'mat {name}' line {}: channel 'deform_y' expects scalar f32, got vec3/color",
-                                s.span.line
-                            )));
-                        }
-                        deform_lines.push(format!("  d_out.y += {dw};"));
-                    }
-                    "deform_z" => {
-                        if dty != WgslType::F32 {
-                            return Err(IrError::Compile(format!(
-                                "in 'mat {name}' line {}: channel 'deform_z' expects scalar f32, got vec3/color",
-                                s.span.line
-                            )));
-                        }
-                        deform_lines.push(format!("  d_out.z += {dw};"));
-                    }
-                    _ => unreachable!(),
-                }
-                has_deform = true;
-                continue;
-            }
-
-            // Track primary texture if `sample(tex, ...)` appears in `color`
-            if chan == "color" {
-                if let Some(tid) = find_first_sample_tex(&ast, tex_map) {
-                    mat.primary_tex = Some(tid);
-                }
-                let mut color_hex = Vec::new();
-                collect_hex_colors(&ast, base_env, &mut color_hex);
-                if !color_hex.is_empty() {
-                    block_hex_colors.extend_from_slice(&color_hex);
-                }
-            }
-            // Also extract constant fallback values when expression has no shader-only vars
-            if let Ok(val) = eval_expr(&ast, base_env) {
-                match (chan.as_str(), val) {
-                    ("color", Value::Str(hex)) => {
-                        if let Ok(rgb) = hex_to_linear_rgb(&hex) {
-                            mat.base_color = rgb;
-                            color_was_const = true;
+        } else if op == "let" {
+            // Check `let x = relief_mesh M tex_name ...` or `let x = cutout_mesh M tex_name ...`
+            if let Ok(lb) = parse_let_binding(stmt) {
+                if let Some(first) = lb.rhs_words.first().map(|s| s.as_str()) {
+                    if first == "relief_mesh" || first == "cutout_mesh" {
+                        let pos: Vec<&str> = lb.rhs_words[1..]
+                            .iter()
+                            .filter(|w| !w.contains('='))
+                            .map(|s| s.as_str())
+                            .collect();
+                        if pos.len() >= 2 {
+                            out.insert(strip_quotes(pos[1]).to_string());
                         }
                     }
-                    ("rough", Value::Num(n)) => mat.rough = (n as f32).clamp(0.02, 1.0),
-                    ("metal", Value::Num(n)) => mat.metal = (n as f32).clamp(0.0, 1.0),
-                    ("emit", Value::Num(n)) => mat.emit = (n as f32).clamp(0.0, 50.0),
-                    ("emit" | "emit_color", Value::Str(hex)) => {
-                        if let Ok(rgb) = hex_to_linear_rgb(&hex) {
-                            mat.emit_color = Some(rgb);
-                            mat.emit = mat.emit.max(1.0);
-                        }
-                    }
-                    ("alpha", Value::Num(n)) => mat.alpha = (n as f32).clamp(0.0, 1.0),
-                    ("coat", Value::Num(n)) => mat.coat = (n as f32).clamp(0.0, 1.0),
-                    ("coat_rough", Value::Num(n)) => mat.coat_rough = (n as f32).clamp(0.02, 1.0),
-                    ("trans", Value::Num(n)) => mat.trans = (n as f32).clamp(0.0, 1.0),
-                    ("ior", Value::Num(n)) => mat.ior = (n as f32).clamp(1.0, 2.6),
-                    ("sss", Value::Num(n)) => mat.sss = (n as f32).clamp(0.0, 1.0),
-                    ("bump_scale", Value::Num(n)) => mat.bump_scale = n as f32,
-                    ("normal_strength", Value::Num(n)) => mat.normal_strength = (n as f32).clamp(0.0, 4.0),
-                    ("alpha_cut", Value::Num(n)) => {
-                        mat.alpha_cut = (n as f32).clamp(0.0, 1.0);
-                        if mat.alpha_cut > 0.0 {
-                            mat.has_alpha_cut = true;
-                        }
-                    }
-                    _ => {}
-                }
-            } else if let Some(mid) = extract_clamp_midpoint(&ast, base_env) {
-                match chan.as_str() {
-                    "rough" => mat.rough = mid.clamp(0.02, 1.0),
-                    "metal" => mat.metal = mid.clamp(0.0, 1.0),
-                    _ => {}
-                }
-            }
-            let (w, ty) = emit_wgsl_expr(&ast, &emit_ctx)
-                .map_err(|e| annotate_err(studio_lang::LangError::from(e).into(), &format!("mat {name}"), s.span.line))?;
-            let require_f32 = |ch: &str| -> Result<()> {
-                if ty != WgslType::F32 {
-                    Err(IrError::Compile(format!(
-                        "in 'mat {name}' line {}: channel '{ch}' expects scalar f32, got color/vec3",
-                        s.span.line
-                    )))
-                } else {
-                    Ok(())
-                }
-            };
-            match chan.as_str() {
-                "color" => {
-                    let expr_v3 = if ty == WgslType::Vec3 { w } else { format!("vec3f({w})") };
-                    wgsl_lines.push(format!("  out.color = {expr_v3};"));
-                }
-                "rough" => {
-                    require_f32("rough")?;
-                    wgsl_lines.push(format!("  out.rough = clamp({w}, 0.02, 1.0);"));
-                }
-                "metal" => {
-                    require_f32("metal")?;
-                    wgsl_lines.push(format!("  out.metal = clamp({w}, 0.0, 1.0);"));
-                }
-                "emit" => match ty {
-                    WgslType::F32 => {
-                        wgsl_lines.push(format!("  out.emit = max(0.0, {w}); out.emit_has_color = 0.0;"));
-                    }
-                    WgslType::Vec3 => {
-                        wgsl_lines.push(format!(
-                            "  out.emit_color = max(vec3f(0.0), {w}); out.emit_has_color = 1.0;"
-                        ));
-                    }
-                },
-                "emit_color" => {
-                    let expr_v3 = if ty == WgslType::Vec3 { w } else { format!("vec3f({w})") };
-                    wgsl_lines.push(format!(
-                        "  out.emit_color = max(vec3f(0.0), {expr_v3}); out.emit_has_color = 1.0;"
-                    ));
-                }
-                "alpha" => {
-                    require_f32("alpha")?;
-                    wgsl_lines.push(format!("  out.alpha = clamp({w}, 0.0, 1.0);"));
-                }
-                "coat" => {
-                    require_f32("coat")?;
-                    wgsl_lines.push(format!("  out.coat = clamp({w}, 0.0, 1.0);"));
-                }
-                "coat_rough" => {
-                    require_f32("coat_rough")?;
-                    wgsl_lines.push(format!("  out.coat_rough = clamp({w}, 0.02, 1.0);"));
-                }
-                "trans" => {
-                    require_f32("trans")?;
-                    wgsl_lines.push(format!("  out.trans = clamp({w}, 0.0, 1.0);"));
-                }
-                "ior" => {
-                    require_f32("ior")?;
-                    wgsl_lines.push(format!("  out.ior = clamp({w}, 1.0, 2.6);"));
-                }
-                "sss" => {
-                    require_f32("sss")?;
-                    wgsl_lines.push(format!("  out.sss = clamp({w}, 0.0, 1.0);"));
-                }
-                "bump" => {
-                    require_f32("bump")?;
-                    wgsl_lines.push(format!("  out.bump = {w};"));
-                    if mat.bump_scale == 0.0 {
-                        mat.bump_scale = 0.015;
-                    }
-                }
-                "bump_scale" => {
-                    require_f32("bump_scale")?;
-                    wgsl_lines.push(format!("  out.bump_scale = {w};"));
-                }
-                "normal_map" => {
-                    let expr_v3 = if ty == WgslType::Vec3 { w } else { format!("vec3f({w})") };
-                    wgsl_lines.push(format!(
-                        "  out.normal_map = {expr_v3}; out.has_normal_map = 1.0;"
-                    ));
-                }
-                "normal_strength" => {
-                    require_f32("normal_strength")?;
-                    wgsl_lines.push(format!("  out.normal_strength = clamp({w}, 0.0, 4.0);"));
-                }
-                "ao_mul" => {
-                    require_f32("ao_mul")?;
-                    wgsl_lines.push(format!("  out.ao_mul = clamp({w}, 0.0, 1.0);"));
-                }
-                "alpha_cut" => {
-                    require_f32("alpha_cut")?;
-                    mat.has_alpha_cut = true;
-                    wgsl_lines.push(format!("  out.alpha_cut = clamp({w}, 0.0, 1.0);"));
-                }
-                other => {
-                    return Err(IrError::Compile(format!(
-                        "in 'mat {name}' line {}: unknown PBR channel '{other}'",
-                        s.span.line
-                    )))
                 }
             }
         }
-        if !color_was_const && mat.primary_tex.is_none() && !block_hex_colors.is_empty() {
-            let n = block_hex_colors.len() as f32;
-            let mut sum = [0.0f32; 3];
-            for c in &block_hex_colors {
-                sum[0] += c[0];
-                sum[1] += c[1];
-                sum[2] += c[2];
+        if let Some(ref b) = stmt.block {
+            for child in &b.statements {
+                walk_stmt(child, out);
             }
-            mat.base_color = [sum[0] / n, sum[1] / n, sum[2] / n];
         }
     }
-
-    mat.wgsl_body = wgsl_lines.join("\n");
-    if has_deform {
-        deform_lines.push("  is_active = 1.0;".into());
-        mat.deform_wgsl_body = deform_lines.join("\n");
+    for stmt in defs.values() {
+        walk_stmt(stmt, &mut out);
     }
-    mat.content_hash = blake3::hash(format!("{mat:?}").as_bytes()).to_hex().to_string();
-    Ok(mat)
+    out
 }
 
-fn collect_hex_colors(expr: &studio_lang::Expr, base_env: &EvalContext, out: &mut Vec<[f32; 3]>) {
-    use studio_lang::Expr;
-    match expr {
-        Expr::Color(s) => {
-            if let Ok(rgb) = hex_to_linear_rgb(s) {
-                out.push(rgb);
-            }
+fn parse_verify_block(stmt: &Statement, env: &EvalContext) -> Result<VerifyConfig> {
+    let mut cfg = VerifyConfig::default();
+    let (_, opts) = stmt.split_fields();
+    for (k, v) in opts {
+        apply_verify_kv(&mut cfg, k, v, env)?;
+    }
+    if let Some(ref block) = stmt.block {
+        for s in &block.statements {
+            let raw_k = s.op.trim_end_matches(':');
+            let (k, val_str) = if let Some((k0, v0)) = split_inline_assign(raw_k) {
+                (k0.trim_end_matches(':'), v0.trim_end_matches(',').to_string())
+            } else if s.words.first().map(|w| w.as_str()) == Some("=") && s.words.len() >= 2 {
+                (raw_k, s.words[1..].join(" ").trim_end_matches(',').to_string())
+            } else if !s.words.is_empty() {
+                (raw_k, s.words.join(" ").trim_end_matches(',').to_string())
+            } else {
+                continue;
+            };
+            apply_verify_kv(&mut cfg, k, &val_str, env)?;
         }
-        Expr::Ident(id) => {
-            if let Some(Value::Str(s)) = base_env.vars.get(id) {
-                if let Ok(rgb) = hex_to_linear_rgb(s) {
-                    out.push(rgb);
-                }
-            }
-        }
-        Expr::Call(_, args) => {
-            for a in args {
-                collect_hex_colors(a, base_env, out);
-            }
-        }
-        Expr::Binary(_, a, b) => {
-            collect_hex_colors(a, base_env, out);
-            collect_hex_colors(b, base_env, out);
-        }
-        Expr::Unary(_, a) | Expr::Field(a, _) => collect_hex_colors(a, base_env, out),
+    }
+    Ok(cfg)
+}
+
+fn apply_verify_kv(cfg: &mut VerifyConfig, key: &str, val: &str, env: &EvalContext) -> Result<()> {
+    match key {
+        "tol" | "overlap_tol" => cfg.tol_mm = (eval_num(val, env)?.max(0.0)) * 1000.0,
+        "tol_mm" => cfg.tol_mm = eval_num(val, env)?.max(0.0),
+        "float_tol" | "gap" => cfg.gap_mm = (eval_num(val, env)?.max(0.0)) * 1000.0,
+        "gap_mm" => cfg.gap_mm = eval_num(val, env)?.max(0.0),
+        "decal_hover_tol_mm" => cfg.decal_hover_tol_mm = eval_num(val, env)?.max(0.0),
+        "ignore_same_parent" => cfg.ignore_same_parent = parse_bool_flag(val, env)?,
+        "ignore_scatter_overlaps" => cfg.ignore_scatter_overlaps = parse_bool_flag(val, env)?,
+        "max_findings" => cfg.max_findings = eval_num(val, env)?.round().max(1.0) as usize,
+        "mode" => {}
         _ => {}
     }
-}
-
-fn extract_clamp_midpoint(expr: &studio_lang::Expr, base_env: &EvalContext) -> Option<f32> {
-    use studio_lang::Expr;
-    if let Expr::Call(name, args) = expr {
-        if name == "clamp" && args.len() == 3 {
-            let lo = eval_expr(&args[1], base_env).ok()?.as_num().ok()? as f32;
-            let hi = eval_expr(&args[2], base_env).ok()?.as_num().ok()? as f32;
-            return Some((lo + hi) * 0.5);
-        }
-    }
-    None
+    Ok(())
 }
 
 fn split_inline_assign(s: &str) -> Option<(&str, &str)> {
@@ -817,24 +717,56 @@ fn parse_let_or_assign_rhs(words: &[String]) -> Result<(String, String)> {
     }
 }
 
-fn find_first_sample_tex(expr: &studio_lang::Expr, tex_map: &HashMap<String, u32>) -> Option<u32> {
-    use studio_lang::Expr;
-    match expr {
-        Expr::Call(name, args)
-            if matches!(name.as_str(), "sample" | "sample_clamp" | "matcap") && !args.is_empty() =>
-        {
-            if let Expr::Ident(id) = &args[0] {
-                return tex_map.get(id).copied();
-            }
-            None
-        }
-        Expr::Call(_, args) => args.iter().find_map(|a| find_first_sample_tex(a, tex_map)),
-        Expr::Binary(_, a, b) => {
-            find_first_sample_tex(a, tex_map).or_else(|| find_first_sample_tex(b, tex_map))
-        }
-        Expr::Unary(_, a) | Expr::Field(a, _) => find_first_sample_tex(a, tex_map),
-        _ => None,
-    }
+#[derive(Debug, Clone)]
+struct PartInst {
+    mesh: Arc<Mesh>,
+    local_matrix: Mat4,
+    material_id: u32,
+    rel_path: String,
+    include_in_bounds: bool,
+    local_node_id: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PartValue {
+    name: String,
+    instances: Vec<PartInst>,
+    nodes: Vec<TransformNode>,
+    contact_links: Vec<ContactLink>,
+    bounds: Aabb,
+    ports: BTreeMap<String, PortFrame>,
+}
+
+#[derive(Debug, Clone)]
+struct PlacedHandle {
+    name: String,
+    #[allow(dead_code)]
+    path: String,
+    node_id: usize,
+    world_xform: Mat4,
+    bounds: Aabb,
+    instance_indices: Vec<usize>,
+    ports: BTreeMap<String, PortFrame>,
+}
+
+#[derive(Debug, Clone)]
+struct FrameBinding {
+    frame: PortFrame,
+    target_instances: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+enum PaintLayer {
+    ReplaceAll(u32),
+    Remap(HashMap<u32, u32>),
+}
+
+#[derive(Debug, Clone, Default)]
+struct SpatialScope {
+    parts: BTreeMap<String, PartValue>,
+    handles: BTreeMap<String, PlacedHandle>,
+    frames: BTreeMap<String, FrameBinding>,
+    declared_ports: BTreeMap<String, PortFrame>,
 }
 
 struct ExpandState<'a> {
@@ -845,16 +777,94 @@ struct ExpandState<'a> {
     tex_map: &'a HashMap<String, u32>,
     textures: &'a [Arc<Texture2d>],
     meshes: &'a mut Vec<Arc<Mesh>>,
-    mesh_id_map: &'a mut HashMap<usize, u32>,
+    mesh_id_map: &'a mut HashMap<[u8; 32], u32>,
     instances: &'a mut Vec<InstanceIr>,
+    nodes: &'a mut Vec<TransformNode>,
+    contact_links: &'a mut Vec<ContactLink>,
+    verify_config: &'a mut Option<VerifyConfig>,
     lights: &'a mut Vec<LightIr>,
     camera: &'a mut Option<CameraSpec>,
     sky: &'a mut SkyIr,
+    response: &'a mut ResponseIr,
+    rig_defs: &'a HashMap<String, RigSpec>,
+    pending_rigs: &'a mut Vec<RigSpec>,
+    explicit_sun_authored: &'a mut bool,
     timeline: &'a mut TimelineIr,
     stats: &'a mut CompileStats,
     stack: Vec<String>,
     work: usize,
     include_in_bounds: bool,
+    skip_ao_bake: bool,
+    current_node: usize,
+    active_joint_delta: Mat4,
+    active_joint_node: Option<usize>,
+    paint_stack: Vec<PaintLayer>,
+    target_bvh_cache: HashMap<(String, usize), Bvh>,
+}
+
+fn is_shape_op(op: &str) -> bool {
+    matches!(
+        op,
+        "box"
+            | "ball"
+            | "cyl"
+            | "ring"
+            | "disc"
+            | "band"
+            | "rod"
+            | "beam"
+            | "lathe"
+            | "extrude"
+            | "tube"
+            | "sweep"
+            | "loft"
+            | "sweep_profile"
+            | "catenary"
+            | "branch"
+            | "decal"
+            | "relief_mesh"
+            | "cutout_mesh"
+            | "surface"
+            | "sdf"
+            | "subd"
+            | "subd_loft"
+            | "union"
+            | "diff"
+            | "intersect"
+            | "hull"
+            | "warp"
+            | "shell"
+    )
+}
+
+fn is_analytic_shape_op(op: &str) -> bool {
+    matches!(
+        op,
+        "box" | "ball" | "cyl" | "ring" | "disc" | "band" | "rod" | "beam" | "decal" | "extrude"
+    )
+}
+
+/// Parse `Name(k1=v1, k2=v2)` or bare `Name` into `(name, [(k, v), ...])`.
+fn parse_def_call_or_header(tok: &str) -> (String, Vec<(String, String)>) {
+    let s = tok.trim();
+    if let Some(open) = s.find('(') {
+        if s.ends_with(')') {
+            let name = s[..open].trim().to_string();
+            let inner = &s[open + 1..s.len() - 1];
+            let mut pairs = Vec::new();
+            for item in split_top_level(inner, b',') {
+                let it = item.trim();
+                if it.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = split_inline_assign(it) {
+                    pairs.push((k.trim().to_string(), v.trim().to_string()));
+                }
+            }
+            return (name, pairs);
+        }
+    }
+    (s.to_string(), Vec::new())
 }
 
 impl<'a> ExpandState<'a> {
@@ -866,6 +876,101 @@ impl<'a> ExpandState<'a> {
             ));
         }
         Ok(())
+    }
+
+    fn apply_paint_stack(&self, mut mat_id: u32) -> u32 {
+        for layer in self.paint_stack.iter().rev() {
+            match layer {
+                PaintLayer::ReplaceAll(new_id) => mat_id = *new_id,
+                PaintLayer::Remap(map) => {
+                    if let Some(&mapped) = map.get(&mat_id) {
+                        mat_id = mapped;
+                    }
+                }
+            }
+        }
+        mat_id
+    }
+
+    fn add_node(
+        &mut self,
+        name: String,
+        parent: Option<usize>,
+        local_static: Mat4,
+        joint: Option<JointSpec>,
+        world_matrix: Mat4,
+    ) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(TransformNode {
+            id,
+            name,
+            parent,
+            local_static,
+            joint,
+            world_matrix,
+        });
+        id
+    }
+
+    fn is_node_descendant_of(&self, mut node_id: usize, ancestor: usize) -> bool {
+        let mut guard = 0usize;
+        while guard < 128 {
+            if node_id == ancestor {
+                return true;
+            }
+            match self.nodes.get(node_id).and_then(|n| n.parent) {
+                Some(p) => node_id = p,
+                None => return false,
+            }
+            guard += 1;
+        }
+        false
+    }
+
+    fn register_contact_links(&mut self, a_list: &[usize], b_list: &[usize], kind: ContactKind) {
+        if a_list.is_empty() || b_list.is_empty() {
+            return;
+        }
+        // Keep link registration bounded for very large assemblies while covering all touching pairs
+        for &a in a_list.iter().take(64) {
+            for &b in b_list.iter().take(64) {
+                if a != b {
+                    self.contact_links.push(ContactLink {
+                        inst_a: a,
+                        inst_b: b,
+                        kind,
+                    });
+                }
+            }
+        }
+    }
+
+    fn eval_scoped_value(&self, expr_str: &str, env: &EvalContext, scope: &SpatialScope) -> Result<Value> {
+        let parsed = parse_expr(expr_str)?;
+        let rewritten = rewrite_spatial_expr(parsed, scope);
+        Ok(eval_expr(&rewritten, env)?)
+    }
+
+    fn eval_scoped_num(&self, expr_str: &str, env: &EvalContext, scope: &SpatialScope) -> Result<f32> {
+        Ok(self.eval_scoped_value(expr_str, env, scope)?.as_num()? as f32)
+    }
+
+    fn eval_scoped_vec3(&self, expr_str: &str, env: &EvalContext, scope: &SpatialScope) -> Result<Vec3> {
+        let trimmed = expr_str.trim();
+        // Support `x,y,z` comma shorthand as well as `(x, y, z)` and spatial field expressions
+        if !trimmed.starts_with('(') && !trimmed.contains(' ') {
+            let parts = split_top_level(trimmed, b',');
+            if parts.len() == 3 {
+                return Ok(Vec3::new(
+                    self.eval_scoped_num(parts[0].trim(), env, scope)?,
+                    self.eval_scoped_num(parts[1].trim(), env, scope)?,
+                    self.eval_scoped_num(parts[2].trim(), env, scope)?,
+                ));
+            }
+        }
+        let val = self.eval_scoped_value(trimmed, env, scope)?;
+        let arr = val.as_vec3()?;
+        Ok(Vec3::new(arr[0] as f32, arr[1] as f32, arr[2] as f32))
     }
 
     fn resolve_mat(&mut self, token: &str, env: &EvalContext) -> Result<u32> {
@@ -893,6 +998,7 @@ impl<'a> ExpandState<'a> {
         parent: Mat4,
         prefix: &str,
         base_env: &EvalContext,
+        scope: &mut SpatialScope,
     ) -> Result<()> {
         // Allow bounded recursive `def` expansion (L-systems, branching trees, fractals) up to depth 16
         if self.stack.len() >= 16 {
@@ -907,6 +1013,15 @@ impl<'a> ExpandState<'a> {
             .clone();
         let mut env = base_env.clone();
         if stmt.op == "def" {
+            // Support both `def Foo(a=1, b=2)` and `def Foo a=1 b=2`
+            if let Some(first_word) = stmt.words.first() {
+                let (_, paren_defaults) = parse_def_call_or_header(first_word);
+                for (k, v) in paren_defaults {
+                    let default = eval_expr(&parse_expr(&v)?, &env)?;
+                    let chosen = overrides.get(&k).cloned().unwrap_or(default);
+                    env.set(k, chosen);
+                }
+            }
             let (_, header_opts) = stmt.split_fields();
             for (k, v) in header_opts {
                 let default = eval_expr(&parse_expr(v)?, &env)?;
@@ -917,7 +1032,7 @@ impl<'a> ExpandState<'a> {
         self.stack.push(name.to_string());
         let body = stmt.block_stmts()?.to_vec();
         let mut counts: HashMap<String, usize> = HashMap::new();
-        let res = self.run_block(&body, &mut env, parent, prefix, &mut counts);
+        let res = self.run_block(&body, &mut env, scope, parent, prefix, &mut counts);
         self.stack.pop();
         res
     }
@@ -940,6 +1055,20 @@ impl<'a> ExpandState<'a> {
         path: String,
         include_in_bounds: bool,
     ) -> Result<()> {
+        let eff_mat = self.apply_paint_stack(mat_id);
+        let nid = self.current_node;
+        self.push_instance_raw(mesh, matrix, eff_mat, path, include_in_bounds, nid)
+    }
+
+    fn push_instance_raw(
+        &mut self,
+        mesh: Arc<Mesh>,
+        matrix: Mat4,
+        mat_id: u32,
+        path: String,
+        include_in_bounds: bool,
+        node_id: usize,
+    ) -> Result<()> {
         if self.instances.len() >= 50_000 {
             return Err(IrError::Compile("scene exceeded 50,000 parts".into()));
         }
@@ -953,7 +1082,1248 @@ impl<'a> ExpandState<'a> {
             path,
             world_bounds,
             include_in_bounds,
+            node_id,
         });
+        Ok(())
+    }
+
+    /// Capture geometry generated by a closure into an isolated unemitted `PartValue`
+    /// without leaving any instances, nodes, or contact links in the active world.
+    fn capture_part<F>(
+        &mut self,
+        part_name: &str,
+        analytic_hint: bool,
+        f: F,
+    ) -> Result<PartValue>
+    where
+        F: FnOnce(&mut Self, &mut SpatialScope) -> Result<()>,
+    {
+        let saved_inst_len = self.instances.len();
+        let saved_node_len = self.nodes.len();
+        let saved_links_len = self.contact_links.len();
+        let saved_cur_node = self.current_node;
+        let saved_joint_delta = self.active_joint_delta;
+        let saved_joint_node = self.active_joint_node;
+        let saved_paint = std::mem::take(&mut self.paint_stack);
+        let saved_bounds = self.include_in_bounds;
+
+        // Add temporary part-local root node
+        let part_root_id = self.add_node(
+            format!("part:{part_name}"),
+            None,
+            Mat4::IDENTITY,
+            None,
+            Mat4::IDENTITY,
+        );
+        self.current_node = part_root_id;
+        self.active_joint_delta = Mat4::IDENTITY;
+        self.active_joint_node = None;
+        self.include_in_bounds = true;
+
+        let mut part_scope = SpatialScope::default();
+        let res = f(self, &mut part_scope);
+
+        // Drain everything produced during capture and restore outer state
+        let drained_insts: Vec<InstanceIr> = self.instances.drain(saved_inst_len..).collect();
+        let drained_nodes: Vec<TransformNode> = self.nodes.drain(saved_node_len..).collect();
+        let drained_links: Vec<ContactLink> = self.contact_links.drain(saved_links_len..).collect();
+        self.current_node = saved_cur_node;
+        self.active_joint_delta = saved_joint_delta;
+        self.active_joint_node = saved_joint_node;
+        self.paint_stack = saved_paint;
+        self.include_in_bounds = saved_bounds;
+
+        res?;
+
+        if drained_insts.is_empty() {
+            return Err(IrError::Compile(format!(
+                "part '{part_name}' produced no geometry"
+            )));
+        }
+
+        // Re-index captured nodes to 0-based local IDs (where 0 == part_root_id)
+        let mut local_nodes = Vec::with_capacity(drained_nodes.len());
+        for (local_i, mut node) in drained_nodes.into_iter().enumerate() {
+            node.id = local_i;
+            node.parent = node.parent.and_then(|p| p.checked_sub(saved_node_len));
+            local_nodes.push(node);
+        }
+
+        // Re-index captured instances
+        let mut bounds = Aabb::empty();
+        let mut part_insts = Vec::with_capacity(drained_insts.len());
+        for inst in drained_insts {
+            bounds.expand_aabb(inst.world_bounds);
+            let local_nid = inst.node_id.checked_sub(saved_node_len).unwrap_or(0);
+            part_insts.push(PartInst {
+                mesh: inst.mesh,
+                local_matrix: inst.matrix,
+                material_id: inst.material_id,
+                rel_path: inst.path,
+                include_in_bounds: inst.include_in_bounds,
+                local_node_id: local_nid,
+            });
+        }
+
+        // Re-index captured contact links
+        let mut local_links = Vec::with_capacity(drained_links.len());
+        for link in drained_links {
+            if let (Some(a), Some(b)) = (
+                link.inst_a.checked_sub(saved_inst_len),
+                link.inst_b.checked_sub(saved_inst_len),
+            ) {
+                local_links.push(ContactLink {
+                    inst_a: a,
+                    inst_b: b,
+                    kind: link.kind,
+                });
+            }
+        }
+
+        // Compute canonical 7 ports: mesh-aware for single-instance parts, AABB for composite parts
+        let mut ports = if part_insts.len() == 1 {
+            let p0 = &part_insts[0];
+            let raw_ports = canonical_ports_for_mesh(&p0.mesh, analytic_hint);
+            let mut xf_ports = BTreeMap::new();
+            for (k, f) in raw_ports {
+                let mut tf = f.transform(p0.local_matrix);
+                tf.source_node = Some(p0.local_node_id);
+                xf_ports.insert(k, tf);
+            }
+            xf_ports
+        } else {
+            let mut pmap = canonical_ports_for_aabb(bounds);
+            for f in pmap.values_mut() {
+                f.source_node = Some(0);
+            }
+            pmap
+        };
+
+        // Overlay any custom `port` declarations from inside the `def`/`group`, remapping source_node
+        for (pname, mut pframe) in part_scope.declared_ports {
+            pframe.source_node = pframe
+                .source_node
+                .and_then(|nid| nid.checked_sub(saved_node_len))
+                .or(Some(0));
+            ports.insert(pname, pframe);
+        }
+
+        Ok(PartValue {
+            name: part_name.to_string(),
+            instances: part_insts,
+            nodes: local_nodes,
+            contact_links: local_links,
+            bounds,
+            ports,
+        })
+    }
+
+    /// Emit a `PartValue` into the scene at `world_xform`, attached to kinematic `kinematic_parent`,
+    /// stamped with the CURRENT lexical `prefix`, `paint_stack`, and `stmt_bounds`.
+    fn emit_part_value(
+        &mut self,
+        part: &PartValue,
+        handle_name: &str,
+        world_xform: Mat4,
+        kinematic_parent: usize,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+        stmt_bounds: bool,
+    ) -> Result<PlacedHandle> {
+        let parent_world = self
+            .nodes
+            .get(kinematic_parent)
+            .map(|n| n.world_matrix)
+            .unwrap_or(Mat4::IDENTITY);
+        let inv_parent = if Mat3::from_mat4(parent_world).determinant().abs() > 1e-12 {
+            parent_world.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
+        let local_static = inv_parent * world_xform;
+
+        // Remap part's local TransformNode DAG into self.nodes
+        let mut node_remap = Vec::with_capacity(part.nodes.len().max(1));
+        if part.nodes.is_empty() {
+            let nid = self.add_node(
+                handle_name.to_string(),
+                Some(kinematic_parent),
+                local_static,
+                None,
+                world_xform,
+            );
+            node_remap.push(nid);
+        } else {
+            for (li, lnode) in part.nodes.iter().enumerate() {
+                let (p_node, l_stat) = if li == 0 {
+                    (Some(kinematic_parent), local_static)
+                } else {
+                    let mapped_parent = lnode
+                        .parent
+                        .and_then(|p| node_remap.get(p).copied())
+                        .unwrap_or(node_remap[0]);
+                    (Some(mapped_parent), lnode.local_static)
+                };
+                let w_mat = world_xform * lnode.world_matrix;
+                let nid = self.add_node(
+                    if li == 0 {
+                        handle_name.to_string()
+                    } else {
+                        format!("{handle_name}/{}", lnode.name)
+                    },
+                    p_node,
+                    l_stat,
+                    lnode.joint.clone(),
+                    w_mat,
+                );
+                node_remap.push(nid);
+            }
+        }
+        let placed_root_node = node_remap[0];
+
+        // Emit instances using lexical prefix, paint_stack, and stmt_bounds
+        let base_path = Self::next_path(prefix, counts, handle_name);
+        let inst_start = self.instances.len();
+        let mut emitted_indices = Vec::with_capacity(part.instances.len());
+        let mut world_bounds = Aabb::empty();
+
+        for pinst in &part.instances {
+            let inst_mat = world_xform * pinst.local_matrix;
+            let inst_node = node_remap
+                .get(pinst.local_node_id)
+                .copied()
+                .unwrap_or(placed_root_node);
+            let inst_path = if part.instances.len() == 1 {
+                base_path.clone()
+            } else {
+                format!("{base_path}/{}", pinst.rel_path)
+            };
+            let eff_mat = self.apply_paint_stack(pinst.material_id);
+            let eff_bounds = stmt_bounds && pinst.include_in_bounds;
+            let idx = self.instances.len();
+            self.push_instance_raw(
+                Arc::clone(&pinst.mesh),
+                inst_mat,
+                eff_mat,
+                inst_path,
+                eff_bounds,
+                inst_node,
+            )?;
+            world_bounds.expand_aabb(self.instances[idx].world_bounds);
+            emitted_indices.push(idx);
+        }
+
+        // Remap internal contact links
+        for link in &part.contact_links {
+            self.contact_links.push(ContactLink {
+                inst_a: inst_start + link.inst_a,
+                inst_b: inst_start + link.inst_b,
+                kind: link.kind,
+            });
+        }
+
+        // Transform ports into world space and remap source_node to world NodeIds
+        let mut world_ports = BTreeMap::new();
+        for (k, pframe) in &part.ports {
+            let mut tf = pframe.transform(world_xform);
+            tf.source_node = Some(
+                pframe
+                    .source_node
+                    .and_then(|ln| node_remap.get(ln).copied())
+                    .unwrap_or(placed_root_node),
+            );
+            world_ports.insert(k.clone(), tf);
+        }
+
+        Ok(PlacedHandle {
+            name: handle_name.to_string(),
+            path: base_path,
+            node_id: placed_root_node,
+            world_xform,
+            bounds: world_bounds,
+            instance_indices: emitted_indices,
+            ports: world_ports,
+        })
+    }
+
+    /// Resolve a `PartValue` from either a `let`-bound part in `scope.parts` or a `def` name / call `Def(k=v)`.
+    fn resolve_part_value(
+        &mut self,
+        part_expr: &str,
+        extra_opts: &[(&str, &str)],
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<PartValue> {
+        if let Some(p) = scope.parts.get(part_expr) {
+            return Ok(p.clone());
+        }
+        let (def_name, paren_opts) = parse_def_call_or_header(part_expr);
+        if let Some(def_stmt) = self.defs.get(&def_name) {
+            if def_stmt.op == "def" {
+                let mut overrides = BTreeMap::new();
+                for (k, v) in paren_opts {
+                    overrides.insert(k, self.eval_scoped_value(&v, env, scope)?);
+                }
+                for &(k, v) in extra_opts {
+                    if !matches!(
+                        k,
+                        "s" | "sx"
+                            | "sy"
+                            | "sz"
+                            | "rx"
+                            | "ry"
+                            | "rz"
+                            | "bounds"
+                            | "align"
+                            | "spin"
+                            | "twist"
+                            | "gap"
+                            | "offset"
+                            | "inherit_scale"
+                            | "dir"
+                            | "max_tilt"
+                            | "recess"
+                            | "sink"
+                            | "clear"
+                            | "max_dist"
+                            | "overlap"
+                    ) {
+                        overrides.insert(k.to_string(), self.eval_scoped_value(v, env, scope)?);
+                    }
+                }
+                let env_clone = env.clone();
+                let dname = def_name.clone();
+                return self.capture_part(&def_name, false, move |st, pscope| {
+                    st.expand_def(&dname, &overrides, Mat4::IDENTITY, "", &env_clone, pscope)
+                });
+            }
+        }
+        Err(IrError::Compile(format!(
+            "unknown part or def '{part_expr}'"
+        )))
+    }
+
+    /// Resolve a port reference (`handle.port`, `group/joint.port`, or `frame_var`) into
+    /// `(PortFrame, target_instance_indices, optional_parent_world_xform)`.
+    fn resolve_port_target(
+        &self,
+        tok: &str,
+        scope: &SpatialScope,
+    ) -> Result<(PortFrame, Vec<usize>, Option<Mat4>)> {
+        if let Some(fb) = scope.frames.get(tok) {
+            return Ok((fb.frame, fb.target_instances.clone(), None));
+        }
+        if let Some(dot) = tok.rfind('.') {
+            let base = &tok[..dot];
+            let port_name = &tok[dot + 1..];
+            if let Some(handle) = scope.handles.get(base) {
+                let frame = handle.ports.get(port_name).copied().ok_or_else(|| {
+                    IrError::Compile(format!(
+                        "handle '{}' has no port '{}' (available: {:?})",
+                        base,
+                        port_name,
+                        handle.ports.keys().collect::<Vec<_>>()
+                    ))
+                })?;
+                return Ok((
+                    frame,
+                    handle.instance_indices.clone(),
+                    Some(handle.world_xform),
+                ));
+            }
+        }
+        Err(IrError::Compile(format!(
+            "unknown port or frame reference '{tok}'"
+        )))
+    }
+
+    /// Collect scene instance indices matching a target selector (placed handle name, `"scene"`,
+    /// or path tag prefix).
+    fn collect_target_instances(&self, target: &str, scope: &SpatialScope) -> Vec<usize> {
+        if target == "scene" {
+            return (0..self.instances.len()).collect();
+        }
+        if let Some(handle) = scope.handles.get(target) {
+            return handle.instance_indices.clone();
+        }
+        let mut out = Vec::new();
+        for (idx, inst) in self.instances.iter().enumerate() {
+            if path_matches_tag(&inst.path, target) {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    /// Build or reuse a cached world-space BVH for `target` instances up to the current watermark.
+    fn get_or_build_target_bvh(&mut self, target: &str, indices: &[usize]) -> Bvh {
+        let key = (target.to_string(), self.instances.len());
+        if let Some(cached) = self.target_bvh_cache.get(&key) {
+            return cached.clone();
+        }
+        let subset: Vec<InstanceIr> = indices
+            .iter()
+            .filter_map(|&i| self.instances.get(i).cloned())
+            .collect();
+        let bvh = build_scene_bvh(&subset);
+        self.target_bvh_cache.insert(key, bvh.clone());
+        bvh
+    }
+
+    fn eval_project_binding(
+        &mut self,
+        expr_str: &str,
+        env: &EvalContext,
+        scope: &SpatialScope,
+    ) -> Result<FrameBinding> {
+        let call = parse_project_call(expr_str)?;
+        let origin = self.eval_scoped_vec3(&call.origin_expr, env, scope)?;
+        let dir = self.eval_scoped_vec3(&call.dir_expr, env, scope)?;
+        let target_indices = self.collect_target_instances(&call.target_expr, scope);
+        if target_indices.is_empty() {
+            return Err(IrError::Compile(format!(
+                "project(): target '{}' matched no placed geometry",
+                call.target_expr
+            )));
+        }
+        let source_node = scope
+            .handles
+            .get(&call.target_expr)
+            .map(|h| h.node_id)
+            .or_else(|| {
+                target_indices
+                    .first()
+                    .and_then(|&i| self.instances.get(i).map(|inst| inst.node_id))
+            });
+        let bvh = self.get_or_build_target_bvh(&call.target_expr, &target_indices);
+        let dir_opt = if dir.length_squared() > 1e-8 {
+            Some(dir)
+        } else {
+            None
+        };
+        let frame = project_onto_bvh(&bvh, origin, dir_opt, 100.0, source_node).ok_or_else(|| {
+            IrError::Compile(format!(
+                "project(): ray from {:?} dir {:?} missed target '{}'",
+                origin, dir, call.target_expr
+            ))
+        })?;
+        Ok(FrameBinding {
+            frame,
+            target_instances: target_indices,
+        })
+    }
+
+    fn exec_place_stmt(
+        &mut self,
+        words: &[String],
+        line: usize,
+        bind_name: Option<&str>,
+        env: &EvalContext,
+        scope: &SpatialScope,
+        parent: Mat4,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+    ) -> Result<PlacedHandle> {
+        let spec = parse_place_words(words, line)?;
+        let pos_refs: Vec<&str> = spec.pos_words.iter().map(|s| s.as_str()).collect();
+        let opt_refs: Vec<(&str, &str)> = spec
+            .opts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let stmt_bounds =
+            opt_num(&opt_refs, "bounds", if self.include_in_bounds { 1.0 } else { 0.0 }, env)?
+                != 0.0;
+        let local = parse_transform_mat_scoped(&pos_refs, &opt_refs, self, env, scope)?;
+        let part = self.resolve_part_value(&spec.part_expr, &opt_refs, env, scope)?;
+        let hname = bind_name.unwrap_or(&part.name);
+        self.emit_part_value(
+            &part,
+            hname,
+            parent * local,
+            self.current_node,
+            prefix,
+            counts,
+            stmt_bounds,
+        )
+    }
+
+    fn exec_attach_stmt(
+        &mut self,
+        words: &[String],
+        line: usize,
+        bind_name: Option<&str>,
+        env: &EvalContext,
+        scope: &SpatialScope,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+    ) -> Result<PlacedHandle> {
+        let spec = parse_attach_words(words, line)?;
+        let opt_refs: Vec<(&str, &str)> = spec
+            .opts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let stmt_bounds =
+            opt_num(&opt_refs, "bounds", if self.include_in_bounds { 1.0 } else { 0.0 }, env)?
+                != 0.0;
+
+        let (part_ref, child_port_name) = if let Some(dot) = spec.part_port.rfind('.') {
+            (&spec.part_port[..dot], &spec.part_port[dot + 1..])
+        } else {
+            (spec.part_port.as_str(), "bottom")
+        };
+
+        let part = self.resolve_part_value(part_ref, &opt_refs, env, scope)?;
+        let child_port = part.ports.get(child_port_name).copied().ok_or_else(|| {
+            IrError::Compile(format!(
+                "attach: part '{}' has no port '{}' (available: {:?})",
+                part.name,
+                child_port_name,
+                part.ports.keys().collect::<Vec<_>>()
+            ))
+        })?;
+
+        let (mut target_port, target_insts, target_xform_opt) =
+            self.resolve_port_target(&spec.target_port, scope)?;
+
+        // Determine kinematic parent node and whether active enclosing `joint` rotation applies:
+        // If we are currently inside a `joint` block AND `target_port` was created OUTSIDE
+        // this joint's subtree (e.g., `joint elbow at post.top { attach arm.bottom to post.top }`),
+        // apply `active_joint_delta` to `target_port` and parent the child to the active joint!
+        let kinematic_parent = if let Some(active_j) = self.active_joint_node {
+            let target_in_joint = target_port
+                .source_node
+                .map(|sn| self.is_node_descendant_of(sn, active_j))
+                .unwrap_or(false);
+            if !target_in_joint {
+                target_port = target_port.transform(self.active_joint_delta);
+                target_port.source_node = Some(active_j);
+                active_j
+            } else {
+                target_port.source_node.unwrap_or(active_j)
+            }
+        } else {
+            target_port.source_node.unwrap_or(self.current_node)
+        };
+
+        let align = opt_refs
+            .iter()
+            .find(|(k, _)| *k == "align")
+            .map(|(_, v)| match *v {
+                "coalign" => Ok(AttachAlign::Coalign),
+                "oppose" => Ok(AttachAlign::Oppose),
+                other => Err(IrError::Compile(format!(
+                    "attach align must be 'oppose' or 'coalign', got '{other}'"
+                ))),
+            })
+            .transpose()?
+            .unwrap_or(AttachAlign::Oppose);
+
+        let spin_deg = if let Some((_, v)) = opt_refs.iter().find(|(k, _)| *k == "spin" || *k == "twist") {
+            self.eval_scoped_num(v, env, scope)?
+        } else {
+            0.0
+        };
+        let gap = if let Some((_, v)) = opt_refs.iter().find(|(k, _)| *k == "gap") {
+            self.eval_scoped_num(v, env, scope)?
+        } else {
+            0.0
+        };
+        let offset_local = if let Some((_, v)) = opt_refs.iter().find(|(k, _)| *k == "offset") {
+            self.eval_scoped_vec3(v, env, scope)?
+        } else {
+            Vec3::ZERO
+        };
+        let inherit_scale = opt_num(&opt_refs, "inherit_scale", 0.0, env)? != 0.0;
+        let explicit_scale = opt_num(&opt_refs, "s", 1.0, env)?;
+
+        let parent_scale = if inherit_scale {
+            target_xform_opt
+                .map(extract_isotropic_scale)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let eff_scale = parent_scale * explicit_scale;
+
+        let world_xform = compute_attach_transform(
+            &target_port,
+            &child_port,
+            align,
+            spin_deg,
+            gap,
+            offset_local,
+            eff_scale,
+        );
+
+        let hname = bind_name.unwrap_or(&part.name);
+        let handle = self.emit_part_value(
+            &part,
+            hname,
+            world_xform,
+            kinematic_parent,
+            prefix,
+            counts,
+            stmt_bounds,
+        )?;
+        self.register_contact_links(&handle.instance_indices, &target_insts, ContactKind::Attach);
+        Ok(handle)
+    }
+
+    fn exec_span_stmt(
+        &mut self,
+        words: &[String],
+        line: usize,
+        bind_name: Option<&str>,
+        env: &EvalContext,
+        scope: &SpatialScope,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+    ) -> Result<PlacedHandle> {
+        let spec = parse_span_words(words, line)?;
+        let opt_refs: Vec<(&str, &str)> = spec
+            .opts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let stmt_bounds =
+            opt_num(&opt_refs, "bounds", if self.include_in_bounds { 1.0 } else { 0.0 }, env)?
+                != 0.0;
+
+        let (mut frame_a, insts_a, _) = self.resolve_port_target(&spec.from_frame, scope)?;
+        let (mut frame_b, insts_b, _) = self.resolve_port_target(&spec.to_frame, scope)?;
+        if let Some(active_j) = self.active_joint_node {
+            if !frame_a
+                .source_node
+                .map(|sn| self.is_node_descendant_of(sn, active_j))
+                .unwrap_or(false)
+            {
+                frame_a = frame_a.transform(self.active_joint_delta);
+            }
+            if !frame_b
+                .source_node
+                .map(|sn| self.is_node_descendant_of(sn, active_j))
+                .unwrap_or(false)
+            {
+                frame_b = frame_b.transform(self.active_joint_delta);
+            }
+        }
+
+        let pad_a = opt_num(&opt_refs, "pad_a", 0.0, env)?;
+        let pad_b = opt_num(&opt_refs, "pad_b", 0.0, env)?;
+        let p_a = frame_a.p + frame_a.n * pad_a;
+        let p_b = frame_b.p + frame_b.n * pad_b;
+        let v = p_b - p_a;
+        let len = v.length();
+        if len < 1e-5 {
+            return Err(IrError::Compile(format!(
+                "span endpoints '{}' and '{}' are coincident (len={len})",
+                spec.from_frame, spec.to_frame
+            )));
+        }
+
+        let hname = bind_name.unwrap_or(&spec.kind);
+        let kinematic_parent = frame_a
+            .source_node
+            .or(frame_b.source_node)
+            .unwrap_or(self.current_node);
+
+        // Builtin procedural spans: rod, cyl, beam, catenary, tube
+        let kind_str = spec.kind.as_str();
+        let handle = if matches!(kind_str, "rod" | "cyl" | "beam" | "catenary" | "tube") {
+            let mat_id = if !spec.mat.is_empty() {
+                self.resolve_mat(&spec.mat, env)?
+            } else {
+                0
+            };
+            let segs = opt_num(&opt_refs, "segs", 16.0, env)?.round().clamp(3.0, 128.0) as usize;
+            let bevel = opt_num(&opt_refs, "bevel", 0.0, env)?.max(0.0);
+            let sharp = opt_num(&opt_refs, "sharp", 50.0, env)?;
+
+            let (mesh, world_xform) = match kind_str {
+                "rod" | "cyl" => {
+                    let r = opt_num(&opt_refs, "r", 0.01, env)?;
+                    let r2 = opt_num(&opt_refs, "r2", r, env)?;
+                    let (frame, slen) = endpoint_frame(p_a, p_b)?;
+                    let key = format!("span_rod:{r:.5}:{slen:.5}:{r2:.5}:{bevel:.5}:{segs}:{sharp:.1}");
+                    let m = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                        make_cyl(r, slen, r2, bevel, segs, sharp)
+                    })?;
+                    (m, frame)
+                }
+                "beam" => {
+                    let w = opt_num(&opt_refs, "w", 0.02, env)?;
+                    let h = opt_num(&opt_refs, "h", w, env)?;
+                    let (frame, slen) = endpoint_frame(p_a, p_b)?;
+                    let key = format!("span_beam:{w:.5}:{slen:.5}:{h:.5}:{bevel:.5}:{sharp:.1}");
+                    let m = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                        make_box(w, slen, h, bevel, 2, sharp)
+                    })?;
+                    (m, frame)
+                }
+                "catenary" | "tube" => {
+                    let r = opt_num(&opt_refs, "r", 0.008, env)?;
+                    let sag = opt_num(&opt_refs, "sag", if kind_str == "catenary" { len * 0.08 } else { 0.0 }, env)?;
+                    let key = blake3::hash(
+                        format!("span_cat:{p_a:?}:{p_b:?}:{sag:.5}:{r:.5}:{segs}").as_bytes(),
+                    )
+                    .to_hex()
+                    .to_string();
+                    let m = self.compiler.get_or_build_mesh(&key, self.stats, || {
+                        make_catenary(p_a, p_b, r, sag, segs, 12)
+                    })?;
+                    (m, Mat4::IDENTITY)
+                }
+                _ => unreachable!(),
+            };
+
+            let node_id = self.add_node(
+                hname.to_string(),
+                Some(kinematic_parent),
+                world_xform,
+                None,
+                world_xform,
+            );
+            let path = Self::next_path(prefix, counts, hname);
+            let eff_mat = self.apply_paint_stack(mat_id);
+            let idx = self.instances.len();
+            self.push_instance_raw(Arc::clone(&mesh), world_xform, eff_mat, path.clone(), stmt_bounds, node_id)?;
+            let wb = self.instances[idx].world_bounds;
+            let mut ports = canonical_ports_for_aabb(wb);
+            let dir_u = v / len;
+            ports.insert(
+                "start".to_string(),
+                PortFrame::from_origin_normal_tangent(p_a, -dir_u, Some(frame_a.t), PortSnapKind::Analytic)
+                    .with_node(node_id),
+            );
+            ports.insert(
+                "end".to_string(),
+                PortFrame::from_origin_normal_tangent(p_b, dir_u, Some(frame_b.t), PortSnapKind::Analytic)
+                    .with_node(node_id),
+            );
+            for pf in ports.values_mut() {
+                pf.source_node = Some(node_id);
+            }
+            PlacedHandle {
+                name: hname.to_string(),
+                path,
+                node_id,
+                world_xform,
+                bounds: wb,
+                instance_indices: vec![idx],
+                ports,
+            }
+        } else {
+            // Part-template span (`span my_strut from a to b [axis=y] [scale=axial|uniform|none] [roll=0]`)
+            let part = self.resolve_part_value(&spec.kind, &opt_refs, env, scope)?;
+            let axis_opt = opt_refs
+                .iter()
+                .find(|(k, _)| *k == "axis")
+                .map(|(_, v)| *v)
+                .unwrap_or("y");
+            let scale_mode = opt_refs
+                .iter()
+                .find(|(k, _)| *k == "scale")
+                .map(|(_, v)| *v)
+                .unwrap_or("axial");
+            let roll_deg = opt_num(&opt_refs, "roll", 0.0, env)?;
+
+            let ext = part.bounds.extent();
+            let part_len = match axis_opt {
+                "x" => ext.x,
+                "z" => ext.z,
+                _ => ext.y,
+            }
+            .max(1e-4);
+
+            let u = v / len;
+            let t_proj = orthogonalize_tangent(u, Some(frame_a.t));
+            let b_ax = u.cross(t_proj).normalize();
+            let r_roll = Mat3::from_axis_angle(u, roll_deg.to_radians());
+            let t_rot = r_roll * t_proj;
+            let b_rot = r_roll * b_ax;
+
+            let basis = match axis_opt {
+                "x" => Mat3::from_cols(u, b_rot, t_rot),
+                "z" => Mat3::from_cols(t_rot, b_rot, u),
+                _ => Mat3::from_cols(t_rot, u, b_rot),
+            };
+            // Ensure right-handed det = +1
+            let basis = if basis.determinant() < 0.0 {
+                Mat3::from_cols(-basis.x_axis, basis.y_axis, basis.z_axis)
+            } else {
+                basis
+            };
+
+            let ratio = len / part_len;
+            let scale_vec = match scale_mode {
+                "none" => Vec3::ONE,
+                "uniform" => Vec3::splat(ratio),
+                _ => match axis_opt {
+                    "x" => Vec3::new(ratio, 1.0, 1.0),
+                    "z" => Vec3::new(1.0, 1.0, ratio),
+                    _ => Vec3::new(1.0, ratio, 1.0),
+                },
+            };
+            let mid = (p_a + p_b) * 0.5;
+            let c_part = part.bounds.center();
+            let world_xform = Mat4::from_translation(mid)
+                * Mat4::from_mat3(basis)
+                * Mat4::from_scale(scale_vec)
+                * Mat4::from_translation(-c_part);
+
+            self.emit_part_value(
+                &part,
+                hname,
+                world_xform,
+                kinematic_parent,
+                prefix,
+                counts,
+                stmt_bounds,
+            )?
+        };
+
+        self.register_contact_links(&handle.instance_indices, &insts_a, ContactKind::Span);
+        self.register_contact_links(&handle.instance_indices, &insts_b, ContactKind::Span);
+        Ok(handle)
+    }
+
+    fn exec_seat_stmt(
+        &mut self,
+        words: &[String],
+        line: usize,
+        bind_name: Option<&str>,
+        env: &EvalContext,
+        scope: &SpatialScope,
+        parent: Mat4,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+    ) -> Result<PlacedHandle> {
+        let spec = parse_seat_words(words, line)?;
+        let pos_refs: Vec<&str> = spec.pos_words.iter().map(|s| s.as_str()).collect();
+        let opt_refs: Vec<(&str, &str)> = spec
+            .opts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let stmt_bounds =
+            opt_num(&opt_refs, "bounds", if self.include_in_bounds { 1.0 } else { 0.0 }, env)?
+                != 0.0;
+
+        let part = self.resolve_part_value(&spec.part_expr, &opt_refs, env, scope)?;
+        let target_indices = self.collect_target_instances(&spec.target_expr, scope);
+        if target_indices.is_empty() {
+            return Err(IrError::Compile(format!(
+                "seat: target '{}' matched no previously placed geometry",
+                spec.target_expr
+            )));
+        }
+
+        let dir = if let Some((_, v)) = opt_refs.iter().find(|(k, _)| *k == "dir") {
+            self.eval_scoped_vec3(v, env, scope)?
+        } else {
+            -Vec3::Y
+        };
+        let align_normal = opt_refs
+            .iter()
+            .find(|(k, _)| *k == "align")
+            .map(|(_, v)| *v == "normal")
+            .unwrap_or(false);
+        let max_tilt = opt_num(&opt_refs, "max_tilt", 45.0, env)?;
+        let recess = opt_num(&opt_refs, "recess", 0.0, env)?
+            + opt_num(&opt_refs, "sink", 0.0, env)?
+            - opt_num(&opt_refs, "clear", 0.0, env)?;
+        let max_dist = opt_num(&opt_refs, "max_dist", 10.0, env)?.max(0.05);
+
+        let target_bvh = self.get_or_build_target_bvh(&spec.target_expr, &target_indices);
+
+        // Compute initial child world pose: if no explicit (x, y, z) position was supplied,
+        // horizontally center over target bounds so unpositioned `seat Transit on board` lands on the target.
+        let init_local = if pos_refs.is_empty() {
+            let rot_scale = parse_rot_scale(&opt_refs, env)?;
+            let t_bounds = target_bvh.bounds();
+            let tc = t_bounds.center();
+            let d_hat = if dir.length_squared() > 1e-12 {
+                dir.normalize()
+            } else {
+                -Vec3::Y
+            };
+            // Position centered laterally on target, lifted cleanly on approach side `-d_hat`
+            let diag = t_bounds.extent().length().max(0.2);
+            let start_pos = tc - d_hat * (diag + part.bounds.extent().length() * 0.5 + 0.1);
+            Mat4::from_translation(start_pos) * rot_scale
+        } else {
+            parent * parse_transform_mat_scoped(&pos_refs, &opt_refs, self, env, scope)?
+        };
+
+        let child_meshes: Vec<(Arc<Mesh>, Mat4)> = part
+            .instances
+            .iter()
+            .map(|pi| (Arc::clone(&pi.mesh), init_local * pi.local_matrix))
+            .collect();
+
+        let seat_res = compute_seat_transform(
+            &child_meshes,
+            &target_bvh,
+            dir,
+            align_normal,
+            max_tilt,
+            recess,
+            max_dist,
+        )
+        .ok_or_else(|| {
+            IrError::Compile(format!(
+                "seat: no support surface found on '{}' within max_dist={:.3}m",
+                spec.target_expr, max_dist
+            ))
+        })?;
+
+        let seated_xform = seat_res.delta * init_local;
+        let kinematic_parent = scope
+            .handles
+            .get(&spec.target_expr)
+            .map(|h| h.node_id)
+            .unwrap_or(self.current_node);
+        let hname = bind_name.unwrap_or(&part.name);
+        let handle = self.emit_part_value(
+            &part,
+            hname,
+            seated_xform,
+            kinematic_parent,
+            prefix,
+            counts,
+            stmt_bounds,
+        )?;
+        self.register_contact_links(&handle.instance_indices, &target_indices, ContactKind::Seat);
+        Ok(handle)
+    }
+
+    fn exec_port_decl(
+        &mut self,
+        stmt: &Statement,
+        env: &EvalContext,
+        scope: &mut SpatialScope,
+        parent: Mat4,
+    ) -> Result<()> {
+        // Forms:
+        // 1. `port name = frame_expr`
+        // 2. `port name at x y z n nx ny nz [t tx ty tz]`
+        // 3. `port name on target dir dx dy dz`
+        let words = &stmt.words;
+        if words.is_empty() {
+            return Err(IrError::Compile("port requires a name and frame definition".into()));
+        }
+        // Check `port name at ...` or `port name on ...`
+        if words.len() >= 3 && words[1] == "at" {
+            let pname = words[0].clone();
+            let rest = &words[2..];
+            let n_pos = rest
+                .iter()
+                .position(|w| w == "n")
+                .ok_or_else(|| IrError::Compile("port ... at ... requires 'n nx ny nz'".into()))?;
+            let p_vec = if n_pos == 1 {
+                self.eval_scoped_vec3(&rest[0], env, scope)?
+            } else if n_pos == 3 {
+                Vec3::new(
+                    self.eval_scoped_num(&rest[0], env, scope)?,
+                    self.eval_scoped_num(&rest[1], env, scope)?,
+                    self.eval_scoped_num(&rest[2], env, scope)?,
+                )
+            } else {
+                return Err(IrError::Compile("port at expects Vec3 or x y z".into()));
+            };
+            let after_n = &rest[n_pos + 1..];
+            let t_pos = after_n.iter().position(|w| w == "t");
+            let n_slice = match t_pos {
+                Some(tp) => &after_n[..tp],
+                None => after_n,
+            };
+            let n_vec = if n_slice.len() == 1 {
+                self.eval_scoped_vec3(&n_slice[0], env, scope)?
+            } else if n_slice.len() == 3 {
+                Vec3::new(
+                    self.eval_scoped_num(&n_slice[0], env, scope)?,
+                    self.eval_scoped_num(&n_slice[1], env, scope)?,
+                    self.eval_scoped_num(&n_slice[2], env, scope)?,
+                )
+            } else {
+                return Err(IrError::Compile("port n expects Vec3 or nx ny nz".into()));
+            };
+            if n_vec.length_squared() < 1e-12 {
+                return Err(IrError::Compile("port normal must be non-zero".into()));
+            }
+            let t_hint = if let Some(tp) = t_pos {
+                let ts = &after_n[tp + 1..];
+                if ts.len() == 1 {
+                    Some(self.eval_scoped_vec3(&ts[0], env, scope)?)
+                } else if ts.len() == 3 {
+                    Some(Vec3::new(
+                        self.eval_scoped_num(&ts[0], env, scope)?,
+                        self.eval_scoped_num(&ts[1], env, scope)?,
+                        self.eval_scoped_num(&ts[2], env, scope)?,
+                    ))
+                } else {
+                    return Err(IrError::Compile("port t expects Vec3 or tx ty tz".into()));
+                }
+            } else {
+                None
+            };
+            let local_frame =
+                PortFrame::from_origin_normal_tangent(p_vec, n_vec, t_hint, PortSnapKind::Explicit);
+            let world_frame = local_frame.transform(parent).with_node(self.current_node);
+            scope.declared_ports.insert(pname.clone(), world_frame);
+            scope.frames.insert(
+                pname,
+                FrameBinding {
+                    frame: world_frame,
+                    target_instances: Vec::new(),
+                },
+            );
+            return Ok(());
+        }
+
+        if words.len() >= 4 && words[1] == "on" {
+            let pname = words[0].clone();
+            let target = &words[2];
+            let dir_idx = words
+                .iter()
+                .position(|w| w == "dir")
+                .ok_or_else(|| IrError::Compile("port ... on <target> requires 'dir ...'".into()))?;
+            let d_slice = &words[dir_idx + 1..];
+            let dir = if d_slice.len() == 1 {
+                self.eval_scoped_vec3(&d_slice[0], env, scope)?
+            } else if d_slice.len() == 3 {
+                Vec3::new(
+                    self.eval_scoped_num(&d_slice[0], env, scope)?,
+                    self.eval_scoped_num(&d_slice[1], env, scope)?,
+                    self.eval_scoped_num(&d_slice[2], env, scope)?,
+                )
+            } else {
+                return Err(IrError::Compile("port dir expects Vec3 or dx dy dz".into()));
+            };
+            let target_indices = self.collect_target_instances(target, scope);
+            if target_indices.is_empty() {
+                return Err(IrError::Compile(format!(
+                    "port '{pname}': target '{target}' matched no geometry"
+                )));
+            }
+            let bvh = self.get_or_build_target_bvh(target, &target_indices);
+            let b_bounds = bvh.bounds();
+            let d_hat = dir.normalize_or_zero();
+            let diag = b_bounds.extent().length().max(0.1);
+            let ray_o = b_bounds.center() + d_hat * (diag + 0.1);
+            let source_node = scope
+                .handles
+                .get(target.as_str())
+                .map(|h| h.node_id)
+                .or(Some(self.current_node));
+            let frame = project_onto_bvh(&bvh, ray_o, Some(-d_hat), diag * 3.0 + 1.0, source_node)
+                .ok_or_else(|| {
+                    IrError::Compile(format!(
+                        "port '{pname}': surface projection missed target '{target}'"
+                    ))
+                })?;
+            scope.declared_ports.insert(pname.clone(), frame);
+            scope.frames.insert(
+                pname,
+                FrameBinding {
+                    frame,
+                    target_instances: target_indices,
+                },
+            );
+            return Ok(());
+        }
+
+        // Standard `port name = frame_expr`
+        let lb = parse_let_binding(stmt)?;
+        let rhs_joined = lb.rhs_words.join(" ");
+        let (frame, target_insts) = if rhs_joined.trim().starts_with("project(") {
+            let fb = self.eval_project_binding(&rhs_joined, env, scope)?;
+            (fb.frame, fb.target_instances)
+        } else if lb.rhs_words.len() == 1 {
+            let (mut f, insts, _) = self.resolve_port_target(&lb.rhs_words[0], scope)?;
+            if f.source_node.is_none() {
+                f.source_node = Some(self.current_node);
+            }
+            (f, insts)
+        } else {
+            return Err(IrError::Compile(format!(
+                "port '{}': expected frame reference or project(...), got '{rhs_joined}'",
+                lb.name
+            )));
+        };
+        scope.declared_ports.insert(lb.name.clone(), frame);
+        scope.frames.insert(
+            lb.name,
+            FrameBinding {
+                frame,
+                target_instances: target_insts,
+            },
+        );
+        Ok(())
+    }
+
+    fn exec_let_stmt(
+        &mut self,
+        stmt: &Statement,
+        env: &mut EvalContext,
+        scope: &mut SpatialScope,
+        parent: Mat4,
+        prefix: &str,
+        counts: &mut HashMap<String, usize>,
+    ) -> Result<()> {
+        let lb = parse_let_binding(stmt)?;
+        let first = lb.rhs_words.first().map(|s| s.as_str()).unwrap_or("");
+
+        match first {
+            "place" => {
+                let h = self.exec_place_stmt(
+                    &lb.rhs_words[1..],
+                    stmt.span.line,
+                    Some(&lb.name),
+                    env,
+                    scope,
+                    parent,
+                    prefix,
+                    counts,
+                )?;
+                scope.handles.insert(lb.name, h);
+                return Ok(());
+            }
+            "attach" => {
+                let h = self.exec_attach_stmt(
+                    &lb.rhs_words[1..],
+                    stmt.span.line,
+                    Some(&lb.name),
+                    env,
+                    scope,
+                    prefix,
+                    counts,
+                )?;
+                scope.handles.insert(lb.name, h);
+                return Ok(());
+            }
+            "span" => {
+                let h = self.exec_span_stmt(
+                    &lb.rhs_words[1..],
+                    stmt.span.line,
+                    Some(&lb.name),
+                    env,
+                    scope,
+                    prefix,
+                    counts,
+                )?;
+                scope.handles.insert(lb.name, h);
+                return Ok(());
+            }
+            "seat" => {
+                let h = self.exec_seat_stmt(
+                    &lb.rhs_words[1..],
+                    stmt.span.line,
+                    Some(&lb.name),
+                    env,
+                    scope,
+                    parent,
+                    prefix,
+                    counts,
+                )?;
+                scope.handles.insert(lb.name, h);
+                return Ok(());
+            }
+            "group" => {
+                let block = lb.block.ok_or_else(|| {
+                    IrError::Compile(format!("let {} = group requires a '{{ ... }}' block", lb.name))
+                })?;
+                let syn_words = if lb.rhs_words.len() > 1 {
+                    lb.rhs_words[1..].to_vec()
+                } else {
+                    vec![lb.name.clone()]
+                };
+                let syn = Statement {
+                    op: "group".to_string(),
+                    words: syn_words,
+                    block: Some(block),
+                    span: stmt.span,
+                };
+                let mut child_env = env.clone();
+                let part = self.capture_part(&lb.name, false, |st, pscope| {
+                    let mut c = HashMap::new();
+                    st.exec_stmt(&syn, &mut child_env, pscope, Mat4::IDENTITY, "", &mut c)
+                })?;
+                scope.parts.insert(lb.name, part);
+                return Ok(());
+            }
+            op if is_shape_op(op) => {
+                let syn = Statement {
+                    op: op.to_string(),
+                    words: lb.rhs_words[1..].to_vec(),
+                    block: lb.block.clone(),
+                    span: stmt.span,
+                };
+                let mut child_env = env.clone();
+                let analytic = is_analytic_shape_op(op);
+                let part = self.capture_part(&lb.name, analytic, |st, pscope| {
+                    let mut c = HashMap::new();
+                    st.exec_stmt(&syn, &mut child_env, pscope, Mat4::IDENTITY, "", &mut c)
+                })?;
+                scope.parts.insert(lb.name, part);
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        // Check `let p = MyDef(...)` or `let p = MyDef arg=val` (pure unemitted def template!)
+        if !first.is_empty() {
+            let (def_name, paren_opts) = parse_def_call_or_header(first);
+            if self
+                .defs
+                .get(&def_name)
+                .map(|s| s.op == "def")
+                .unwrap_or(false)
+            {
+                let mut overrides = BTreeMap::new();
+                for (k, v) in paren_opts {
+                    overrides.insert(k, self.eval_scoped_value(&v, env, scope)?);
+                }
+                for w in &lb.rhs_words[1..] {
+                    if let Some((k, v)) = split_inline_assign(w) {
+                        overrides.insert(k.to_string(), self.eval_scoped_value(v, env, scope)?);
+                    }
+                }
+                let env_clone = env.clone();
+                let part = self.capture_part(&lb.name, false, move |st, pscope| {
+                    st.expand_def(&def_name, &overrides, Mat4::IDENTITY, "", &env_clone, pscope)
+                })?;
+                scope.parts.insert(lb.name, part);
+                return Ok(());
+            }
+        }
+
+        let rhs_joined = lb.rhs_words.join(" ");
+        if rhs_joined.trim().starts_with("project(") {
+            let fb = self.eval_project_binding(&rhs_joined, env, scope)?;
+            scope.frames.insert(lb.name, fb);
+            return Ok(());
+        }
+
+        // Check frame alias `let f = base.top` or `let f = other_frame`
+        if lb.rhs_words.len() == 1 {
+            if let Ok((frame, target_insts, _)) = self.resolve_port_target(&lb.rhs_words[0], scope) {
+                scope.frames.insert(
+                    lb.name,
+                    FrameBinding {
+                        frame,
+                        target_instances: target_insts,
+                    },
+                );
+                return Ok(());
+            }
+        }
+
+        // Standard scalar / string / Vec3 expression binding (with spatial field resolution!)
+        let v = self.eval_scoped_value(&rhs_joined, env, scope)?;
+        env.set(lb.name, v);
         Ok(())
     }
 
@@ -961,6 +2331,7 @@ impl<'a> ExpandState<'a> {
         &mut self,
         stmts: &[Statement],
         env: &mut EvalContext,
+        scope: &mut SpatialScope,
         parent: Mat4,
         prefix: &str,
         counts: &mut HashMap<String, usize>,
@@ -985,10 +2356,12 @@ impl<'a> ExpandState<'a> {
                         ));
                     }
                     let cond_src = stmt.words.join(" ");
-                    let cond = eval_num(&cond_src, env).map_err(|e| annotate_err(e, &ctx_name, line))?;
+                    let cond = self
+                        .eval_scoped_num(&cond_src, env, scope)
+                        .map_err(|e| annotate_err(e, &ctx_name, line))?;
                     if cond != 0.0 {
                         let mut child_env = env.clone();
-                        self.run_block(&block, &mut child_env, parent, prefix, counts)?;
+                        self.run_block(&block, &mut child_env, scope, parent, prefix, counts)?;
                         prev_if = Some(true);
                     } else {
                         prev_if = Some(false);
@@ -996,16 +2369,18 @@ impl<'a> ExpandState<'a> {
                 } else if stmt.words.is_empty() {
                     if prev_if == Some(false) {
                         let mut child_env = env.clone();
-                        self.run_block(&block, &mut child_env, parent, prefix, counts)?;
+                        self.run_block(&block, &mut child_env, scope, parent, prefix, counts)?;
                     }
                     prev_if = None;
                 } else if stmt.words.first().map(|s| s.as_str()) == Some("if") && stmt.words.len() >= 2 {
                     if prev_if == Some(false) {
                         let cond_src = stmt.words[1..].join(" ");
-                        let cond = eval_num(&cond_src, env).map_err(|e| annotate_err(e, &ctx_name, line))?;
+                        let cond = self
+                            .eval_scoped_num(&cond_src, env, scope)
+                            .map_err(|e| annotate_err(e, &ctx_name, line))?;
                         if cond != 0.0 {
                             let mut child_env = env.clone();
-                            self.run_block(&block, &mut child_env, parent, prefix, counts)?;
+                            self.run_block(&block, &mut child_env, scope, parent, prefix, counts)?;
                             prev_if = Some(true);
                         }
                     }
@@ -1019,7 +2394,7 @@ impl<'a> ExpandState<'a> {
                 continue;
             }
             prev_if = None;
-            if let Err(err) = self.exec_stmt(stmt, env, parent, prefix, counts) {
+            if let Err(err) = self.exec_stmt(stmt, env, scope, parent, prefix, counts) {
                 return Err(annotate_err(err, &ctx_name, line));
             }
         }
@@ -1030,6 +2405,7 @@ impl<'a> ExpandState<'a> {
         &mut self,
         stmt: &Statement,
         env: &mut EvalContext,
+        scope: &mut SpatialScope,
         parent: Mat4,
         prefix: &str,
         counts: &mut HashMap<String, usize>,
@@ -1041,60 +2417,167 @@ impl<'a> ExpandState<'a> {
 
         match op {
             "let" => {
-                let (var, rhs) = parse_let_or_assign_rhs(&stmt.words)?;
-                let v = eval_expr(&parse_expr(&rhs)?, env)?;
-                env.set(var, v);
+                return self.exec_let_stmt(stmt, env, scope, parent, prefix, counts);
+            }
+            "place" => {
+                self.exec_place_stmt(&stmt.words, stmt.span.line, None, env, scope, parent, prefix, counts)?;
+                return Ok(());
+            }
+            "attach" => {
+                self.exec_attach_stmt(&stmt.words, stmt.span.line, None, env, scope, prefix, counts)?;
+                return Ok(());
+            }
+            "span" => {
+                self.exec_span_stmt(&stmt.words, stmt.span.line, None, env, scope, prefix, counts)?;
+                return Ok(());
+            }
+            "seat" => {
+                self.exec_seat_stmt(&stmt.words, stmt.span.line, None, env, scope, parent, prefix, counts)?;
+                return Ok(());
+            }
+            "port" => {
+                return self.exec_port_decl(stmt, env, scope, parent);
+            }
+            "verify" => {
+                *self.verify_config = Some(parse_verify_block(stmt, env)?);
+                return Ok(());
+            }
+            "rig" => {
+                let ruse = parse_rig_stmt(stmt)?;
+                let base = if let Some(ref rname) = ruse.name {
+                    if let Some(def_rig) = self.rig_defs.get(rname) {
+                        Some(def_rig)
+                    } else if ruse.has_block {
+                        None
+                    } else {
+                        return Err(IrError::Compile(format!(
+                            "line {}: unknown rig '{rname}'",
+                            stmt.span.line
+                        )));
+                    }
+                } else {
+                    None
+                };
+                let spec = parse_rig_block(base, stmt, &ruse.opts, env)?;
+                self.pending_rigs.push(spec);
+                return Ok(());
+            }
+            "response" => {
+                *self.response = parse_response_ir(stmt, env)?;
                 return Ok(());
             }
             "for" => {
                 let pairs = parse_for_pairs(&args)?;
                 let body = stmt.block_stmts()?.to_vec();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.run_for_pairs(&pairs, &body, env, parent, prefix, counts);
+                let res = self.run_for_pairs(&pairs, &body, env, scope, parent, prefix, counts);
                 self.include_in_bounds = prev_bounds;
                 return res;
             }
             "at" => {
-                let local = parse_transform_mat(&args, &opts, env)?;
+                let local = parse_transform_mat_scoped(&args, &opts, self, env, scope)?;
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, parent * local, prefix, counts);
+                let res = self.run_block(&body, &mut child_env, &mut child_scope, parent * local, prefix, counts);
                 self.include_in_bounds = prev_bounds;
-                return res;
+                res?;
+                // Propagate handles & declared ports out of `at` blocks
+                for (k, v) in child_scope.handles {
+                    if !scope.handles.contains_key(&k) {
+                        scope.handles.insert(k, v);
+                    }
+                }
+                for (k, v) in child_scope.declared_ports {
+                    scope.declared_ports.insert(k, v);
+                }
+                return Ok(());
             }
             "group" => {
                 // `group name [tx ty tz] [rx= ry= rz= s= sx= sy= sz= bounds=0|1] { ... }`
                 let gname = args
                     .first()
                     .ok_or_else(|| IrError::Compile("group requires a name".into()))?;
-                let local = parse_transform_mat(&args[1..], &opts, env)?;
+                let local = parse_transform_mat_scoped(&args[1..], &opts, self, env, scope)?;
                 let body = stmt.block_stmts()?.to_vec();
                 let path = Self::next_path(prefix, counts, gname);
+                let start_idx = self.instances.len();
+                let world_xform = parent * local;
+                let group_node = self.add_node(
+                    gname.to_string(),
+                    Some(self.current_node),
+                    local,
+                    None,
+                    world_xform,
+                );
+                let prev_node = self.current_node;
+                self.current_node = group_node;
                 let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
+                child_scope.declared_ports.clear();
                 let mut sub_counts = HashMap::new();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, parent * local, &path, &mut sub_counts);
+                let res = self.run_block(
+                    &body,
+                    &mut child_env,
+                    &mut child_scope,
+                    world_xform,
+                    &path,
+                    &mut sub_counts,
+                );
                 self.include_in_bounds = prev_bounds;
-                return res;
+                self.current_node = prev_node;
+                res?;
+
+                // Register a handle for this group AND nested `group/subhandle` handles in outer scope
+                let inst_indices: Vec<usize> = (start_idx..self.instances.len()).collect();
+                let mut g_bounds = Aabb::empty();
+                for &idx in &inst_indices {
+                    g_bounds.expand_aabb(self.instances[idx].world_bounds);
+                }
+                let mut g_ports = canonical_ports_for_aabb(g_bounds);
+                for pf in g_ports.values_mut() {
+                    pf.source_node = Some(group_node);
+                }
+                for (pk, pf) in &child_scope.declared_ports {
+                    g_ports.insert(pk.clone(), *pf);
+                }
+                scope.handles.insert(
+                    (*gname).to_string(),
+                    PlacedHandle {
+                        name: (*gname).to_string(),
+                        path,
+                        node_id: group_node,
+                        world_xform,
+                        bounds: g_bounds,
+                        instance_indices: inst_indices,
+                        ports: g_ports,
+                    },
+                );
+                for (sub_k, sub_h) in child_scope.handles {
+                    if !scope.handles.contains_key(&sub_k) {
+                        scope
+                            .handles
+                            .insert(format!("{gname}/{sub_k}"), sub_h.clone());
+                        if !sub_k.contains('/') {
+                            scope.handles.insert(sub_k, sub_h);
+                        }
+                    }
+                }
+                return Ok(());
             }
             "paint" => {
                 // `paint M { ... }` (replace all) OR `paint old -> new [old2 -> new2 ...] { ... }` (targeted remap)
+                // Resolved lexically via `paint_stack` at emission time so distal kinematic attachments
+                // NEVER inherit the kinematic parent's paint block!
                 if args.is_empty() {
                     return Err(IrError::Compile(
                         "paint requires a material name/#color or `old -> new` remapping".into(),
                     ));
                 }
                 let is_remap = args.iter().any(|a| *a == "->" || a.contains("->"));
-                let start_idx = self.instances.len();
-                let body = stmt.block_stmts()?.to_vec();
-                let mut child_env = env.clone();
-                self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, parent, prefix, counts);
-                self.include_in_bounds = prev_bounds;
-                res?;
-
-                if is_remap {
+                let layer = if is_remap {
                     let mappings = parse_paint_remaps(&args)?;
                     let mut id_map: HashMap<u32, u32> = HashMap::new();
                     for (from_tok, to_tok) in mappings {
@@ -1102,16 +2585,28 @@ impl<'a> ExpandState<'a> {
                         let to_id = self.resolve_mat(&to_tok, env)?;
                         id_map.insert(from_id, to_id);
                     }
-                    for inst in &mut self.instances[start_idx..] {
-                        if let Some(&new_id) = id_map.get(&inst.material_id) {
-                            inst.material_id = new_id;
-                        }
-                    }
+                    PaintLayer::Remap(id_map)
                 } else {
                     let mat_id = self.resolve_mat(args[0], env)?;
-                    for inst in &mut self.instances[start_idx..] {
-                        inst.material_id = mat_id;
+                    PaintLayer::ReplaceAll(mat_id)
+                };
+                let body = stmt.block_stmts()?.to_vec();
+                let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
+                self.paint_stack.push(layer);
+                self.include_in_bounds = stmt_bounds;
+                let res = self.run_block(&body, &mut child_env, &mut child_scope, parent, prefix, counts);
+                self.include_in_bounds = prev_bounds;
+                self.paint_stack.pop();
+                res?;
+                // Propagate handles & declared ports created inside `paint` so outer statements can reference them
+                for (k, v) in child_scope.handles {
+                    if !scope.handles.contains_key(&k) {
+                        scope.handles.insert(k, v);
                     }
+                }
+                for (k, v) in child_scope.declared_ports {
+                    scope.declared_ports.insert(k, v);
                 }
                 return Ok(());
             }
@@ -1131,22 +2626,36 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
+                let orig_handle_keys: HashSet<String> = scope.handles.keys().cloned().collect();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts);
+                let res = self.run_block(
+                    &body,
+                    &mut child_env,
+                    &mut child_scope,
+                    Mat4::IDENTITY,
+                    prefix,
+                    counts,
+                );
                 self.include_in_bounds = prev_bounds;
                 res?;
                 let mut current: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
+                let mut cur_handles: Vec<(String, PlacedHandle)> = child_scope
+                    .handles
+                    .into_iter()
+                    .filter(|(k, _)| !orig_handle_keys.contains(k))
+                    .collect();
+
                 for (ax_idx, scale_v) in axes.iter().enumerate() {
                     let r_mat = Mat4::from_scale(*scale_v);
                     let mut next = if keep { current.clone() } else { Vec::new() };
                     for inst in &current {
-                        // Conjugate reflection: P * (R * M * R) * (R * mesh), keeping det > 0 & outward winding
+                        // Conjugate reflection: P * (R * M * R) * (R * mesh), keeping det > 0 & outward winding.
+                        // Deterministic content_hash cache key (never Arc::as_ptr!).
+                        let mesh_hex = blake3::Hash::from(inst.mesh.content_hash).to_hex();
                         let flip_key = format!(
-                            "mirror:{ax_idx}:{:.0}:{:.0}:{:.0}:{:x}",
-                            scale_v.x,
-                            scale_v.y,
-                            scale_v.z,
-                            Arc::as_ptr(&inst.mesh) as usize
+                            "mirror:{ax_idx}:{:.0}:{:.0}:{:.0}:{mesh_hex}",
+                            scale_v.x, scale_v.y, scale_v.z
                         );
                         let src_mesh = Arc::clone(&inst.mesh);
                         let flipped = self.compiler.get_or_build_mesh(&flip_key, self.stats, || {
@@ -1162,18 +2671,55 @@ impl<'a> ExpandState<'a> {
                             material_id: inst.material_id,
                             path: format!("{}_m{}", inst.path, ax_idx + 1),
                             include_in_bounds: inst.include_in_bounds,
+                            node_id: inst.node_id,
                         });
                     }
                     current = next;
+
+                    // Mirror handles with guaranteed right-handed ports (det = +1, outward normals)
+                    let mut next_handles = if keep { cur_handles.clone() } else { Vec::new() };
+                    for (hk, hh) in &cur_handles {
+                        let mut mh = hh.clone();
+                        mh.name = if keep {
+                            format!("{hk}_m{}", ax_idx + 1)
+                        } else {
+                            hk.clone()
+                        };
+                        mh.world_xform = r_mat * hh.world_xform * r_mat;
+                        mh.bounds = transform_aabb(hh.bounds, r_mat);
+                        mh.ports = hh
+                            .ports
+                            .iter()
+                            .map(|(pk, pf)| (pk.clone(), pf.mirror(r_mat)))
+                            .collect();
+                        next_handles.push((mh.name.clone(), mh));
+                    }
+                    cur_handles = next_handles;
                 }
+                let emit_start = self.instances.len();
                 for inst in current {
-                    self.push_instance(
+                    // Already painted during body expansion: push raw to avoid double-remapping
+                    self.push_instance_raw(
                         inst.mesh,
                         parent * inst.matrix,
                         inst.material_id,
                         inst.path,
                         inst.include_in_bounds,
+                        self.current_node,
                     )?;
+                }
+                let emit_end = self.instances.len();
+                let all_new: Vec<usize> = (emit_start..emit_end).collect();
+                for (hk, mut hh) in cur_handles {
+                    hh.world_xform = parent * hh.world_xform;
+                    hh.bounds = transform_aabb(hh.bounds, parent);
+                    hh.ports = hh
+                        .ports
+                        .into_iter()
+                        .map(|(pk, pf)| (pk, pf.transform(parent).with_node(self.current_node)))
+                        .collect();
+                    hh.instance_indices = all_new.clone();
+                    scope.handles.insert(hk, hh);
                 }
                 return Ok(());
             }
@@ -1242,7 +2788,8 @@ impl<'a> ExpandState<'a> {
                     child_env.set("i", Value::Num(i as f64));
                     child_env.set("a", Value::Num(ang_deg as f64));
                     child_env.set("u", Value::Num(frac as f64));
-                    if let Err(e) = self.run_block(&body, &mut child_env, parent * local, prefix, counts) {
+                    let mut child_scope = scope.clone();
+                    if let Err(e) = self.run_block(&body, &mut child_env, &mut child_scope, parent * local, prefix, counts) {
                         run_res = Err(e);
                         break;
                     }
@@ -1301,7 +2848,8 @@ impl<'a> ExpandState<'a> {
                             child_env.set("iy", Value::Num(iy as f64));
                             child_env.set("iz", Value::Num(iz as f64));
                             child_env.set("i", Value::Num(lin as f64));
-                            if let Err(e) = self.run_block(&body, &mut child_env, parent * tr, prefix, counts) {
+                            let mut child_scope = scope.clone();
+                            if let Err(e) = self.run_block(&body, &mut child_env, &mut child_scope, parent * tr, prefix, counts) {
                                 run_res = Err(e);
                                 break 'grid_outer;
                             }
@@ -1313,18 +2861,108 @@ impl<'a> ExpandState<'a> {
                 return run_res;
             }
             "joint" => {
-                // `joint name px py pz ax ay az angle_expr [local=0|1] { ... }`
-                if args.len() != 8 {
-                    return Err(IrError::Compile(
-                        "joint expects: joint name px py pz ax ay az angle [local=1] { ... }".into(),
-                    ));
-                }
-                let jname = args[0];
-                let pivot = Vec3::new(eval_num(args[1], env)?, eval_num(args[2], env)?, eval_num(args[3], env)?);
-                let axis = Vec3::new(eval_num(args[4], env)?, eval_num(args[5], env)?, eval_num(args[6], env)?)
+                // Supports BOTH:
+                // v1: `joint name px py pz ax ay az angle_expr [local=0|1] { ... }`
+                // v2: `joint name at <port_or_vec3> axis=(ax,ay,az) angle=<expr> [local=0|1] { ... }`
+                let (jname, pivot, axis, ang, local_frame, angle_expr_opt) = if args.len() == 8 {
+                    let jname = args[0];
+                    let pivot = Vec3::new(
+                        self.eval_scoped_num(args[1], env, scope)?,
+                        self.eval_scoped_num(args[2], env, scope)?,
+                        self.eval_scoped_num(args[3], env, scope)?,
+                    );
+                    let axis = Vec3::new(
+                        self.eval_scoped_num(args[4], env, scope)?,
+                        self.eval_scoped_num(args[5], env, scope)?,
+                        self.eval_scoped_num(args[6], env, scope)?,
+                    )
                     .normalize_or_zero();
-                let ang = eval_num(args[7], env)?.to_radians();
-                let local_frame = opt_num(&opts, "local", 0.0, env)? != 0.0;
+                    let ang = self.eval_scoped_num(args[7], env, scope)?.to_radians();
+                    let local_frame = opt_num(&opts, "local", 0.0, env)? != 0.0;
+                    (jname, pivot, axis, ang, local_frame, Some(args[7]))
+                } else if !args.is_empty()
+                    && (args.get(1) == Some(&"at") || opts.iter().any(|(k, _)| *k == "axis" || *k == "angle"))
+                {
+                    let jname = args[0];
+                    let pivot_world = if args.get(1) == Some(&"at") && args.len() >= 3 {
+                        if let Ok((pf, _, _)) = self.resolve_port_target(args[2], scope) {
+                            pf.p
+                        } else {
+                            self.eval_scoped_vec3(args[2], env, scope)?
+                        }
+                    } else if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "at" || *k == "pivot") {
+                        if let Ok((pf, _, _)) = self.resolve_port_target(v, scope) {
+                            pf.p
+                        } else {
+                            self.eval_scoped_vec3(v, env, scope)?
+                        }
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let inv_parent = if Mat3::from_mat4(parent).determinant().abs() > 1e-12 {
+                        parent.inverse()
+                    } else {
+                        Mat4::IDENTITY
+                    };
+                    let pivot = inv_parent.transform_point3(pivot_world);
+                    let axis_v = if let Some((_, v)) = opts.iter().find(|(k, _)| *k == "axis") {
+                        self.eval_scoped_vec3(v, env, scope)?
+                    } else {
+                        Vec3::Z
+                    }
+                    .normalize_or_zero();
+                    let angle_expr_opt = opts.iter().find(|(k, _)| *k == "angle").map(|(_, v)| *v);
+                    let ang_deg = if let Some(v) = angle_expr_opt {
+                        self.eval_scoped_num(v, env, scope)?
+                    } else {
+                        0.0
+                    };
+                    let local_frame = opt_num(&opts, "local", 0.0, env)? != 0.0;
+                    (jname, pivot, axis_v, ang_deg.to_radians(), local_frame, angle_expr_opt)
+                } else {
+                    return Err(IrError::Compile(
+                        "joint expects: joint name px py pz ax ay az angle [local=1] { ... } OR joint name at <port> axis=(ax,ay,az) angle=<deg> { ... }".into(),
+                    ));
+                };
+
+                // Deterministically sample `(time_s, angle_rad)` keyframes over `[0, timeline.duration]`
+                // for animated glTF 2.0 / OpenUSD export.
+                let keyframes = {
+                    let dur = self.timeline.duration.max(0.1);
+                    let fps = self.timeline.fps.clamp(1.0, 60.0);
+                    let steps = ((dur * fps).round() as usize).clamp(2, 60);
+                    if let Some(expr_str) = angle_expr_opt {
+                        let mut samples = Vec::with_capacity(steps + 1);
+                        let mut min_a = f32::INFINITY;
+                        let mut max_a = f32::NEG_INFINITY;
+                        let mut sample_env = env.clone();
+                        let mut ok = true;
+                        for k in 0..=steps {
+                            let tk = dur * (k as f32) / (steps as f32);
+                            sample_env.vars.insert("t".to_string(), Value::Num(tk as f64));
+                            match self.eval_scoped_num(expr_str, &sample_env, scope) {
+                                Ok(deg) if deg.is_finite() => {
+                                    let rad = deg.to_radians();
+                                    min_a = min_a.min(rad);
+                                    max_a = max_a.max(rad);
+                                    samples.push((tk, rad));
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && samples.len() >= 2 && (max_a - min_a) > 1e-6 {
+                            samples
+                        } else {
+                            vec![(0.0, ang), (dur, ang)]
+                        }
+                    } else {
+                        vec![(0.0, ang), (dur, ang)]
+                    }
+                };
+
                 let rot = if local_frame {
                     if axis.length_squared() > 0.5 {
                         Mat4::from_translation(pivot) * Mat4::from_axis_angle(axis, ang)
@@ -1338,14 +2976,95 @@ impl<'a> ExpandState<'a> {
                 } else {
                     Mat4::IDENTITY
                 };
+
+                let world_xform = parent * rot;
+                let parent_node = self.current_node;
+                let joint_node = self.add_node(
+                    jname.to_string(),
+                    Some(parent_node),
+                    Mat4::IDENTITY,
+                    Some(JointSpec {
+                        pivot: pivot.to_array(),
+                        axis: axis.to_array(),
+                        local_frame,
+                        angle_rad: ang,
+                        keyframes,
+                    }),
+                    world_xform,
+                );
+
+                // World-space rotation delta introduced by this joint (for attaching to pre-joint ports inside the joint)
+                let inv_parent = if Mat3::from_mat4(parent).determinant().abs() > 1e-12 {
+                    parent.inverse()
+                } else {
+                    Mat4::IDENTITY
+                };
+                let this_joint_delta = parent * rot * inv_parent;
+
+                let prev_node = self.current_node;
+                let prev_jdelta = self.active_joint_delta;
+                let prev_jnode = self.active_joint_node;
+                self.current_node = joint_node;
+                self.active_joint_delta = this_joint_delta * prev_jdelta;
+                self.active_joint_node = Some(joint_node);
+
+                let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let path = Self::next_path(prefix, counts, jname);
                 let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
+                child_scope.declared_ports.clear();
                 let mut sub_counts = HashMap::new();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, parent * rot, &path, &mut sub_counts);
+                let res = self.run_block(
+                    &body,
+                    &mut child_env,
+                    &mut child_scope,
+                    world_xform,
+                    &path,
+                    &mut sub_counts,
+                );
                 self.include_in_bounds = prev_bounds;
-                return res;
+                self.current_node = prev_node;
+                self.active_joint_delta = prev_jdelta;
+                self.active_joint_node = prev_jnode;
+                res?;
+
+                // Expose `jname` as a PlacedHandle in the enclosing scope with its declared `port`s
+                // carrying `source_node = Some(joint_node)` for lexical-safe distal attachments!
+                let inst_indices: Vec<usize> = (start_idx..self.instances.len()).collect();
+                let mut j_bounds = Aabb::empty();
+                for &idx in &inst_indices {
+                    j_bounds.expand_aabb(self.instances[idx].world_bounds);
+                }
+                let mut j_ports = canonical_ports_for_aabb(j_bounds);
+                for pf in j_ports.values_mut() {
+                    pf.source_node = Some(joint_node);
+                }
+                for (pk, mut pf) in child_scope.declared_ports {
+                    if pf.source_node.is_none() {
+                        pf.source_node = Some(joint_node);
+                    }
+                    j_ports.insert(pk, pf);
+                }
+                scope.handles.insert(
+                    jname.to_string(),
+                    PlacedHandle {
+                        name: jname.to_string(),
+                        path,
+                        node_id: joint_node,
+                        world_xform,
+                        bounds: j_bounds,
+                        instance_indices: inst_indices,
+                        ports: j_ports,
+                    },
+                );
+                for (sub_k, sub_h) in child_scope.handles {
+                    if !scope.handles.contains_key(&sub_k) {
+                        scope.handles.insert(format!("{jname}/{sub_k}"), sub_h);
+                    }
+                }
+                return Ok(());
             }
             "camera" if args.len() == 6 || args.len() == 7 => {
                 let eye = [eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?];
@@ -1422,6 +3141,7 @@ impl<'a> ExpandState<'a> {
                 return Ok(());
             }
             "sun" if args.len() == 5 => {
+                *self.explicit_sun_authored = true;
                 self.sky.sun_color = hex_to_linear_rgb(args[0]).map_err(studio_lang::LangError::from)?;
                 self.sky.sun_strength = eval_num(args[1], env)?.max(0.0);
                 let d = Vec3::new(eval_num(args[2], env)?, eval_num(args[3], env)?, eval_num(args[4], env)?)
@@ -1725,15 +3445,17 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts);
+                let res = self.run_block(&body, &mut child_env, &mut child_scope, Mat4::IDENTITY, prefix, counts);
                 self.include_in_bounds = prev_bounds;
                 res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 for inst in produced {
                     let baked = inst.mesh.transform(inst.matrix);
+                    let mesh_hex = blake3::Hash::from(inst.mesh.content_hash).to_hex();
                     let key = blake3::hash(
-                        format!("shell:{thickness:.5}:{sharp:.1}:{}:{}", inst.mesh_id, inst.matrix)
+                        format!("shell:{thickness:.5}:{sharp:.1}:{mesh_hex}:{}", inst.matrix)
                             .as_bytes(),
                     )
                     .to_hex()
@@ -1757,12 +3479,14 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts);
+                let res = self.run_block(&body, &mut child_env, &mut child_scope, Mat4::IDENTITY, prefix, counts);
                 self.include_in_bounds = prev_bounds;
                 res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
                 for inst in produced {
+                    let t_g = Instant::now();
                     let mut m = inst.mesh.transform(inst.matrix);
                     if n > 1 {
                         m = m.refine(n)?;
@@ -1779,7 +3503,12 @@ impl<'a> ExpandState<'a> {
                         new_verts.push(Vertex::new(Vec3::new(nx, ny, nz), Vec3::Y, Vec2::from(v.uv)));
                     }
                     let mut warped = Mesh::new(new_verts, m.indices)?.with_split_normals(50.0)?;
-                    bake_ao_and_curvature(&mut warped, self.compiler.bake_ao_rays);
+                    self.stats.geom_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+                    if !self.skip_ao_bake {
+                        let t_ao = Instant::now();
+                        bake_ao_and_curvature(&mut warped, self.compiler.bake_ao_rays);
+                        self.stats.ao_bake_ms += t_ao.elapsed().as_secs_f64() * 1000.0;
+                    }
                     self.push_instance(Arc::new(warped), parent, inst.material_id, inst.path, inst.include_in_bounds)?;
                 }
                 return Ok(());
@@ -1789,8 +3518,9 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
                 self.include_in_bounds = stmt_bounds;
-                let run_res = self.run_block(&body, &mut child_env, Mat4::IDENTITY, prefix, counts);
+                let run_res = self.run_block(&body, &mut child_env, &mut child_scope, Mat4::IDENTITY, prefix, counts);
                 self.include_in_bounds = prev_bounds;
                 run_res?;
                 let produced: Vec<InstanceIr> = self.instances.drain(start_idx..).collect();
@@ -1799,16 +3529,23 @@ impl<'a> ExpandState<'a> {
                 }
                 let mat_id = produced[0].material_id;
                 let mesh = if op == "hull" {
+                    let t_g = Instant::now();
                     let mut pts = Vec::new();
                     for inst in &produced {
                         let m = inst.mesh.transform(inst.matrix);
                         pts.extend(m.vertices.iter().map(|v| Vec3::from(v.pos)));
                     }
                     let mut m = make_convex_hull(&pts)?;
-                    bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                    self.stats.geom_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+                    if !self.skip_ao_bake {
+                        let t_ao = Instant::now();
+                        bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                        self.stats.ao_bake_ms += t_ao.elapsed().as_secs_f64() * 1000.0;
+                    }
                     Arc::new(m)
                 } else {
                     // Hybrid exact-mesh SDF boolean via BVH signed distance + Surface Nets
+                    let t_g = Instant::now();
                     let nodes: Vec<SdfNode> = produced
                         .iter()
                         .map(|inst| {
@@ -1833,7 +3570,12 @@ impl<'a> ExpandState<'a> {
                         _ => unreachable!(),
                     };
                     let mut m = polygonize_sdf(&combined, res)?;
-                    bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                    self.stats.geom_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+                    if !self.skip_ao_bake {
+                        let t_ao = Instant::now();
+                        bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                        self.stats.ao_bake_ms += t_ao.elapsed().as_secs_f64() * 1000.0;
+                    }
                     Arc::new(m)
                 };
                 let path = Self::next_path(prefix, counts, op);
@@ -1846,8 +3588,9 @@ impl<'a> ExpandState<'a> {
                 let start_idx = self.instances.len();
                 let body = stmt.block_stmts()?.to_vec();
                 let mut child_env = env.clone();
+                let mut child_scope = scope.clone();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.run_block(&body, &mut child_env, parent, prefix, counts);
+                let res = self.run_block(&body, &mut child_env, &mut child_scope, parent, prefix, counts);
                 self.include_in_bounds = prev_bounds;
                 res?;
                 if !collider.tris.is_empty() && self.instances.len() > start_idx {
@@ -1889,6 +3632,7 @@ impl<'a> ExpandState<'a> {
                     .find(|(k, _)| *k == "pin")
                     .map(|(_, v)| *v)
                     .unwrap_or("none");
+                let t_g = Instant::now();
                 let collider = build_scene_bvh(self.instances);
                 let mut m = drape_cloth(
                     w,
@@ -1900,7 +3644,12 @@ impl<'a> ExpandState<'a> {
                     steps,
                     if collider.tris.is_empty() { None } else { Some(&collider) },
                 )?;
-                bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                self.stats.geom_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+                if !self.skip_ao_bake {
+                    let t_ao = Instant::now();
+                    bake_ao_and_curvature(&mut m, self.compiler.bake_ao_rays);
+                    self.stats.ao_bake_ms += t_ao.elapsed().as_secs_f64() * 1000.0;
+                }
                 let path = Self::next_path(prefix, counts, "drape");
                 return self.push_instance(Arc::new(m), Mat4::IDENTITY, mat_id, path, stmt_bounds);
             }
@@ -1932,22 +3681,6 @@ impl<'a> ExpandState<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
-
-                let path_matches_tag = |path: &str, pat: &str| -> bool {
-                    if path == pat
-                        || path.starts_with(&format!("{pat}:"))
-                        || path.starts_with(&format!("{pat}/"))
-                        || path.contains(&format!("/{pat}:"))
-                        || path.contains(&format!("/{pat}/"))
-                        || path.ends_with(&format!("/{pat}"))
-                    {
-                        return true;
-                    }
-                    path.split('/').any(|seg| {
-                        let base = seg.split(':').next().unwrap_or(seg);
-                        base == pat
-                    })
-                };
 
                 // Collect matching target instances placed earlier in this scope/scene
                 let mut target_indices = Vec::new();
@@ -1982,27 +3715,15 @@ impl<'a> ExpandState<'a> {
                         .collect()
                 };
 
-                // Content-addressed cache key for scatter placement (reuses placements across time when static)
+                // Content-addressed deterministic cache key for scatter placement (content_hash, never Arc::as_ptr)
                 let hash_inst = |h: &mut blake3::Hasher, inst: &InstanceIr| {
-                    h.update(&(Arc::as_ptr(&inst.mesh) as usize).to_le_bytes());
-                    h.update(&(inst.mesh.vertices.len() as u64).to_le_bytes());
-                    h.update(&(inst.mesh.indices.len() as u64).to_le_bytes());
-                    if let Some(v0) = inst.mesh.vertices.first() {
-                        for f in v0.pos {
-                            h.update(&f.to_le_bytes());
-                        }
-                    }
-                    if let Some(vn) = inst.mesh.vertices.last() {
-                        for f in vn.pos {
-                            h.update(&f.to_le_bytes());
-                        }
-                    }
+                    h.update(&inst.mesh.content_hash);
                     for f in inst.matrix.to_cols_array() {
                         h.update(&f.to_le_bytes());
                     }
                 };
                 let mut sh = blake3::Hasher::new();
-                sh.update(b"scatter_v1:");
+                sh.update(b"scatter_v2:");
                 sh.update(&(count as u64).to_le_bytes());
                 sh.update(&min_dist.to_bits().to_le_bytes());
                 sh.update(&slope_max.to_bits().to_le_bytes());
@@ -2119,8 +3840,9 @@ impl<'a> ExpandState<'a> {
                     child_env.set("sx_pos", Value::Num(sample.pos.x as f64));
                     child_env.set("sy_pos", Value::Num(sample.pos.y as f64));
                     child_env.set("sz_pos", Value::Num(sample.pos.z as f64));
+                    let mut child_scope = scope.clone();
                     let m = sample.matrix(align_normal);
-                    if let Err(e) = self.run_block(&body, &mut child_env, m, &scatter_path, &mut sub_counts) {
+                    if let Err(e) = self.run_block(&body, &mut child_env, &mut child_scope, m, &scatter_path, &mut sub_counts) {
                         run_res = Err(e);
                         break;
                     }
@@ -2131,19 +3853,24 @@ impl<'a> ExpandState<'a> {
             _ => {}
         }
 
-        // Otherwise check if `op` is a `def` placement!
-        if let Some(def_stmt) = self.defs.get(op) {
+        // Otherwise check if `op` is a `def` placement (supports both `MyDef ...` and `MyDef(...) ...`)!
+        let (def_name, paren_opts) = parse_def_call_or_header(op);
+        if let Some(def_stmt) = self.defs.get(&def_name) {
             if def_stmt.op == "def" {
-                let local = parse_transform_mat(&args, &opts, env)?;
+                let local = parse_transform_mat_scoped(&args, &opts, self, env, scope)?;
                 let mut overrides = BTreeMap::new();
+                for (k, v) in paren_opts {
+                    overrides.insert(k, self.eval_scoped_value(&v, env, scope)?);
+                }
                 for (k, v) in &opts {
                     if !matches!(*k, "s" | "sx" | "sy" | "sz" | "rx" | "ry" | "rz" | "bounds") {
-                        overrides.insert(k.to_string(), eval_expr(&parse_expr(v)?, env)?);
+                        overrides.insert(k.to_string(), self.eval_scoped_value(v, env, scope)?);
                     }
                 }
-                let path = Self::next_path(prefix, counts, op);
+                let path = Self::next_path(prefix, counts, &def_name);
+                let mut child_scope = scope.clone();
                 self.include_in_bounds = stmt_bounds;
-                let res = self.expand_def(op, &overrides, parent * local, &path, env);
+                let res = self.expand_def(&def_name, &overrides, parent * local, &path, env, &mut child_scope);
                 self.include_in_bounds = prev_bounds;
                 return res;
             }
@@ -2159,6 +3886,7 @@ impl<'a> ExpandState<'a> {
         pairs: &[(String, String)],
         body: &[Statement],
         env: &mut EvalContext,
+        scope: &mut SpatialScope,
         parent: Mat4,
         prefix: &str,
         counts: &mut HashMap<String, usize>,
@@ -2170,10 +3898,11 @@ impl<'a> ExpandState<'a> {
             self.spend(1)?;
             let mut child_env = env.clone();
             child_env.set(var.as_str(), val);
+            let mut child_scope = scope.clone();
             if rest.is_empty() {
-                self.run_block(body, &mut child_env, parent, prefix, counts)?;
+                self.run_block(body, &mut child_env, &mut child_scope, parent, prefix, counts)?;
             } else {
-                self.run_for_pairs(rest, body, &mut child_env, parent, prefix, counts)?;
+                self.run_for_pairs(rest, body, &mut child_env, &mut child_scope, parent, prefix, counts)?;
             }
         }
         Ok(())
@@ -2199,9 +3928,29 @@ impl<'a> ExpandState<'a> {
         let bevel = opt_num(opts, "bevel", 0.0, env)?.max(0.0);
 
         match op {
-            "box" if args.len() == 6 => {
-                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                let (w, h, d) = (eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?);
+            "box" if args.len() == 6 || args.len() == 3 || args.is_empty() => {
+                let (pos, w, h, d) = if args.len() == 6 {
+                    (
+                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
+                        eval_num(args[3], env)?,
+                        eval_num(args[4], env)?,
+                        eval_num(args[5], env)?,
+                    )
+                } else if args.len() == 3 {
+                    (
+                        Vec3::ZERO,
+                        eval_num(args[0], env)?,
+                        eval_num(args[1], env)?,
+                        eval_num(args[2], env)?,
+                    )
+                } else {
+                    (
+                        Vec3::ZERO,
+                        opt_num(opts, "w", 0.1, env)?,
+                        opt_num(opts, "h", 0.1, env)?,
+                        opt_num(opts, "d", 0.1, env)?,
+                    )
+                };
                 let b_segs = opt_num(opts, "bevel_segs", 3.0, env)?.round() as usize;
                 let key = format!("box:{w:.5}:{h:.5}:{d:.5}:{bevel:.5}:{b_segs}:{sharp:.1}");
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
@@ -2209,10 +3958,19 @@ impl<'a> ExpandState<'a> {
                 })?;
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
-            "decal" if args.len() == 5 => {
-                // `decal M x y z w h [rx= ry= rz=]` — thin surface-hugging card with exact 0..1 UVs
-                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                let (w, h) = (eval_num(args[3], env)?, eval_num(args[4], env)?);
+            "decal" if args.len() == 5 || args.len() == 2 || args.is_empty() => {
+                // `decal M x y z w h [rx= ry= rz=]` or `decal M w h` or `decal M w=.. h=..`
+                let (pos, w, h) = if args.len() == 5 {
+                    (
+                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
+                        eval_num(args[3], env)?,
+                        eval_num(args[4], env)?,
+                    )
+                } else if args.len() == 2 {
+                    (Vec3::ZERO, eval_num(args[0], env)?, eval_num(args[1], env)?)
+                } else {
+                    (Vec3::ZERO, opt_num(opts, "w", 0.1, env)?, opt_num(opts, "h", 0.1, env)?)
+                };
                 let key = format!("decal:{w:.5}:{h:.5}");
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                     let hw = w * 0.5;
@@ -2227,13 +3985,24 @@ impl<'a> ExpandState<'a> {
                 })?;
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
-            "ball" if args.len() == 4 || args.len() == 6 => {
-                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                let rx = eval_num(args[3], env)?;
-                let (ry, rz) = if args.len() == 6 {
-                    (eval_num(args[4], env)?, eval_num(args[5], env)?)
+            "ball" if args.len() == 4 || args.len() == 6 || args.len() == 1 || args.len() == 3 || args.is_empty() => {
+                let (pos, rx, ry, rz) = if args.len() == 4 || args.len() == 6 {
+                    let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                    let rx = eval_num(args[3], env)?;
+                    let (ry, rz) = if args.len() == 6 {
+                        (eval_num(args[4], env)?, eval_num(args[5], env)?)
+                    } else {
+                        (rx, rx)
+                    };
+                    (pos, rx, ry, rz)
+                } else if args.len() == 3 {
+                    (Vec3::ZERO, eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?)
+                } else if args.len() == 1 {
+                    let r = eval_num(args[0], env)?;
+                    (Vec3::ZERO, r, r, r)
                 } else {
-                    (rx, rx)
+                    let r = opt_num(opts, "r", 0.05, env)?;
+                    (Vec3::ZERO, opt_num(opts, "rx_r", r, env)?, opt_num(opts, "ry_r", r, env)?, opt_num(opts, "rz_r", r, env)?)
                 };
                 let key = format!("ball:{rx:.5}:{ry:.5}:{rz:.5}:{n}");
                 let mesh = self
@@ -2241,33 +4010,63 @@ impl<'a> ExpandState<'a> {
                     .get_or_build_mesh(&key, self.stats, || make_ball(rx, ry, rz, n))?;
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
-            "cyl" if args.len() == 5 || args.len() == 6 => {
-                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                let r = eval_num(args[3], env)?;
-                let h = eval_num(args[4], env)?;
-                let top = if args.len() == 6 { eval_num(args[5], env)? } else { r };
+            "cyl" if args.len() == 5 || args.len() == 6 || args.len() == 2 || args.len() == 3 || args.is_empty() => {
+                let (pos, r, h, top) = if args.len() == 5 || args.len() == 6 {
+                    let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                    let r = eval_num(args[3], env)?;
+                    let h = eval_num(args[4], env)?;
+                    let top = if args.len() == 6 { eval_num(args[5], env)? } else { opt_num(opts, "top", r, env)? };
+                    (pos, r, h, top)
+                } else if args.len() == 2 || args.len() == 3 {
+                    let r = eval_num(args[0], env)?;
+                    let h = eval_num(args[1], env)?;
+                    let top = if args.len() == 3 { eval_num(args[2], env)? } else { opt_num(opts, "top", r, env)? };
+                    (Vec3::ZERO, r, h, top)
+                } else {
+                    let r = opt_num(opts, "r", 0.05, env)?;
+                    let h = opt_num(opts, "h", 0.1, env)?;
+                    let top = opt_num(opts, "top", r, env)?;
+                    (Vec3::ZERO, r, h, top)
+                };
                 let key = format!("cyl:{r:.5}:{h:.5}:{top:.5}:{bevel:.5}:{n}:{sharp:.1}");
                 let mesh = self.compiler.get_or_build_mesh(&key, self.stats, || {
                     make_cyl(r, h, top, bevel, n, sharp)
                 })?;
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
-            "ring" if args.len() == 5 => {
-                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                let major = eval_num(args[3], env)?;
-                let minor = eval_num(args[4], env)?;
+            "ring" if args.len() == 5 || args.len() == 2 || args.is_empty() => {
+                let (pos, major, minor) = if args.len() == 5 {
+                    (
+                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
+                        eval_num(args[3], env)?,
+                        eval_num(args[4], env)?,
+                    )
+                } else if args.len() == 2 {
+                    (Vec3::ZERO, eval_num(args[0], env)?, eval_num(args[1], env)?)
+                } else {
+                    (Vec3::ZERO, opt_num(opts, "R", 0.1, env)?, opt_num(opts, "r", 0.01, env)?)
+                };
                 let key = format!("ring:{major:.5}:{minor:.5}:{n}");
                 let mesh = self
                     .compiler
                     .get_or_build_mesh(&key, self.stats, || make_ring(major, minor, n))?;
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
-            "rod" | "beam" if args.len() == 7 || args.len() == 8 => {
-                let a = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                let b = Vec3::new(eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?);
-                let (frame, len) = endpoint_frame(a, b)?;
-                let r = eval_num(args[6], env)?;
-                let r2 = if args.len() == 8 { eval_num(args[7], env)? } else { r };
+            "rod" | "beam" if args.len() == 7 || args.len() == 8 || args.len() == 2 || args.len() == 3 => {
+                let (frame, len, r, r2) = if args.len() == 7 || args.len() == 8 {
+                    let a = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
+                    let b = Vec3::new(eval_num(args[3], env)?, eval_num(args[4], env)?, eval_num(args[5], env)?);
+                    let (frame, len) = endpoint_frame(a, b)?;
+                    let r = eval_num(args[6], env)?;
+                    let r2 = if args.len() == 8 { eval_num(args[7], env)? } else { r };
+                    (frame, len, r, r2)
+                } else {
+                    // Concise centered form: `rod M len r [r2]` or `beam M len w [h]`
+                    let len = eval_num(args[0], env)?;
+                    let r = eval_num(args[1], env)?;
+                    let r2 = if args.len() == 3 { eval_num(args[2], env)? } else { r };
+                    (Mat4::IDENTITY, len, r, r2)
+                };
                 let mesh = if op == "rod" {
                     let key = format!("cyl:{r:.5}:{len:.5}:{r2:.5}:{bevel:.5}:{n}:{sharp:.1}");
                     self.compiler.get_or_build_mesh(&key, self.stats, || {
@@ -2307,10 +4106,18 @@ impl<'a> ExpandState<'a> {
                 })?;
                 Ok((mesh, rot_scale))
             }
-            "disc" if args.len() == 4 => {
-                // `disc M x y z r [inner_r=0] [h=0.004] [n=48] [sharp=50]`
-                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                let r = eval_num(args[3], env)?;
+            "disc" if args.len() == 4 || args.len() == 1 || args.is_empty() => {
+                // `disc M x y z r [inner_r=0] [h=0.004]` or `disc M r [...]` or `disc M r=.. [...]`
+                let (pos, r) = if args.len() == 4 {
+                    (
+                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
+                        eval_num(args[3], env)?,
+                    )
+                } else if args.len() == 1 {
+                    (Vec3::ZERO, eval_num(args[0], env)?)
+                } else {
+                    (Vec3::ZERO, opt_num(opts, "r", 0.05, env)?)
+                };
                 let inner_r = opt_num(opts, "inner_r", 0.0, env)?.max(0.0);
                 let h = opt_num(opts, "h", 0.004, env)?.max(1e-4);
                 let key = format!("disc:{r:.5}:{inner_r:.5}:{h:.5}:{n}:{sharp:.1}");
@@ -2319,11 +4126,19 @@ impl<'a> ExpandState<'a> {
                 })?;
                 Ok((mesh, Mat4::from_translation(pos) * rot_scale))
             }
-            "band" if args.len() == 5 => {
-                // `band M x y z r h [thickness=0.01] [n=48] [start=0] [span=360] [sharp=50]`
-                let pos = Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?);
-                let r = eval_num(args[3], env)?;
-                let h = eval_num(args[4], env)?;
+            "band" if args.len() == 5 || args.len() == 2 || args.is_empty() => {
+                // `band M x y z r h [thickness=0.01]` or `band M r h [...]` or `band M r=.. h=.. [...]`
+                let (pos, r, h) = if args.len() == 5 {
+                    (
+                        Vec3::new(eval_num(args[0], env)?, eval_num(args[1], env)?, eval_num(args[2], env)?),
+                        eval_num(args[3], env)?,
+                        eval_num(args[4], env)?,
+                    )
+                } else if args.len() == 2 {
+                    (Vec3::ZERO, eval_num(args[0], env)?, eval_num(args[1], env)?)
+                } else {
+                    (Vec3::ZERO, opt_num(opts, "r", 0.05, env)?, opt_num(opts, "h", 0.05, env)?)
+                };
                 let thickness = opt_num(opts, "thickness", 0.01, env)?;
                 let start_deg = opt_num(opts, "start", 0.0, env)?;
                 let span_deg = opt_num(opts, "span", 360.0, env)?;
@@ -2701,6 +4516,185 @@ fn parse_transform_mat(args: &[&str], opts: &[(&str, &str)], env: &EvalContext) 
         )));
     };
     Ok(trans * parse_rot_scale(opts, env)?)
+}
+
+fn parse_rot_scale_scoped(
+    opts: &[(&str, &str)],
+    state: &ExpandState,
+    env: &EvalContext,
+    scope: &SpatialScope,
+) -> Result<Mat4> {
+    let opt_snum = |key: &str, default: f32| -> Result<f32> {
+        if let Some((_, v)) = opts.iter().find(|(k, _)| *k == key) {
+            state.eval_scoped_num(v, env, scope)
+        } else {
+            Ok(default)
+        }
+    };
+    let s = opt_snum("s", 1.0)?;
+    let sx = s * opt_snum("sx", 1.0)?;
+    let sy = s * opt_snum("sy", 1.0)?;
+    let sz = s * opt_snum("sz", 1.0)?;
+    let rx = opt_snum("rx", 0.0)?.to_radians();
+    let ry = opt_snum("ry", 0.0)?.to_radians();
+    let rz = opt_snum("rz", 0.0)?.to_radians();
+    let rot = Mat4::from_rotation_y(ry) * Mat4::from_rotation_x(rx) * Mat4::from_rotation_z(rz);
+    Ok(rot * Mat4::from_scale(Vec3::new(sx, sy, sz)))
+}
+
+fn parse_transform_mat_scoped(
+    args: &[&str],
+    opts: &[(&str, &str)],
+    state: &ExpandState,
+    env: &EvalContext,
+    scope: &SpatialScope,
+) -> Result<Mat4> {
+    let trans = if args.len() == 3 {
+        Mat4::from_translation(Vec3::new(
+            state.eval_scoped_num(args[0], env, scope)?,
+            state.eval_scoped_num(args[1], env, scope)?,
+            state.eval_scoped_num(args[2], env, scope)?,
+        ))
+    } else if args.len() == 1 {
+        let p = state.eval_scoped_vec3(args[0], env, scope)?;
+        Mat4::from_translation(p)
+    } else if args.is_empty() {
+        Mat4::IDENTITY
+    } else {
+        return Err(IrError::Compile(format!(
+            "expected 0, 1 (Vec3), or 3 position coordinates, got {}",
+            args.len()
+        )));
+    };
+    Ok(trans * parse_rot_scale_scoped(opts, state, env, scope)?)
+}
+
+fn vec3_to_expr(v: Vec3) -> Expr {
+    Expr::Tuple3(
+        Box::new(Expr::Num(v.x as f64)),
+        Box::new(Expr::Num(v.y as f64)),
+        Box::new(Expr::Num(v.z as f64)),
+    )
+}
+
+fn frame_field_expr(frame: &PortFrame, field: &str) -> Option<Expr> {
+    match field {
+        "p" | "pos" | "origin" => Some(vec3_to_expr(frame.p)),
+        "n" | "normal" => Some(vec3_to_expr(frame.n)),
+        "t" | "tangent" => Some(vec3_to_expr(frame.t)),
+        "b" | "bitangent" => Some(vec3_to_expr(frame.b)),
+        _ => None,
+    }
+}
+
+fn bounds_field_expr(b: Aabb, field: &str) -> Option<Expr> {
+    match field {
+        "min_x" => Some(Expr::Num(b.min.x as f64)),
+        "max_x" => Some(Expr::Num(b.max.x as f64)),
+        "min_y" => Some(Expr::Num(b.min.y as f64)),
+        "max_y" => Some(Expr::Num(b.max.y as f64)),
+        "min_z" => Some(Expr::Num(b.min.z as f64)),
+        "max_z" => Some(Expr::Num(b.max.z as f64)),
+        "size_x" => Some(Expr::Num((b.max.x - b.min.x) as f64)),
+        "size_y" => Some(Expr::Num((b.max.y - b.min.y) as f64)),
+        "size_z" => Some(Expr::Num((b.max.z - b.min.z) as f64)),
+        "center" => Some(vec3_to_expr(b.center())),
+        _ => None,
+    }
+}
+
+fn rewrite_spatial_expr(expr: Expr, scope: &SpatialScope) -> Expr {
+    match expr {
+        Expr::Field(base, field) => {
+            // 1. Check 2-level `handle.port.{p|n|t|b}` (or `part.port.{p|n|t|b}`)
+            if let Expr::Field(ref root, ref port_name) = *base {
+                if let Expr::Ident(ref hname) = **root {
+                    if let Some(frame) = scope
+                        .handles
+                        .get(hname.as_str())
+                        .and_then(|h| h.ports.get(port_name.as_str()))
+                        .or_else(|| {
+                            scope
+                                .parts
+                                .get(hname.as_str())
+                                .and_then(|p| p.ports.get(port_name.as_str()))
+                        })
+                    {
+                        if let Some(e) = frame_field_expr(frame, &field) {
+                            return e;
+                        }
+                    }
+                }
+            }
+            // 2. Check 1-level `frame.{p|n|t|b}` or `handle.{bounds_field|port}`
+            if let Expr::Ident(ref name) = *base {
+                if let Some(fb) = scope.frames.get(name.as_str()) {
+                    if let Some(e) = frame_field_expr(&fb.frame, &field) {
+                        return e;
+                    }
+                }
+                if let Some(h) = scope.handles.get(name.as_str()) {
+                    if let Some(e) = bounds_field_expr(h.bounds, &field) {
+                        return e;
+                    }
+                    if let Some(pf) = h.ports.get(field.as_str()) {
+                        return vec3_to_expr(pf.p);
+                    }
+                }
+                if let Some(p) = scope.parts.get(name.as_str()) {
+                    if let Some(e) = bounds_field_expr(p.bounds, &field) {
+                        return e;
+                    }
+                    if let Some(pf) = p.ports.get(field.as_str()) {
+                        return vec3_to_expr(pf.p);
+                    }
+                }
+            }
+            // 3. Recurse (e.g., `handle.top.p.y` -> `Field(Tuple3(...), "y")`)
+            Expr::Field(Box::new(rewrite_spatial_expr(*base, scope)), field)
+        }
+        Expr::Ident(ref name) => {
+            if let Some(fb) = scope.frames.get(name.as_str()) {
+                vec3_to_expr(fb.frame.p)
+            } else {
+                expr
+            }
+        }
+        Expr::Tuple3(a, b, c) => Expr::Tuple3(
+            Box::new(rewrite_spatial_expr(*a, scope)),
+            Box::new(rewrite_spatial_expr(*b, scope)),
+            Box::new(rewrite_spatial_expr(*c, scope)),
+        ),
+        Expr::Unary(op, inner) => Expr::Unary(op, Box::new(rewrite_spatial_expr(*inner, scope))),
+        Expr::Binary(op, l, r) => Expr::Binary(
+            op,
+            Box::new(rewrite_spatial_expr(*l, scope)),
+            Box::new(rewrite_spatial_expr(*r, scope)),
+        ),
+        Expr::Call(name, args) => Expr::Call(
+            name,
+            args.into_iter()
+                .map(|a| rewrite_spatial_expr(a, scope))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn path_matches_tag(path: &str, pat: &str) -> bool {
+    if path == pat
+        || path.starts_with(&format!("{pat}:"))
+        || path.starts_with(&format!("{pat}/"))
+        || path.contains(&format!("/{pat}:"))
+        || path.contains(&format!("/{pat}/"))
+        || path.ends_with(&format!("/{pat}"))
+    {
+        return true;
+    }
+    path.split('/').any(|seg| {
+        let base = seg.split(':').next().unwrap_or(seg);
+        base == pat
+    })
 }
 
 fn split_top_level(s: &str, sep: u8) -> Vec<String> {

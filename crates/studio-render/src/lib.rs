@@ -7,10 +7,11 @@ use glam::{Mat4, Vec3};
 use image::{ImageBuffer, Rgb, RgbImage};
 use std::collections::HashMap;
 use std::time::Instant;
-use studio_geom::Vertex;
-use studio_ir::{CompiledWorld, LightIr, MaterialIr, View};
+use studio_geom::{MeshSurfaceStats, Vertex};
+use studio_ir::{CompiledWorld, LightIr, MaterialIr, ResponseIr, View};
 use wgpu::util::DeviceExt;
 
+pub const COMMON_WGSL: &str = include_str!("common.wgsl");
 const SHADER_TEMPLATE: &str = include_str!("studio.wgsl");
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +26,55 @@ pub enum RenderError {
 
 pub type Result<T> = std::result::Result<T, RenderError>;
 
+/// Orthogonal intrinsic AOV / output pass selector shared across `studio-render`,
+/// `studio-pathtrace`, and `studio-cli`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PassMode {
+    #[default]
+    Final = 0,
+    Albedo = 1,
+    Normal = 2,
+    Direct = 3,
+    Shadow = 4,
+    Indirect = 5,
+}
+
+impl PassMode {
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "final" | "lit" | "beauty" => Some(Self::Final),
+            "albedo" => Some(Self::Albedo),
+            "normal" | "normals" => Some(Self::Normal),
+            "direct" => Some(Self::Direct),
+            "shadow" | "shadows" => Some(Self::Shadow),
+            "indirect" | "gi" => Some(Self::Indirect),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Final => "final",
+            Self::Albedo => "albedo",
+            Self::Normal => "normal",
+            Self::Direct => "direct",
+            Self::Shadow => "shadow",
+            Self::Indirect => "indirect",
+        }
+    }
+
+    pub fn to_render_mode(self) -> RenderMode {
+        match self {
+            Self::Final => RenderMode::Lit,
+            Self::Albedo => RenderMode::GbufAlbedo,
+            Self::Normal => RenderMode::GbufNormal,
+            Self::Direct => RenderMode::AovDirect,
+            Self::Shadow => RenderMode::AovShadow,
+            Self::Indirect => RenderMode::AovIndirect,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderMode {
     Lit = 0,
@@ -36,12 +86,15 @@ pub enum RenderMode {
     GbufAo = 6,
     GbufCurv = 7,
     GbufDepth = 8,
+    AovDirect = 9,
+    AovShadow = 10,
+    AovIndirect = 11,
 }
 
 impl RenderMode {
     pub fn from_name(s: &str) -> Option<Self> {
         match s {
-            "lit" | "pbr" => Some(Self::Lit),
+            "lit" | "pbr" | "final" => Some(Self::Lit),
             "clay" => Some(Self::Clay),
             "wire" | "wireframe" => Some(Self::Wire),
             "albedo" => Some(Self::GbufAlbedo),
@@ -50,6 +103,9 @@ impl RenderMode {
             "ao" => Some(Self::GbufAo),
             "curv" | "curvature" => Some(Self::GbufCurv),
             "depth" => Some(Self::GbufDepth),
+            "direct" => Some(Self::AovDirect),
+            "shadow" | "shadows" => Some(Self::AovShadow),
+            "indirect" | "gi" => Some(Self::AovIndirect),
             _ => None,
         }
     }
@@ -65,6 +121,9 @@ impl RenderMode {
             Self::GbufAo => "ao",
             Self::GbufCurv => "curv",
             Self::GbufDepth => "depth",
+            Self::AovDirect => "direct",
+            Self::AovShadow => "shadow",
+            Self::AovIndirect => "indirect",
         }
     }
 }
@@ -79,11 +138,94 @@ struct GpuLight {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuMaterial {
-    base_rough: [f32; 4],
-    metal_emit_alpha_coat: [f32; 4],
-    coat_trans_ior_sss: [f32; 4],
-    bump_cut_tex_pad: [f32; 4],
+pub struct GpuMaterial {
+    pub base_rough: [f32; 4],
+    pub metal_emit_alpha_coat: [f32; 4],
+    pub coat_trans_ior_sss: [f32; 4],
+    pub bump_cut_tex_pad: [f32; 4],
+    pub emit_color_has: [f32; 4],
+    pub param_meta: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GpuResponseUniforms {
+    pub mode_bands_soft_spec: [f32; 4],
+    pub shadow_tint_gi: [f32; 4],
+    pub ink_color_width: [f32; 4],
+    pub ink_tols_hatch: [f32; 4],
+}
+
+impl GpuResponseUniforms {
+    pub fn from_ir(r: &ResponseIr) -> Self {
+        Self {
+            mode_bands_soft_spec: [r.mode as u32 as f32, r.bands, r.softness, r.spec_band],
+            shadow_tint_gi: [r.shadow_tint[0], r.shadow_tint[1], r.shadow_tint[2], r.gi_weight],
+            ink_color_width: [r.ink_color[0], r.ink_color[1], r.ink_color[2], r.ink_width],
+            ink_tols_hatch: [
+                r.ink_depth_tol,
+                r.ink_normal_tol.to_radians().cos(),
+                r.hatch_scale,
+                0.0,
+            ],
+        }
+    }
+}
+
+pub fn build_gpu_materials(materials: &[MaterialIr]) -> Vec<GpuMaterial> {
+    if materials.is_empty() {
+        return vec![GpuMaterial {
+            base_rough: [0.5, 0.5, 0.5, 0.5],
+            metal_emit_alpha_coat: [0.0, 0.0, 1.0, 0.0],
+            coat_trans_ior_sss: [0.1, 0.0, 1.5, 0.0],
+            bump_cut_tex_pad: [0.0, 0.0, 1.0, 0.0],
+            emit_color_has: [0.0, 0.0, 0.0, 0.0],
+            param_meta: [0, 0, 0, 0],
+        }];
+    }
+    materials
+        .iter()
+        .map(|m| {
+            let (ec, has_ec) = match m.emit_color {
+                Some(rgb) => (rgb, 1.0),
+                None => ([0.0, 0.0, 0.0], 0.0),
+            };
+            GpuMaterial {
+                base_rough: [m.base_color[0], m.base_color[1], m.base_color[2], m.rough],
+                metal_emit_alpha_coat: [m.metal, m.emit, m.alpha, m.coat],
+                coat_trans_ior_sss: [m.coat_rough, m.trans, m.ior, m.sss],
+                bump_cut_tex_pad: [
+                    m.bump_scale,
+                    m.alpha_cut,
+                    m.normal_strength,
+                    if m.has_alpha_cut { 1.0 } else { 0.0 },
+                ],
+                emit_color_has: [ec[0], ec[1], ec[2], has_ec],
+                param_meta: [
+                    m.param_offset,
+                    m.primary_tex.map(|id| id + 1).unwrap_or(0),
+                    0,
+                    0,
+                ],
+            }
+        })
+        .collect()
+}
+
+pub fn pack_mat_params(world: &CompiledWorld) -> Vec<[f32; 4]> {
+    if world.mat_params.is_empty() {
+        vec![[0.0; 4]]
+    } else {
+        world.mat_params.clone()
+    }
+}
+
+pub fn pack_mesh_stats(world: &CompiledWorld) -> Vec<MeshSurfaceStats> {
+    if world.meshes.is_empty() {
+        vec![MeshSurfaceStats::zeroed()]
+    } else {
+        world.meshes.iter().map(|m| m.surface_stats).collect()
+    }
 }
 
 #[repr(C)]
@@ -104,6 +246,7 @@ struct GpuFrame {
     cut_min: [f32; 4],
     lens: [f32; 4],
     time_params: [f32; 4],
+    response: GpuResponseUniforms,
     lights: [GpuLight; 32],
 }
 
@@ -113,7 +256,7 @@ struct GpuInstance {
     m0: [f32; 4],
     m1: [f32; 4],
     m2: [f32; 4],
-    mat_meta: [u32; 4],
+    mat_meta: [u32; 4], // x = mat_id, y = inst_id, z = mesh_id, w = 0
 }
 
 #[repr(C)]
@@ -139,6 +282,8 @@ struct PackedScene {
     ibuf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
     mat_buf: wgpu::Buffer,
+    mat_params_buf: wgpu::Buffer,
+    mesh_stats_buf: wgpu::Buffer,
     tex_view: wgpu::TextureView,
     env_view: wgpu::TextureView,
     tex_linear_mask: [u32; 4],
@@ -167,6 +312,16 @@ pub struct GpuContext {
 
 impl GpuContext {
     pub fn new() -> Result<Self> {
+        Self::create_with_limits(None)
+    }
+
+    /// Create a GPU context restricted strictly to WebGPU default limits
+    /// (`maxColorAttachmentBytesPerSample = 32`, `maxStorageBuffersPerShaderStage = 8`, etc.).
+    pub fn new_default_limits() -> Result<Self> {
+        Self::create_with_limits(Some(wgpu::Limits::default()))
+    }
+
+    fn create_with_limits(explicit_limits: Option<wgpu::Limits>) -> Result<Self> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -183,11 +338,12 @@ impl GpuContext {
         .ok_or(RenderError::NoAdapter)?;
 
         let info = adapter.get_info();
+        let limits = explicit_limits.unwrap_or_else(|| adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("spatial-studio-gpu"),
                 required_features: wgpu::Features::empty(),
-                required_limits: adapter.limits(),
+                required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -213,7 +369,9 @@ pub struct WgpuRenderer {
     env_sampler: wgpu::Sampler,
     depth_tex: wgpu::Texture,
     msaa_color: wgpu::Texture,
+    msaa_gbuf: wgpu::Texture,
     hdr_tex: wgpu::Texture,
+    gbuf_tex: wgpu::Texture,
     out_tex: wgpu::Texture,
     pipelines: HashMap<String, PipelineSet>,
     packed: Option<PackedScene>,
@@ -223,6 +381,10 @@ impl WgpuRenderer {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let ctx = GpuContext::new()?;
         Self::with_context(ctx, width, height)
+    }
+
+    pub fn pipeline_cache_len(&self) -> usize {
+        self.pipelines.len()
     }
 
     pub fn with_context(ctx: GpuContext, width: u32, height: u32) -> Result<Self> {
@@ -268,7 +430,8 @@ impl WgpuRenderer {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let (depth_tex, msaa_color, hdr_tex, out_tex) = create_targets(dev, width, height);
+        let (depth_tex, msaa_color, msaa_gbuf, hdr_tex, gbuf_tex, out_tex) =
+            create_targets(dev, width, height);
         Ok(Self {
             ctx,
             width,
@@ -280,7 +443,9 @@ impl WgpuRenderer {
             env_sampler,
             depth_tex,
             msaa_color,
+            msaa_gbuf,
             hdr_tex,
+            gbuf_tex,
             out_tex,
             pipelines: HashMap::new(),
             packed: None,
@@ -293,10 +458,12 @@ impl WgpuRenderer {
         }
         self.width = width;
         self.height = height;
-        let (d, m, h, o) = create_targets(&self.ctx.device, width, height);
+        let (d, m, mg, h, g, o) = create_targets(&self.ctx.device, width, height);
         self.depth_tex = d;
         self.msaa_color = m;
+        self.msaa_gbuf = mg;
         self.hdr_tex = h;
+        self.gbuf_tex = g;
         self.out_tex = o;
     }
 
@@ -391,6 +558,7 @@ impl WgpuRenderer {
             cut_min: [cut_min.x, cut_min.y, cut_min.z, 0.0],
             lens: [view.near, view.far, view.span, tan_half_fov],
             time_params: [world.time, mode as u32 as f32, self.width as f32, self.height as f32],
+            response: GpuResponseUniforms::from_ir(&world.response),
             lights: gpu_lights,
         };
         let frame_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -402,8 +570,10 @@ impl WgpuRenderer {
         let sun_view_tex = self.sun_shadow_tex.create_view(&Default::default());
         let local_view_tex = self.local_shadow_tex.create_view(&Default::default());
         let hdr_view = self.hdr_tex.create_view(&Default::default());
+        let gbuf_view = self.gbuf_tex.create_view(&Default::default());
         let depth_view = self.depth_tex.create_view(&Default::default());
         let msaa_view = self.msaa_color.create_view(&Default::default());
+        let msaa_gbuf_view = self.msaa_gbuf.create_view(&Default::default());
         let out_view = self.out_tex.create_view(&Default::default());
 
         let bg_shadow = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -414,6 +584,8 @@ impl WgpuRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: packed.mat_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&packed.tex_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
+                wgpu::BindGroupEntry { binding: 11, resource: packed.mat_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: packed.mesh_stats_buf.as_entire_binding() },
             ],
         });
 
@@ -430,6 +602,8 @@ impl WgpuRenderer {
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&packed.env_view) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
+                wgpu::BindGroupEntry { binding: 11, resource: packed.mat_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: packed.mesh_stats_buf.as_entire_binding() },
             ],
         });
 
@@ -440,6 +614,7 @@ impl WgpuRenderer {
                 wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&hdr_view) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&depth_view) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&gbuf_view) },
             ],
         });
 
@@ -536,28 +711,43 @@ impl WgpuRenderer {
             }
         }
 
-        // 3. Main HDR MSAA PBR Pass (Opaque + Equirectangular Skybox + Sorted Transparent/Transmissive)
+        // 3. Main HDR MSAA PBR/Stylized Pass (12 B/sample = Rgba16Float 8B + Rgba8Unorm 4B <= 32 B/sample)
         {
-            let clear = if mode == RenderMode::Clay || mode == RenderMode::Wire {
-                wgpu::Color { r: 0.14, g: 0.15, b: 0.17, a: 1.0 }
-            } else {
-                wgpu::Color {
+            let clear = match mode {
+                RenderMode::Clay | RenderMode::Wire => {
+                    wgpu::Color { r: 0.14, g: 0.15, b: 0.17, a: 1.0 }
+                }
+                RenderMode::GbufNormal => wgpu::Color { r: 0.5, g: 0.5, b: 1.0, a: 1.0 },
+                RenderMode::GbufAlbedo | RenderMode::AovDirect | RenderMode::AovIndirect => wgpu::Color::BLACK,
+                RenderMode::AovShadow => wgpu::Color::WHITE,
+                _ => wgpu::Color {
                     r: world.sky.color[0] as f64,
                     g: world.sky.color[1] as f64,
                     b: world.sky.color[2] as f64,
                     a: 1.0,
-                }
+                },
             };
+            let gbuf_clear = wgpu::Color { r: 0.5, g: 0.5, b: 0.0, a: 0.0 };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pbr-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &msaa_view,
-                    resolve_target: Some(&hdr_view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Discard,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &msaa_view,
+                        resolve_target: Some(&hdr_view),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &msaa_gbuf_view,
+                        resolve_target: Some(&gbuf_view),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(gbuf_clear),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -754,7 +944,14 @@ fn create_targets(
     dev: &wgpu::Device,
     width: u32,
     height: u32,
-) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::Texture) {
+) -> (
+    wgpu::Texture,
+    wgpu::Texture,
+    wgpu::Texture,
+    wgpu::Texture,
+    wgpu::Texture,
+    wgpu::Texture,
+) {
     let size = wgpu::Extent3d {
         width,
         height,
@@ -780,6 +977,16 @@ fn create_targets(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
+    let msaa_gbuf = dev.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gbuf-msaa"),
+        size,
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
     let hdr = dev.create_texture(&wgpu::TextureDescriptor {
         label: Some("hdr-resolve"),
         size,
@@ -787,6 +994,16 @@ fn create_targets(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let gbuf = dev.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gbuf-resolve"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -800,7 +1017,7 @@ fn create_targets(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    (depth, msaa, hdr, out)
+    (depth, msaa, msaa_gbuf, hdr, gbuf, out)
 }
 
 fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) -> PackedScene {
@@ -837,7 +1054,12 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         let inst_start = gpu_instances.len() as u32;
         for &ii in list {
             let inst = &world.instances[ii];
-            gpu_instances.push(encode_instance(inst.matrix, inst.material_id, ii as u32));
+            gpu_instances.push(encode_instance(
+                inst.matrix,
+                inst.material_id,
+                ii as u32,
+                inst.mesh_id,
+            ));
         }
         let (base_v, idx_start, idx_count) = mesh_ranges[mid as usize];
         batches.push(DrawBatch {
@@ -853,7 +1075,12 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
     for ii in trans_items {
         let inst = &world.instances[ii];
         let inst_start = gpu_instances.len() as u32;
-        gpu_instances.push(encode_instance(inst.matrix, inst.material_id, ii as u32));
+        gpu_instances.push(encode_instance(
+            inst.matrix,
+            inst.material_id,
+            ii as u32,
+            inst.mesh_id,
+        ));
         let (base_v, idx_start, idx_count) = mesh_ranges[inst.mesh_id as usize];
         batches.push(DrawBatch {
             index_start: idx_start,
@@ -866,21 +1093,9 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         });
     }
 
-    let gpu_mats: Vec<GpuMaterial> = world
-        .materials
-        .iter()
-        .map(|m| GpuMaterial {
-            base_rough: [m.base_color[0], m.base_color[1], m.base_color[2], m.rough],
-            metal_emit_alpha_coat: [m.metal, m.emit, m.alpha, m.coat],
-            coat_trans_ior_sss: [m.coat_rough, m.trans, m.ior, m.sss],
-            bump_cut_tex_pad: [
-                m.bump_scale,
-                m.alpha_cut,
-                m.normal_strength,
-                if m.has_alpha_cut { 1.0 } else { 0.0 },
-            ],
-        })
-        .collect();
+    let gpu_mats = build_gpu_materials(&world.materials);
+    let gpu_mat_params = pack_mat_params(world);
+    let gpu_mesh_stats = pack_mesh_stats(world);
 
     // Pack 2D textures into a uniform 2D Rgba8Unorm array (linear/sRGB decoded per-layer via tex_linear_mask)
     let tex_w = world
@@ -947,6 +1162,16 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
 
     let (env_view, has_envmap) = upload_envmap_texture(dev, queue, world.envmap.as_deref());
 
+    if all_verts.is_empty() {
+        all_verts.push(Vertex::zeroed());
+    }
+    if all_indices.is_empty() {
+        all_indices.push(0);
+    }
+    if gpu_instances.is_empty() {
+        gpu_instances.push(GpuInstance::zeroed());
+    }
+
     let vbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("vbuf"),
         contents: bytemuck::cast_slice(&all_verts),
@@ -967,6 +1192,16 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         contents: bytemuck::cast_slice(&gpu_mats),
         usage: wgpu::BufferUsages::STORAGE,
     });
+    let mat_params_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("mat-params-buf"),
+        contents: bytemuck::cast_slice(&gpu_mat_params),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let mesh_stats_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("mesh-stats-buf"),
+        contents: bytemuck::cast_slice(&gpu_mesh_stats),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
 
     PackedScene {
         ir_hash: world.ir_hash.clone(),
@@ -974,6 +1209,8 @@ fn pack_scene(dev: &wgpu::Device, queue: &wgpu::Queue, world: &CompiledWorld) ->
         ibuf,
         inst_buf,
         mat_buf,
+        mat_params_buf,
+        mesh_stats_buf,
         tex_view,
         env_view,
         tex_linear_mask,
@@ -1010,7 +1247,7 @@ fn f32_to_f16(val: f32) -> u16 {
     (h_exp | h_mant) as u16
 }
 
-fn upload_envmap_texture(
+pub fn upload_envmap_texture(
     dev: &wgpu::Device,
     queue: &wgpu::Queue,
     env: Option<&studio_ir::EnvMapHdr>,
@@ -1185,7 +1422,7 @@ fn upload_envmap_texture(
     (tex.create_view(&Default::default()), false)
 }
 
-fn encode_instance(mat: Mat4, mat_id: u32, inst_id: u32) -> GpuInstance {
+fn encode_instance(mat: Mat4, mat_id: u32, inst_id: u32, mesh_id: u32) -> GpuInstance {
     // Store columns of 3x3 + translation in w of m0/m1/m2 (matching `instWorld` in WGSL)
     let c0 = mat.x_axis;
     let c1 = mat.y_axis;
@@ -1195,7 +1432,7 @@ fn encode_instance(mat: Mat4, mat_id: u32, inst_id: u32) -> GpuInstance {
         m0: [c0.x, c0.y, c0.z, t.x],
         m1: [c1.x, c1.y, c1.z, t.y],
         m2: [c2.x, c2.y, c2.z, t.z],
-        mat_meta: [mat_id, inst_id, 0, 0],
+        mat_meta: [mat_id, inst_id, mesh_id, 0],
     }
 }
 
@@ -1213,7 +1450,7 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
             ));
         }
     }
-    let wgsl_src = SHADER_TEMPLATE
+    let wgsl_src = format!("{COMMON_WGSL}\n{SHADER_TEMPLATE}")
         .replace("// MATERIAL_CASES", &cases)
         .replace("// DEFORM_CASES", &deform_cases);
     let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1236,7 +1473,7 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
@@ -1260,6 +1497,26 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 12,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -1278,7 +1535,7 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
@@ -1344,6 +1601,26 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 12,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -1377,6 +1654,16 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
                     sample_type: wgpu::TextureSampleType::Depth,
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: true,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 13,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
                 },
                 count: None,
             },
@@ -1509,11 +1796,18 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fsMain"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
@@ -1544,11 +1838,18 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fsSky"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                }),
+            ],
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState::default(),
@@ -1576,11 +1877,18 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fsMain"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                }),
+            ],
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState::default(),

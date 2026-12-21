@@ -1255,6 +1255,7 @@ dependencies = [
 name = "studio-geom"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
  "glam",
  "rayon",
@@ -1272,6 +1273,7 @@ dependencies = [
  "image",
  "rayon",
  "serde",
+ "serde_json",
  "studio-canvas2d",
  "studio-geom",
  "studio-lang",
@@ -1295,6 +1297,7 @@ dependencies = [
  "image",
  "studio-geom",
  "studio-ir",
+ "studio-lang",
  "studio-render",
  "thiserror 2.0.21",
  "wgpu",

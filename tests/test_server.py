@@ -95,7 +95,8 @@ def test_rest_session_tools_and_exports() -> None:
         json_len, json_type = struct.unpack("<II", glb[12:20])
         assert json_type == 0x4E4F534A
         gltf_doc = json.loads(glb[20 : 20 + json_len].decode("utf-8"))
-        assert len(gltf_doc["nodes"]) == 2
+        assert len(gltf_doc["nodes"]) >= 2
+        assert sum(1 for n in gltf_doc["nodes"] if "mesh" in n) == 2
 
         assert client.get("/api/sessions/test-s1/export/usda").text.startswith("#usda 1.0")
         assert "webgl2" in client.get("/api/sessions/test-s1/export/html").text

@@ -9,9 +9,15 @@ pub mod project;
 pub mod wgsl;
 
 pub use expr::{eval_expr, parse_expr, parse_fn_decl, substitute_expr, EvalContext, Expr, UserFn, Value};
-pub use parser::{parse_program, parse_statements, Block, Span, Statement, TopLevel};
+pub use parser::{
+    is_response_mode, parse_attach_words, parse_layer_header, parse_let_binding, parse_mat_header,
+    parse_place_words, parse_program, parse_project_call, parse_response_stmt, parse_rig_stmt,
+    parse_seat_words, parse_span_words, parse_statements, parse_weather_stmt, AttachSpec, Block,
+    LayerHeader, LetBinding, MatHeader, PlaceSpec, ProjectCall, ResponseHeader, RigUseSpec,
+    SeatSpec, Span, SpanSpec, Statement, TopLevel, WeatherKind, WeatherStmt,
+};
 pub use project::{Project, ProjectChange};
-pub use wgsl::{emit_wgsl_expr, ShaderExprError};
+pub use wgsl::{emit_wgsl_expr, emit_wgsl_expr_hoisted, ShaderExprError, WgslParamBank};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LangError {

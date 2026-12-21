@@ -1,20 +1,14 @@
-// spatial_studio PBR Rasterizer Shader (WGSL)
-// Features: Multi-channel programmable PBR (albedo/ramp, rough, metal, coat, trans/IOR, SSS, bump, alpha_cut),
-// baked vertex AO & curvature, world/local/normal/UV coordinates, 3D noise/fbm/ridged/voronoi/brick/weave,
-// 2D procedural texture array, procedural Nishita/Studio IBL, PCF sun shadows, local point-light shadow atlas,
-// GTAO, HDR bloom, AgX tone mapping, and diagnostic modes (lit, clay, wire, gbuf).
+// spatial_studio PBR & Stylized Rasterizer Shader (WGSL)
+// Concatenated after `common.wgsl` by studio-render/src/lib.rs.
+// Features: Multi-channel layered PBR + hoisted mat_params + MeshSurfaceStats edge/cavity,
+// 6 intrinsic AOVs (albedo, normal, direct, shadow, indirect, final), demodulated stylized
+// response (pbr/toon/cel/hatch/stipple/posterize/ink), 12 B/sample MSAA + normal/ID G-buffer
+// for Sobel ink outlines, PCF sun shadows, dual-paraboloid local shadows, HDRI IBL, GTAO, AgX.
 
 struct Light {
     positionRadius: vec4f, // xyz = pos, w = radius
     colorPower: vec4f,     // rgb = color, w = power
     shadowMeta: vec4f,     // x = shadow slot (-1 if none), y = far, z = bias, w = unused
-}
-
-struct MaterialUniform {
-    baseRough: vec4f,      // rgb = base color, w = rough
-    metalEmitAlphaCoat: vec4f, // x = metal, y = emit, z = alpha, w = coat
-    coatTransIorSss: vec4f,    // x = coat_rough, y = trans, z = ior, w = sss
-    bumpCutTexPad: vec4f,      // x = bump_scale, y = alpha_cut, z = normal_strength, w = has_alpha_cut
 }
 
 struct Frame {
@@ -32,7 +26,8 @@ struct Frame {
     cutLights: vec4f,      // xyz = max cut planes, w = num_lights
     cutMin: vec4f,         // xyz = min cut planes, w = unused
     lens: vec4f,           // x = near, y = far, z = ortho_span, w = persp_tan_half_fov
-    timeParams: vec4f,     // x = time t, y = render_mode (0=lit,1=clay,2=wire,3=albedo,4=rough,5=normal,6=ao,7=curv,8=depth), z = width, w = height
+    timeParams: vec4f,     // x = time t, y = render_mode (0=lit..11=aov_indirect), z = width, w = height
+    response: ResponseUniforms,
     lights: array<Light, 32>,
 }
 
@@ -47,126 +42,9 @@ struct Frame {
 @group(0) @binding(8) var depthTex: texture_depth_multisampled_2d;
 @group(0) @binding(9) var envTex: texture_2d<f32>;
 @group(0) @binding(10) var envSampler: sampler;
-
-// ---- Math & Procedural Noise Library ----
-fn sind(x: f32) -> f32 { return sin(radians(x)); }
-fn cosd(x: f32) -> f32 { return cos(radians(x)); }
-fn tand(x: f32) -> f32 { return tan(radians(x)); }
-fn atan2d(y: f32, x: f32) -> f32 { return degrees(atan2(y, x)); }
-fn modulo(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }
-fn rand1(x: f32) -> f32 { return fract(sin(x * 12.9898 + 1.7) * 43758.5453); }
-fn smootherstep(lo: f32, hi: f32, x: f32) -> f32 {
-    let t = clamp((x - lo) / max(1e-6, hi - lo), 0.0, 1.0);
-    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-}
-fn remap(x: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
-    let den = select(b - a, 1e-6, abs(b - a) < 1e-6);
-    return c + (d - c) * ((x - a) / den);
-}
-fn luma3(c: vec3f) -> f32 {
-    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
-}
-fn sanitize3(c: vec3f) -> vec3f {
-    return select(vec3f(0.0), c, c == c);
-}
-fn linearToSrgb(c: vec3f) -> vec3f {
-    let cl = clamp(sanitize3(c), vec3f(0.0), vec3f(1.0));
-    return select(vec3f(0.0), pow(max(vec3f(1e-6), cl), vec3f(1.0 / 2.2)), cl > vec3f(1e-6));
-}
-fn srgbToLinear(c: vec3f) -> vec3f {
-    let cl = clamp(c, vec3f(0.0), vec3f(1.0));
-    return select(pow((cl + vec3f(0.055)) / 1.055, vec3f(2.4)), cl / 12.92, cl <= vec3f(0.04045));
-}
-fn hsvToLinearRgb(h: f32, s: f32, v: f32) -> vec3f {
-    let k = vec3f(1.0, 2.0 / 3.0, 1.0 / 3.0);
-    let p = abs(fract(vec3f(h) + k) * 6.0 - 3.0);
-    let srgb = clamp(v, 0.0, 10.0) * mix(vec3f(1.0), clamp(p - 1.0, vec3f(0.0), vec3f(1.0)), clamp(s, 0.0, 1.0));
-    return select(vec3f(0.0), pow(max(srgb, vec3f(1e-6)), vec3f(2.2)), srgb > vec3f(1e-6));
-}
-
-fn hash3(p: vec3f) -> f32 {
-    var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
-    q += dot(q, q.yxz + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn noise3(x: f32, y: f32, z: f32) -> f32 {
-    let p = vec3f(x, y, z);
-    let i = floor(p);
-    let f = fract(p);
-    let t = f * f * (3.0 - 2.0 * f);
-    return mix(
-        mix(mix(hash3(i), hash3(i + vec3f(1, 0, 0)), t.x),
-            mix(hash3(i + vec3f(0, 1, 0)), hash3(i + vec3f(1, 1, 0)), t.x), t.y),
-        mix(mix(hash3(i + vec3f(0, 0, 1)), hash3(i + vec3f(1, 0, 1)), t.x),
-            mix(hash3(i + vec3f(0, 1, 1)), hash3(i + vec3f(1, 1, 1)), t.x), t.y),
-        t.z
-    );
-}
-
-fn fbm3(x: f32, y: f32, z: f32) -> f32 {
-    return 0.55 * noise3(x, y, z)
-         + 0.30 * noise3(2.1 * x, 2.1 * y, 2.1 * z)
-         + 0.15 * noise3(4.3 * x, 4.3 * y, 4.3 * z);
-}
-
-fn ridged3(x: f32, y: f32, z: f32) -> f32 {
-    let n0 = 1.0 - abs(2.0 * noise3(x, y, z) - 1.0);
-    let n1 = 1.0 - abs(2.0 * noise3(2.1 * x, 2.1 * y, 2.1 * z) - 1.0);
-    let n2 = 1.0 - abs(2.0 * noise3(4.3 * x, 4.3 * y, 4.3 * z) - 1.0);
-    return 0.55 * n0 + 0.30 * n1 + 0.15 * n2;
-}
-
-// Returns vec3f(dist_to_center, dist_to_edge, cell_hash)
-fn voronoi3(x: f32, y: f32, z: f32) -> vec3f {
-    let p = vec3f(x, y, z);
-    let ip = floor(p);
-    var f1 = 1e6;
-    var f2 = 1e6;
-    var cid = 0.0;
-    for (var dz = -1; dz <= 1; dz++) {
-        for (var dy = -1; dy <= 1; dy++) {
-            for (var dx = -1; dx <= 1; dx++) {
-                let c = ip + vec3f(f32(dx), f32(dy), f32(dz));
-                let jitter = vec3f(
-                    hash3(c + vec3f(1.1, 2.3, 3.7)),
-                    hash3(c + vec3f(5.9, 7.1, 11.3)),
-                    hash3(c + vec3f(13.7, 17.3, 19.1))
-                );
-                let d = length(c + jitter - p);
-                if (d < f1) {
-                    f2 = f1;
-                    f1 = d;
-                    cid = hash3(c + vec3f(31.1, 47.7, 61.3));
-                } else if (d < f2) {
-                    f2 = d;
-                }
-            }
-        }
-    }
-    return vec3f(f1, max(0.0, f2 - f1), cid);
-}
-
-fn brickMask(u: f32, v: f32, mortar: f32) -> f32 {
-    let row = floor(v);
-    let su = fract(u + 0.5 * (row - 2.0 * floor(row * 0.5)));
-    let sv = fract(v);
-    let m = clamp(mortar, 0.005, 0.45);
-    let bx = smoothstep(0.0, m, su) * smoothstep(0.0, m, 1.0 - su);
-    let by = smoothstep(0.0, m, sv) * smoothstep(0.0, m, 1.0 - sv);
-    return bx * by;
-}
-
-fn weaveMask(u: f32, v: f32) -> f32 {
-    let cu = floor(u);
-    let cv = floor(v);
-    let fu = fract(u);
-    let fv = fract(v);
-    let parity = (cu + cv) - 2.0 * floor((cu + cv) * 0.5);
-    let warp = sin(fu * 3.14159265) * (0.4 + 0.6 * sin(fv * 3.14159265));
-    let weft = sin(fv * 3.14159265) * (0.4 + 0.6 * sin(fu * 3.14159265));
-    return mix(warp, weft, parity);
-}
+@group(0) @binding(11) var<storage, read> mat_params: array<vec4f>;
+@group(0) @binding(12) var<storage, read> mesh_stats: array<MeshSurfaceStats>;
+@group(0) @binding(13) var gbufTex: texture_2d<f32>;
 
 fn isTexLinear(layer: u32) -> bool {
     let word = layer >> 5u;
@@ -200,30 +78,9 @@ fn sampleMatcap(layer: u32, world_n: vec3f, rad: f32) -> vec3f {
     return sampleTexClamp(layer, uv).rgb;
 }
 
-struct PbrEval {
-    color: vec3f,
-    rough: f32,
-    metal: f32,
-    emit: f32,
-    emit_color: vec3f,
-    emit_has_color: f32,
-    alpha: f32,
-    coat: f32,
-    coat_rough: f32,
-    trans: f32,
-    ior: f32,
-    sss: f32,
-    bump: f32,
-    bump_scale: f32,
-    ao_mul: f32,
-    alpha_cut: f32,
-    normal_map: vec3f,
-    has_normal_map: f32,
-    normal_strength: f32,
-}
-
 fn evalMaterial(
     mat_id: u32,
+    mesh_id: u32,
     in_local: vec3f,
     in_world: vec3f,
     in_normal: vec3f,
@@ -231,14 +88,18 @@ fn evalMaterial(
     in_ao: f32,
     in_curv: f32
 ) -> PbrEval {
+    let st = mesh_stats[mesh_id];
+    let in_edge = computeEdge(in_curv, st);
+    let in_cavity = computeCavity(in_ao, in_curv, st);
     let m = materials[mat_id];
+    let p_base = m.paramMeta.x;
     var out = PbrEval(
         m.baseRough.rgb,
         m.baseRough.w,
         m.metalEmitAlphaCoat.x,
         m.metalEmitAlphaCoat.y,
-        vec3f(0.0),
-        0.0,
+        m.emitColorHas.rgb,
+        m.emitColorHas.w,
         m.metalEmitAlphaCoat.z,
         m.metalEmitAlphaCoat.w,
         m.coatTransIorSss.x,
@@ -257,12 +118,23 @@ fn evalMaterial(
         // MATERIAL_CASES
         default: {}
     }
+    out.color = max(sanitize3(out.color), vec3f(0.0));
+    out.rough = clamp(sanitize1(out.rough), 0.04, 1.0);
+    out.metal = clamp(sanitize1(out.metal), 0.0, 1.0);
+    out.emit = max(0.0, sanitize1(out.emit));
+    out.emit_color = max(sanitize3(out.emit_color), vec3f(0.0));
+    out.coat = clamp(sanitize1(out.coat), 0.0, 1.0);
+    out.coat_rough = clamp(sanitize1(out.coat_rough), 0.04, 1.0);
+    out.trans = clamp(sanitize1(out.trans), 0.0, 1.0);
+    out.ior = clamp(sanitize1(out.ior), 1.0, 2.6);
+    out.sss = clamp(sanitize1(out.sss), 0.0, 1.0);
     return out;
 }
 
 // GPU-side vertex deformation evaluator (xyz = world-space displacement, w = 1.0 if active)
 fn evalDeform(
     mat_id: u32,
+    mesh_id: u32,
     in_local: vec3f,
     in_world: vec3f,
     in_normal: vec3f,
@@ -270,6 +142,10 @@ fn evalDeform(
     in_ao: f32,
     in_curv: f32
 ) -> vec4f {
+    let st = mesh_stats[mesh_id];
+    let in_edge = computeEdge(in_curv, st);
+    let in_cavity = computeCavity(in_ao, in_curv, st);
+    let p_base = materials[mat_id].paramMeta.x;
     var d_out = vec3f(0.0);
     var is_active = 0.0;
     switch mat_id {
@@ -288,7 +164,7 @@ struct VertexIn {
     @location(4) m0: vec4f,
     @location(5) m1: vec4f,
     @location(6) m2: vec4f,
-    @location(7) matMeta: vec4u, // x = mat_id, y = inst_id
+    @location(7) matMeta: vec4u, // x = mat_id, y = inst_id, z = mesh_id
 }
 
 fn instWorld(v: VertexIn) -> vec3f {
@@ -301,7 +177,7 @@ fn instNormal(v: VertexIn) -> vec3f {
     let b = v.m1.xyz;
     let c = v.m2.xyz;
     let cofactors = mat3x3f(cross(b, c), cross(c, a), cross(a, b));
-    return normalize(cofactors * v.normal);
+    return safeNorm3(cofactors * v.normal);
 }
 
 struct ShadowOut {
@@ -312,20 +188,21 @@ struct ShadowOut {
     @location(3) uv: vec2f,
     @location(4) aoCurv: vec2f,
     @location(5) @interpolate(flat) matId: u32,
+    @location(6) @interpolate(flat) meshId: u32,
 }
 
 @vertex fn castSunShadow(v: VertexIn) -> ShadowOut {
     var w = instWorld(v);
     let n = instNormal(v);
-    let d0 = evalDeform(v.matMeta.x, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+    let d0 = evalDeform(v.matMeta.x, v.matMeta.z, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
     w += d0.xyz;
-    return ShadowOut(frame.sunShadow * vec4f(w, 1.0), w, v.pos, n, v.uv, v.aoCurv, v.matMeta.x);
+    return ShadowOut(frame.sunShadow * vec4f(w, 1.0), w, v.pos, n, v.uv, v.aoCurv, v.matMeta.x, v.matMeta.z);
 }
 
 @fragment fn clipShadow(i: ShadowOut) {
     if (any(i.world > frame.cutLights.xyz) || any(i.world < frame.cutMin.xyz)) { discard; }
     if (materials[i.matId].bumpCutTexPad.w > 0.5) {
-        let pbr = evalMaterial(i.matId, i.local, i.world, normalize(i.normal), i.uv, i.aoCurv.x, i.aoCurv.y);
+        let pbr = evalMaterial(i.matId, i.meshId, i.local, i.world, safeNorm3(i.normal), i.uv, i.aoCurv.x, i.aoCurv.y);
         if (pbr.alpha_cut > 0.0 && pbr.alpha < pbr.alpha_cut) { discard; }
     }
 }
@@ -346,12 +223,13 @@ struct LocalShadowOut {
     @location(4) uv: vec2f,
     @location(5) aoCurv: vec2f,
     @location(6) @interpolate(flat) matId: u32,
+    @location(7) @interpolate(flat) meshId: u32,
 }
 
 @vertex fn castLocalShadow(v: VertexIn) -> LocalShadowOut {
     var w = instWorld(v);
     let n = instNormal(v);
-    let d0 = evalDeform(v.matMeta.x, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+    let d0 = evalDeform(v.matMeta.x, v.matMeta.z, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
     w += d0.xyz;
     let d = w - localShadow.lightPos.xyz;
     let dist = length(d);
@@ -361,18 +239,19 @@ struct LocalShadowOut {
     let px = (dir.x * localShadow.hemiSign.x) / denom;
     let py = dir.y / denom;
     let depth = clamp(dist / max(localShadow.lightPos.w, 0.01), 0.0, 1.0);
-    return LocalShadowOut(vec4f(px, py, depth, 1.0), hemi, w, v.pos, n, v.uv, v.aoCurv, v.matMeta.x);
+    return LocalShadowOut(vec4f(px, py, depth, 1.0), hemi, w, v.pos, n, v.uv, v.aoCurv, v.matMeta.x, v.matMeta.z);
 }
 
 @fragment fn clipLocalShadow(i: LocalShadowOut) {
     if (i.clipZ < -0.15) { discard; }
+    if (any(i.world > frame.cutLights.xyz) || any(i.world < frame.cutMin.xyz)) { discard; }
     if (materials[i.matId].bumpCutTexPad.w > 0.5) {
-        let pbr = evalMaterial(i.matId, i.local, i.world, normalize(i.normal), i.uv, i.aoCurv.x, i.aoCurv.y);
+        let pbr = evalMaterial(i.matId, i.meshId, i.local, i.world, safeNorm3(i.normal), i.uv, i.aoCurv.x, i.aoCurv.y);
         if (pbr.alpha_cut > 0.0 && pbr.alpha < pbr.alpha_cut) { discard; }
     }
 }
 
-// ---- Main PBR Pass ----
+// ---- Main PBR & Stylized Pass ----
 struct FragIn {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
@@ -381,25 +260,32 @@ struct FragIn {
     @location(3) uv: vec2f,
     @location(4) aoCurv: vec2f,
     @location(5) @interpolate(flat) matId: u32,
+    @location(6) @interpolate(flat) instId: u32,
+    @location(7) @interpolate(flat) meshId: u32,
+}
+
+struct FragOut {
+    @location(0) color: vec4f,
+    @location(1) gbuf: vec4f, // rg = octEncode(n), b = (matId+1)/255, a = instHash/255
 }
 
 @vertex fn vsMain(v: VertexIn) -> FragIn {
     var w = instWorld(v);
     var n = instNormal(v);
-    let d0 = evalDeform(v.matMeta.x, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+    let d0 = evalDeform(v.matMeta.x, v.matMeta.z, v.pos, w, n, v.uv, v.aoCurv.x, v.aoCurv.y);
     if (d0.w > 0.5) {
         let p0 = w + d0.xyz;
-        let ln = normalize(v.normal);
+        let ln = safeNorm3(v.normal);
         let lup = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(ln.y) < 0.99);
-        let lt1 = normalize(cross(lup, ln));
+        let lt1 = safeNorm3(cross(lup, ln));
         let lt2 = cross(ln, lt1);
         let m3 = mat3x3f(v.m0.xyz, v.m1.xyz, v.m2.xyz);
         let eps1 = 0.015 / max(0.05, length(m3 * lt1));
         let eps2 = 0.015 / max(0.05, length(m3 * lt2));
         let wt1 = m3 * (lt1 * eps1);
         let wt2 = m3 * (lt2 * eps2);
-        let d1 = evalDeform(v.matMeta.x, v.pos + lt1 * eps1, w + wt1, n, v.uv, v.aoCurv.x, v.aoCurv.y);
-        let d2 = evalDeform(v.matMeta.x, v.pos + lt2 * eps2, w + wt2, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+        let d1 = evalDeform(v.matMeta.x, v.matMeta.z, v.pos + lt1 * eps1, w + wt1, n, v.uv, v.aoCurv.x, v.aoCurv.y);
+        let d2 = evalDeform(v.matMeta.x, v.matMeta.z, v.pos + lt2 * eps2, w + wt2, n, v.uv, v.aoCurv.x, v.aoCurv.y);
         let dp1 = (w + wt1 + d1.xyz) - p0;
         let dp2 = (w + wt2 + d2.xyz) - p0;
         var new_n = cross(dp1, dp2);
@@ -414,7 +300,9 @@ struct FragIn {
         n,
         v.uv,
         v.aoCurv,
-        v.matMeta.x
+        v.matMeta.x,
+        v.matMeta.y,
+        v.matMeta.z
     );
 }
 
@@ -457,7 +345,7 @@ fn localLightVisibility(light: Light, p: vec3f, n: vec3f) -> f32 {
 }
 
 fn dirToEquirectUv(dir: vec3f) -> vec2f {
-    let d = normalize(dir);
+    let d = safeNorm3(dir);
     let phi = atan2(d.x, -d.z) + frame.envMeta.z;
     let u = fract(phi / 6.2831853 + 0.5);
     let v = clamp(acos(clamp(d.y, -1.0, 1.0)) / 3.14159265, 0.002, 0.998);
@@ -466,7 +354,7 @@ fn dirToEquirectUv(dir: vec3f) -> vec2f {
 
 // Equirectangular HDRI (7-mip prefiltered) OR procedural Nishita/Studio IBL environment
 fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
-    let d = normalize(dir);
+    let d = safeNorm3(dir);
     if (frame.envMeta.x > 0.5) {
         let uv = dirToEquirectUv(d);
         let lod = clamp(rough * rough * 5.2 + rough * 0.8, 0.0, 6.0);
@@ -474,7 +362,6 @@ fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
     }
     let up = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
     if (frame.eye.w > 0.5) {
-        // High-contrast 3-softbox studio dome for crisp hero-asset reflections
         let base = mix(vec3f(0.14, 0.14, 0.16), vec3f(0.42, 0.46, 0.52), smoothstep(0.35, 0.85, up));
         let sharpness = mix(28.0, 2.0, rough * rough);
         let key = pow(max(1e-6, dot(d, normalize(vec3f(0.6, 0.72, 0.35)))), sharpness) * vec3f(1.8, 1.72, 1.58);
@@ -493,49 +380,12 @@ fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
     return sky;
 }
 
-fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, coat: f32, coat_rough: f32, sss: f32) -> vec3f {
-    let nl = max(0.0, dot(n, l));
-    let nv = max(0.001, dot(n, v));
-    let h = normalize(l + v);
-    let nh = max(0.0, dot(n, h));
-    let vh = max(0.0, dot(v, h));
-
-    let a2 = max(0.0005, rough * rough * rough * rough);
-    let d_den = nh * nh * (a2 - 1.0) + 1.0;
-    let D = a2 / (3.14159265 * d_den * d_den);
-    let k = (rough + 1.0) * (rough + 1.0) * 0.125;
-    let G = 0.25 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k));
-    let f0 = mix(vec3f(0.04), albedo, metal);
-    let F = f0 + (1.0 - f0) * pow(max(1e-6, 1.0 - clamp(vh, 0.0, 1.0)), 5.0);
-
-    var spec = D * G * F;
-    let diff = (1.0 - F) * (1.0 - metal) * albedo / 3.14159265;
-
-    // Optional clearcoat GGX lobe
-    if (coat > 0.001) {
-        let ca2 = max(0.0005, coat_rough * coat_rough * coat_rough * coat_rough);
-        let cd = nh * nh * (ca2 - 1.0) + 1.0;
-        let Dc = ca2 / (3.14159265 * cd * cd);
-        let Fc = 0.04 + 0.96 * pow(max(1e-6, 1.0 - clamp(vh, 0.0, 1.0)), 5.0);
-        spec += vec3f(Dc * 0.25 * Fc * coat);
-    }
-
-    var direct = nl * (diff + spec);
-    // Wrap diffuse + back-scatter approximation for leaves, wax, marble, skin
-    if (sss > 0.001) {
-        let wrap = max(0.0, (dot(n, l) + 0.45) / 1.45);
-        let back = pow(max(1e-6, clamp(dot(v, -l), 0.0, 1.0)), 3.0) * 0.45;
-        direct += albedo * sss * (wrap * 0.22 + back * 0.35);
-    }
-    return direct;
-}
-
-@fragment fn fsMain(i: FragIn, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+@fragment fn fsMain(i: FragIn, @builtin(front_facing) front: bool) -> FragOut {
     if (any(i.world > frame.cutLights.xyz) || any(i.world < frame.cutMin.xyz)) { discard; }
-    var n = normalize(select(-i.normal, i.normal, front));
+    var n = safeNorm3(select(-i.normal, i.normal, front));
     let mode = i32(round(frame.timeParams.y));
 
-    let pbr = evalMaterial(i.matId, i.local, i.world, n, i.uv, i.aoCurv.x, i.aoCurv.y);
+    let pbr = evalMaterial(i.matId, i.meshId, i.local, i.world, n, i.uv, i.aoCurv.x, i.aoCurv.y);
     if (pbr.alpha_cut > 0.0 && pbr.alpha < pbr.alpha_cut) { discard; }
 
     // Screen-space UV Jacobian tangent-space normal mapping (OpenGL tangent convention: +X right, +Y up, +Z out)
@@ -555,8 +405,8 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
                 let T = normalize(t_perp);
                 let B = normalize(b_perp);
                 var map_n = pbr.normal_map * 2.0 - vec3f(1.0);
-                map_n = normalize(vec3f(map_n.xy * pbr.normal_strength, max(0.05, map_n.z)));
-                n = normalize(T * map_n.x - B * map_n.y + n * map_n.z);
+                map_n = safeNorm3(vec3f(map_n.xy * pbr.normal_strength, max(0.05, map_n.z)));
+                n = safeNorm3(T * map_n.x - B * map_n.y + n * map_n.z);
             }
         }
     }
@@ -570,102 +420,151 @@ fn evalGGX(n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, rough: f32, metal: f32, 
         let b = cross(n, dx);
         let det = dot(dx, a);
         if (abs(det) > 1e-10) {
-            n = normalize(n - pbr.bump_scale * (db.x * a + db.y * b) / det);
+            n = safeNorm3(n - pbr.bump_scale * (db.x * a + db.y * b) / det);
         }
     }
 
-    // Diagnostic inspection modes (G-buffer & Clay/Wire)
-    if (mode == 3) { return vec4f(sanitize3(pbr.color), 1.0); }
-    if (mode == 4) { return vec4f(vec3f(pbr.rough), 1.0); }
-    if (mode == 5) { return vec4f(n * 0.5 + 0.5, 1.0); }
-    if (mode == 6) { return vec4f(vec3f(pbr.ao_mul), 1.0); }
+    let gbuf = vec4f(
+        octEncode(n),
+        f32(((i.matId % 254u) + 1u)) / 255.0,
+        f32((((i.instId * 73u + 19u) % 254u) + 1u)) / 255.0
+    );
+
+    // Diagnostic inspection modes (G-buffer)
+    if (mode == 3) { return FragOut(vec4f(sanitize3(pbr.color), 1.0), gbuf); }
+    if (mode == 4) { return FragOut(vec4f(vec3f(pbr.rough), 1.0), gbuf); }
+    if (mode == 5) { return FragOut(vec4f(n * 0.5 + 0.5, 1.0), gbuf); }
+    if (mode == 6) { return FragOut(vec4f(vec3f(pbr.ao_mul), 1.0), gbuf); }
     if (mode == 7) {
         let c = i.aoCurv.y;
-        return vec4f(vec3f(max(0.0, c), 0.25, max(0.0, -c)), 1.0);
+        return FragOut(vec4f(vec3f(max(0.0, c), 0.25, max(0.0, -c)), 1.0), gbuf);
     }
     if (mode == 8) {
         let d = clamp(distance(frame.eye.xyz, i.world) / max(frame.lens.y, 1.0), 0.0, 1.0);
-        return vec4f(vec3f(1.0 - d), 1.0);
+        return FragOut(vec4f(vec3f(1.0 - d), 1.0), gbuf);
     }
 
-    let v = normalize(frame.eye.xyz - i.world);
+    let v = safeNorm3(frame.eye.xyz - i.world);
 
     // Clay / Wireframe sculptor mode
     if (mode == 1 || mode == 2) {
         let clayCol = vec3f(0.58, 0.56, 0.53);
         let sunVis = sunVisibility(i.world, n);
+        let clay_ggx = evalGGXSplit(n, v, frame.sunDirStrength.xyz, clayCol, 0.55, 0.0, 0.0, 0.2, 0.0);
         var c = clayCol * (0.34 * sampleEnvIBL(n, 0.9) * pbr.ao_mul);
         c += frame.sunColorAmbient.rgb * frame.sunDirStrength.w * 0.65 * sunVis *
-             evalGGX(n, v, frame.sunDirStrength.xyz, clayCol, 0.55, 0.0, 0.0, 0.2, 0.0);
-        // Subtle curvature crease highlight
+             (clayCol * clay_ggx.diff_irrad + clay_ggx.spec_rad);
         c *= 1.0 + i.aoCurv.y * 0.14;
         if (mode == 2) {
             let edge = clamp(length(fwidth(n)) * 2.2, 0.0, 1.0);
             c = mix(c, vec3f(0.06, 0.09, 0.14), edge * 0.65);
         }
-        return vec4f(sanitize3(c), 1.0);
+        return FragOut(vec4f(sanitize3(c), 1.0), gbuf);
     }
 
-    // Architectural section-cut pochè shading on interior backfaces revealed by cut planes
+    // Architectural section-cut poche shading on interior backfaces revealed by cut planes
     let cutActive = any(frame.cutLights.xyz < vec3f(1e5)) || any(frame.cutMin.xyz > vec3f(-1e5));
-    if (cutActive && !front && pbr.trans <= 0.01) {
+    if (cutActive && !front && pbr.trans <= 0.01 && mode == 0) {
         let pocheBase = mix(pbr.color * 0.30, vec3f(0.14, 0.14, 0.15), 0.50);
         let wrap = 0.45 + 0.55 * max(0.0, dot(n, frame.sunDirStrength.xyz));
         let pocheRgb = pocheBase * (0.55 + 0.45 * frame.sunColorAmbient.w * wrap) * (0.5 + 0.5 * pbr.ao_mul);
         let fog = 1.0 - exp(-frame.skyFog.w * distance(frame.eye.xyz, i.world));
-        return vec4f(sanitize3(mix(pocheRgb, frame.skyFog.rgb, fog)), 1.0);
+        return FragOut(vec4f(sanitize3(mix(pocheRgb, frame.skyFog.rgb, fog)), 1.0), gbuf);
     }
 
-    // Full Multi-Channel PBR + HDRI/Procedural IBL + Sun & Local Shadows
+    // Analytic Pre-Albedo Irradiance & Specular Separation (NEVER divides by albedo!)
     let refl = reflect(-v, n);
     let envDiff = sampleEnvIBL(n, 0.95);
     let envSpec = sampleEnvIBL(refl, pbr.rough);
+    let nv_clamped = clamp(dot(n, v), 0.0, 1.0);
     let f0 = mix(vec3f(0.04), pbr.color, pbr.metal);
-    let fresnel = f0 + (max(vec3f(1.0 - pbr.rough), f0) - f0) * pow(max(1e-6, 1.0 - clamp(dot(n, v), 0.0, 1.0)), 5.0);
+    let fresnel = f0 + (max(vec3f(1.0 - pbr.rough), f0) - f0) * pow(max(1e-6, 1.0 - nv_clamped), 5.0);
 
-    var rgb = pbr.color * (1.0 - pbr.metal) * envDiff * frame.sunColorAmbient.w * pbr.ao_mul;
-    rgb += envSpec * fresnel * frame.sunColorAmbient.w * (0.45 + 0.55 * pbr.ao_mul);
+    let e_indirect = envDiff * frame.sunColorAmbient.w * pbr.ao_mul;
+    var l_spec_indirect = envSpec * fresnel * frame.sunColorAmbient.w * (0.45 + 0.55 * pbr.ao_mul);
     if (pbr.coat > 0.001) {
         let coatEnv = sampleEnvIBL(refl, pbr.coat_rough);
-        let fc = 0.04 + 0.96 * pow(max(1e-6, 1.0 - clamp(dot(n, v), 0.0, 1.0)), 5.0);
-        rgb += coatEnv * fc * pbr.coat * frame.sunColorAmbient.w;
+        let fc = 0.04 + 0.96 * pow(max(1e-6, 1.0 - nv_clamped), 5.0);
+        l_spec_indirect += coatEnv * fc * pbr.coat * frame.sunColorAmbient.w;
     }
-    rgb += select(pbr.color * pbr.emit, pbr.emit_color, pbr.emit_has_color > 0.5);
+    let l_emit = select(pbr.color * pbr.emit, pbr.emit_color, pbr.emit_has_color > 0.5);
+
+    var e_direct = vec3f(0.0);
+    var l_spec_direct = vec3f(0.0);
+    var vis_num = 0.0;
+    var vis_den = 0.0;
 
     // Directional Sun with PCF shadow
-    let sunVis = sunVisibility(i.world, n);
-    rgb += frame.sunColorAmbient.rgb * frame.sunDirStrength.w * sunVis *
-           evalGGX(n, v, frame.sunDirStrength.xyz, pbr.color, pbr.rough, pbr.metal, pbr.coat, pbr.coat_rough, pbr.sss);
+    if (frame.sunDirStrength.w > 1e-5) {
+        let sunVis = sunVisibility(i.world, n);
+        let sun_nl = max(0.0, dot(n, frame.sunDirStrength.xyz));
+        let sun_w = luma3(frame.sunColorAmbient.rgb) * frame.sunDirStrength.w * sun_nl;
+        vis_num += sunVis * sun_w;
+        vis_den += sun_w;
+        let sun_ggx = evalGGXSplit(n, v, frame.sunDirStrength.xyz, pbr.color, pbr.rough, pbr.metal, pbr.coat, pbr.coat_rough, pbr.sss);
+        let sun_in = frame.sunColorAmbient.rgb * frame.sunDirStrength.w * sunVis;
+        e_direct += sun_in * sun_ggx.diff_irrad;
+        l_spec_direct += sun_in * sun_ggx.spec_rad;
+    }
 
-    // Local point lights with dual-paraboloid shadow atlas
-    let nLights = u32(frame.cutLights.w);
+    // Local point lights with dual-paraboloid shadow atlas & unified 0.15 attenuation
+    let nLights = min(u32(frame.cutLights.w), 32u);
     for (var li = 0u; li < nLights; li++) {
         let light = frame.lights[li];
         let delta = light.positionRadius.xyz - i.world;
         let dist = length(delta);
-        let r = dist / light.positionRadius.w;
-        if (r >= 1.0) { continue; }
-        let falloff = max(0.0, 1.0 - r * r);
-        let atten = falloff * falloff / (0.15 + 4.0 * r * r);
+        if (dist >= light.positionRadius.w) { continue; }
+        let atten = evalLightAtten(dist, light.positionRadius.w);
         let vis = localLightVisibility(light, i.world, n);
         let ldir = delta / max(dist, 1e-5);
-        rgb += light.colorPower.rgb * light.colorPower.w * atten * vis *
-               evalGGX(n, v, ldir, pbr.color, pbr.rough, pbr.metal, pbr.coat, pbr.coat_rough, pbr.sss);
+        let l_nl = max(0.0, dot(n, ldir));
+        let lw = luma3(light.colorPower.rgb) * light.colorPower.w * atten * l_nl;
+        vis_num += vis * lw;
+        vis_den += lw;
+        let l_ggx = evalGGXSplit(n, v, ldir, pbr.color, pbr.rough, pbr.metal, pbr.coat, pbr.coat_rough, pbr.sss);
+        let l_in = light.colorPower.rgb * light.colorPower.w * atten * vis;
+        e_direct += l_in * l_ggx.diff_irrad;
+        l_spec_direct += l_in * l_ggx.spec_rad;
     }
+
+    // Intrinsic AOV passes (0 extra color attachments!)
+    if (mode == 9) {
+        return FragOut(vec4f(sanitize3(e_direct + l_spec_direct), 1.0), gbuf);
+    }
+    if (mode == 10) {
+        let v_ratio = select(1.0, clamp(vis_num / max(vis_den, 1e-5), 0.0, 1.0), vis_den > 1e-5);
+        return FragOut(vec4f(vec3f(v_ratio), 1.0), gbuf);
+    }
+    if (mode == 11) {
+        return FragOut(vec4f(sanitize3(e_indirect + l_spec_indirect), 1.0), gbuf);
+    }
+
+    let l_spec = l_spec_indirect + l_spec_direct;
+    var rgb = evalResponse(
+        frame.response,
+        pbr.color,
+        pbr.metal,
+        e_direct,
+        e_indirect,
+        l_spec,
+        l_emit,
+        vec3f(0.0),
+        i.clip.xy
+    );
 
     // Physical Fresnel opacity boost for transmissive glass/water
     var outAlpha = pbr.alpha;
     if (pbr.trans > 0.01) {
         let refr = refract(-v, n, 1.0 / pbr.ior);
         let refrEnv = sampleEnvIBL(select(refl, refr, length(refr) > 0.01), pbr.rough * 0.5);
-        let fGlass = 0.04 + 0.96 * pow(max(1e-6, 1.0 - clamp(dot(n, v), 0.0, 1.0)), 5.0);
+        let fGlass = 0.04 + 0.96 * pow(max(1e-6, 1.0 - nv_clamped), 5.0);
         rgb = mix(refrEnv * pbr.color + rgb * 0.35, rgb + envSpec * 0.6, fGlass);
         outAlpha = clamp(mix(1.0 - pbr.trans * 0.78, 0.96, fGlass), 0.12, 1.0);
     }
 
     // Exponential distance fog
     let fog = 1.0 - exp(-frame.skyFog.w * distance(frame.eye.xyz, i.world));
-    return vec4f(sanitize3(mix(rgb, frame.skyFog.rgb, fog)), outAlpha);
+    return FragOut(vec4f(sanitize3(mix(rgb, frame.skyFog.rgb, fog)), outAlpha), gbuf);
 }
 
 // ---- Equirectangular HDRI Skybox Pass ----
@@ -679,18 +578,18 @@ struct SkyOut {
     return SkyOut(vec4f(xy, 0.99999, 1.0), xy);
 }
 
-@fragment fn fsSky(i: SkyOut) -> @location(0) vec4f {
+@fragment fn fsSky(i: SkyOut) -> FragOut {
     let mode = i32(round(frame.timeParams.y));
     if (mode != 0 || frame.envMeta.x < 0.5 || frame.envMeta.w < 0.5) { discard; }
     let p_near = frame.invCamera * vec4f(i.ndc, 0.0, 1.0);
     let p_far = frame.invCamera * vec4f(i.ndc, 1.0, 1.0);
-    let dir = normalize(p_far.xyz / p_far.w - p_near.xyz / p_near.w);
+    let dir = safeNorm3(p_far.xyz / p_far.w - p_near.xyz / p_near.w);
     let uv = dirToEquirectUv(dir);
     let col = textureSampleLevel(envTex, envSampler, uv, 0.35).rgb * frame.envMeta.y;
-    return vec4f(sanitize3(col), 1.0);
+    return FragOut(vec4f(sanitize3(col), 1.0), vec4f(0.5, 0.5, 0.0, 0.0));
 }
 
-// ---- Post-Processing: GTAO + Bloom + AgX Filmic Tone Mapping ----
+// ---- Post-Processing: GTAO + Bloom + AgX + Sobel Ink Outlines ----
 @vertex fn vsFullscreen(@builtin(vertex_index) id: u32) -> @builtin(position) vec4f {
     let xy = vec2f(f32((id << 1u) & 2u), f32(id & 2u));
     return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
@@ -711,7 +610,7 @@ fn gtao(p: vec2i, side: f32) -> f32 {
     let s1 = vec2f(viewDepth(p + vec2i(1, 0)) - z, viewDepth(p + vec2i(0, 1)) - z);
     let s2 = vec2f(z - viewDepth(p - vec2i(1, 0)), z - viewDepth(p - vec2i(0, 1)));
     let slope = select(s1, s2, abs(s1) > abs(s2));
-    let n = normalize(vec3f(slope, scale));
+    let n = safeNorm3(vec3f(slope, scale));
     var sum = 0.0;
     for (var i = 0; i < 16; i++) {
         let a = f32(i) * 2.3999632;
@@ -725,24 +624,53 @@ fn gtao(p: vec2i, side: f32) -> f32 {
     return clamp(1.0 - sum * 0.105, 0.42, 1.0);
 }
 
-// AgX-inspired punchy filmic curve (preserves highlight hue cleanly without ACES orange clipping)
-fn agxTonemap(x: vec3f) -> vec3f {
-    let agx_mat = mat3x3f(
-        0.84247906, 0.04232824, 0.04237565,
-        0.07843360, 0.87846864, 0.07843360,
-        0.07922375, 0.07916613, 0.87914297
+fn evalInkEdge(p: vec2i, dim: vec2i) -> f32 {
+    let ink_w = frame.response.inkColorWidth.w;
+    if (ink_w <= 0.01) { return 0.0; }
+    let rad = clamp(i32(round(ink_w * 0.7)), 1, 4);
+    let depth_tol = max(0.002, frame.response.inkTolsHatch.x);
+    let cos_norm_tol = frame.response.inkTolsHatch.y;
+
+    let z0 = viewDepth(p);
+    let g0 = textureLoad(gbufTex, clamp(p, vec2i(0), dim - 1), 0);
+    let fg0 = g0.b > 0.002 || g0.a > 0.002;
+    let n0 = octDecode(g0.rg);
+
+    var max_depth_e = 0.0;
+    var max_norm_e = 0.0;
+    var max_id_e = 0.0;
+    var any_fg = fg0;
+
+    let offs = array<vec2i, 8>(
+        vec2i(-rad, 0), vec2i(rad, 0), vec2i(0, -rad), vec2i(0, rad),
+        vec2i(-rad, -rad), vec2i(rad, -rad), vec2i(-rad, rad), vec2i(rad, rad)
     );
-    let inv_mat = mat3x3f(
-        1.19687900, -0.05289685, -0.05297163,
-        -0.09802088, 1.15190313, -0.09804345,
-        -0.09902974, -0.09896118, 1.15107367
-    );
-    var v = agx_mat * max(sanitize3(x), vec3f(0.0));
-    v = clamp((log2(max(v, vec3f(1e-5))) + 12.47393) / 16.5, vec3f(0.0), vec3f(1.0));
-    let v2 = v * v;
-    let v4 = v2 * v2;
-    let sig = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
-    return clamp(inv_mat * sig, vec3f(0.0), vec3f(1.0));
+    for (var k = 0; k < 8; k++) {
+        let q = clamp(p + offs[k], vec2i(0), dim - 1);
+        let z1 = viewDepth(q);
+        let g1 = textureLoad(gbufTex, q, 0);
+        let fg1 = g1.b > 0.002 || g1.a > 0.002;
+        if (fg1) { any_fg = true; }
+        let z_ref = max(min(z0, z1), 0.05);
+        let dz = abs(z1 - z0) / z_ref;
+        let w_diag = select(1.0, 0.72, k >= 4);
+        max_depth_e = max(max_depth_e, smoothstep(depth_tol * 0.65, depth_tol * 1.65, dz) * w_diag);
+        if (fg0 && fg1) {
+            let n1 = octDecode(g1.rg);
+            let nd = dot(n0, n1);
+            if (nd < cos_norm_tol) {
+                let ne = smoothstep(cos_norm_tol + 0.04, cos_norm_tol - 0.14, nd) * w_diag;
+                max_norm_e = max(max_norm_e, ne);
+            }
+            if (abs(g1.b - g0.b) > 0.003 || abs(g1.a - g0.a) > 0.003) {
+                max_id_e = max(max_id_e, 0.65 * w_diag);
+            }
+        } else if (fg0 != fg1) {
+            max_id_e = max(max_id_e, 0.95 * w_diag);
+        }
+    }
+    if (!any_fg) { return 0.0; }
+    return clamp(max(max_depth_e, max(max_norm_e, max_id_e)), 0.0, 1.0);
 }
 
 @fragment fn fsFinish(@builtin(position) pt: vec4f) -> @location(0) vec4f {
@@ -750,18 +678,44 @@ fn agxTonemap(x: vec3f) -> vec3f {
     let dim = vec2i(textureDimensions(hdrTex));
     let mode = i32(round(frame.timeParams.y));
     let raw = sanitize3(textureLoad(hdrTex, p, 0).rgb);
+
+    // Intrinsic AOV & diagnostic output transforms
+    if (mode == 5 || mode == 10) {
+        // Normal (0.5*N+0.5) & Shadow visibility ratio (linear grayscale)
+        return vec4f(clamp(raw, vec3f(0.0), vec3f(1.0)), 1.0);
+    }
+    if (mode == 9 || mode == 11) {
+        // Direct & Indirect irradiance AOVs: AgX tonemapped + sRGB
+        return vec4f(linearToSrgb(agxTonemap(raw)), 1.0);
+    }
     if (mode >= 3) {
-        // Diagnostic G-buffer modes bypass tonemapping/bloom
+        // Albedo / rough / ao / curv / depth bypass tonemapping/bloom
         return vec4f(linearToSrgb(raw), 1.0);
     }
-    var color = raw * gtao(p, f32(dim.y));
-    var bloom = vec3f(0.0);
-    for (var i = 0; i < 16; i++) {
-        let a = f32(i) * 2.3999632;
-        let off = vec2i(vec2f(cos(a), sin(a)) * f32(i + 1) * f32(dim.y) * 0.0014);
-        let sc = sanitize3(textureLoad(hdrTex, clamp(p + off, vec2i(0), dim - 1), 0).rgb);
-        bloom += clamp(sc - 1.35, vec3f(0.0), vec3f(6.0));
+
+    let resp_mode = i32(round(frame.response.modeBandsSoftSpec.x));
+    var color = raw;
+    if (resp_mode == 0) {
+        color = raw * gtao(p, f32(dim.y));
+        var bloom = vec3f(0.0);
+        for (var i = 0; i < 16; i++) {
+            let a = f32(i) * 2.3999632;
+            let off = vec2i(vec2f(cos(a), sin(a)) * f32(i + 1) * f32(dim.y) * 0.0014);
+            let sc = sanitize3(textureLoad(hdrTex, clamp(p + off, vec2i(0), dim - 1), 0).rgb);
+            bloom += clamp(sc - 1.35, vec3f(0.0), vec3f(6.0));
+        }
+        color += bloom * 0.016;
+    } else {
+        // Subtle contact AO on stylized modes without bloom washing out crisp cel bands
+        color = raw * mix(1.0, gtao(p, f32(dim.y)), 0.35);
     }
-    let mapped = agxTonemap(color + bloom * 0.016);
+
+    // Optional screen-space Sobel ink outline composite
+    if (mode == 0 && frame.response.inkColorWidth.w > 0.01) {
+        let edge = evalInkEdge(p, dim);
+        color = mix(color, frame.response.inkColorWidth.rgb, edge);
+    }
+
+    let mapped = agxTonemap(color);
     return vec4f(linearToSrgb(mapped), 1.0);
 }

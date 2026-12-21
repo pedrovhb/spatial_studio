@@ -1,0 +1,262 @@
+// Spatial Studio v2 Wave 2A Look-Dev Showcase: Weathered Brass & Steel Surveyor's Transit
+// Extends examples/v2_surveyor_transit.studio with Wave 2A look-dev, rigs, and dual-backend shading:
+//   - Layered declarative materials: `base` presets, `mat ... extends ...`, explicit `layer`,
+//     coupled dielectric attenuation (`grime`, `wear`, `dust` driven by per-mesh `edge`/`cavity`)
+//   - Subject-relative `rig` (`frame camera`, `auto_clear 1`, calibrated `key`/`fill`/`rim`)
+//   - Multiple look-dev screens selectable via `--screen`:
+//       * `main`        -> unbiased PBR (`response pbr`)
+//       * `toon_ink`    -> demodulated 3-band cel shading + Sobel ink outlines (`response toon`)
+//       * `hatch_draft` -> technical pen cross-hatching + ink outlines (`response hatch`)
+
+verify {
+  tol_mm = 1.0
+  gap_mm = 5.0
+}
+
+tex brass_plaque 256 {
+  clear #c89840
+  rect #2c2112 0.05 0.08 0.90 0.84
+  rect #d6aa54 0.09 0.14 0.82 0.72
+  circle #2c2112 0.17 0.50 0.04
+  circle #2c2112 0.83 0.50 0.04
+  text #1e150b 0.50 0.42 0.14 "TRANSIT IV"
+  text #2c2112 0.50 0.64 0.11 "LOOK-DEV"
+}
+
+tex azimuth_dial 256 {
+  clear #e8dfc8
+  ring #241d15 0.5 0.5 0.46 0.025
+  ring #6d532c 0.5 0.5 0.34 0.015
+  arc_text #1e1710 0.5 0.5 0.39 -120 -60 0.09 "000"
+  arc_text #1e1710 0.5 0.5 0.39 -30 30 0.09 "090"
+  arc_text #1e1710 0.5 0.5 0.39 60 120 0.09 "180" flip=1
+  arc_text #1e1710 0.5 0.5 0.39 150 210 0.09 "270" flip=1
+}
+
+// --- Layered Material Hierarchy (PR-6) ---
+
+mat dark_slate {
+  base stone
+  let n = fbm(wx * 3.5, wy * 3.5, wz * 3.5)
+  color = mix(#262a31, #383f4a, n)
+  rough = 0.76
+  dust 0.18 color=#9b968c
+}
+
+mat oak_board {
+  base wood
+  let grain = sin(wx * 48.0 + fbm(wx * 4.0, wy * 4.0, wz * 14.0) * 6.0) * 0.5 + 0.5
+  color = mix(#6e4624, #9f6f40, grain)
+  rough = 0.54
+  grime 0.25 color=#2c2116
+  dust 0.14 color=#c4baa8
+}
+
+mat raw_brass {
+  base metal
+  let pat = fbm(wx * 14.0, wy * 14.0, wz * 14.0)
+  color = mix(#b68732, #e0b75e, pat)
+  rough = 0.22
+  metal = 0.94
+}
+
+mat aged_brass extends raw_brass {
+  layer patina_speckle {
+    mask clamp(fbm(wx * 22.0, wy * 22.0, wz * 22.0) * 0.55 * cavity, 0.0, 1.0)
+    color = #3f4f3c
+    rough = 0.72
+    metal = 0.25
+  }
+  grime 0.52 color=#292014
+  wear 0.48 color=#ebd089
+  dust 0.18 color=#b9b1a3
+}
+
+mat workshop_steel {
+  base metal
+  let grain = fbm(wx * 18.0, wy * 18.0, wz * 18.0)
+  color = mix(#262c35, #414a58, grain)
+  rough = 0.30
+  metal = 0.88
+}
+
+mat dark_steel extends workshop_steel {
+  grime 0.45 color=#1a1d22
+  wear 0.44 color=#8d97a6
+  dust 0.15 color=#a8a298
+}
+
+mat copper_eyepiece extends raw_brass {
+  let pat = fbm(wx * 16.0, wy * 16.0, wz * 16.0)
+  color = mix(#a95331, #dc7e51, pat)
+  rough = 0.20
+  metal = 0.92
+  grime 0.36 color=#2b1c14
+  wear 0.42 color=#f0a87b
+}
+
+mat optical_lens {
+  base glass
+  color = #1a4b75
+  rough = 0.05
+  metal = 0.08
+  trans = 0.65
+  ior = 1.54
+}
+
+mat plaque_mat {
+  base metal
+  color = sample(brass_plaque, u, v)
+  rough = 0.28
+  metal = 0.84
+  grime 0.24 color=#271f14
+}
+
+mat dial_mat {
+  base ceramic
+  color = sample(azimuth_dial, u, v)
+  rough = 0.44
+  metal = 0.05
+  grime 0.20 color=#3d3428
+}
+
+// --- Subject-Relative Studio Light Rig (PR-6) ---
+rig transit_studio {
+  subject transit_assembly
+  frame camera
+  auto_clear 1 margin=0.05
+  key az=38 elev=44 dist=3.0 ev=1.15 color=#fff5e4
+  fill az=-58 elev=26 dist=3.4 ratio=0.38 color=#d4e4ff
+  rim az=148 elev=32 dist=3.0 ratio=0.65 color=#ffe4be
+  ambient 0.42
+}
+
+// --- Reusable Complete Surveyor's Transit & Tilted Drafting Board Assembly ---
+def TransitWorkspace {
+  let workbench_p = box dark_slate 1.60 0.040 1.10 bevel=0.004
+  let board_p     = box oak_board  0.96 0.032 0.64 bevel=0.004
+  let ledge_p     = box aged_brass 0.96 0.022 0.016 bevel=0.002
+  let rule_p      = box aged_brass 0.044 0.006 0.48 bevel=0.001
+  let rule_head_p = box dark_steel 0.120 0.012 0.032 bevel=0.002
+
+  let base_disc_p    = cyl dark_steel 0.110 0.018 bevel=0.002 n=36
+  let vernier_p      = cyl aged_brass 0.095 0.014 bevel=0.002 n=36
+  let dial_face_p    = cyl dial_mat   0.088 0.003 n=36
+  let barrel_p = sdf aged_brass res=36 {
+    smin 0.014 {
+      cyl 0 0.060 0 0.056 0.120
+      ball 0 0.060 0 0.068
+    }
+  }
+  let plaque_p       = box plaque_mat 0.056 0.028 0.005 bevel=0.001
+
+  let yoke_bar_p     = box aged_brass 0.220 0.022 0.050 bevel=0.003
+  let std_p          = box dark_steel 0.028 0.190 0.042 bevel=0.002
+  let cap_p          = cyl aged_brass 0.018 0.016 bevel=0.002 n=24
+  let trunnion_p     = cyl aged_brass 0.014 0.028 bevel=0.002 n=24
+  let elev_wheel_p   = cyl aged_brass 0.046 0.008 bevel=0.002 n=36
+
+  let cradle_p       = box aged_brass 0.044 0.046 0.064 bevel=0.003
+  let scope_front_p  = cyl aged_brass 0.022 0.150 bevel=0.002 n=32
+  let obj_hood_p     = cyl aged_brass 0.026 0.044 bevel=0.002 n=32
+  let obj_lens_p     = cyl optical_lens 0.022 0.006 n=32
+  let scope_rear_p   = cyl aged_brass 0.018 0.080 bevel=0.002 n=32
+
+  let eye_collar_p   = cyl aged_brass 0.021 0.018 bevel=0.002 n=32
+  let eye_cup_p      = cyl aged_brass 0.015 0.036 bevel=0.002 n=32
+
+  let workbench = place workbench_p 0 -0.020 0
+  let board = seat board_p on workbench rx=25
+
+  let ledge = attach ledge_p.bottom to board.top offset=(0.0, -0.30, 0.0)
+  let tsquare_blade = attach rule_p.bottom to board.top offset=(-0.34, 0.0, 0.0)
+  let tsquare_head  = attach rule_head_p.bottom to tsquare_blade.top offset=(0.0, 0.21, 0.0)
+
+  group transit_assembly {
+    let base    = seat base_disc_p on board align=normal max_tilt=40
+    let vernier = attach vernier_p.bottom to base.top
+    let dial    = attach dial_face_p.bottom to vernier.top
+    let barrel  = attach barrel_p.bottom to dial.top
+
+    let plaque_frame = project(barrel.front.p + barrel.front.n * 0.20, on=barrel, dir=-barrel.front.n)
+    let plaque = attach plaque_p.back to plaque_frame
+
+    let yoke  = attach yoke_bar_p.bottom to barrel.top
+    let std_l = attach std_p.bottom to yoke.top offset=(-0.082, 0.0, 0.0)
+    let std_r = attach std_p.bottom to yoke.top offset=( 0.082, 0.0, 0.0)
+    let cap_l = attach cap_p.bottom to std_l.top
+    let cap_r = attach cap_p.bottom to std_r.top
+
+    let brace = span rod aged_brass from std_l.right to std_r.left r=0.008 segs=24
+    let elev_wheel = attach elev_wheel_p.bottom to std_l.left
+    let trunnion   = attach trunnion_p.bottom to std_r.right
+
+    group elevation_mech {
+      paint dark_steel {
+        joint scope_elev at trunnion.top axis=(1, 0, 0) angle=-22 {
+          let cradle      = attach cradle_p.left to trunnion.top
+          let scope_front = attach scope_front_p.bottom to cradle.front
+          let obj_hood    = attach obj_hood_p.bottom to scope_front.top
+          let obj_lens    = attach obj_lens_p.bottom to obj_hood.top
+          let scope_rear  = attach scope_rear_p.bottom to cradle.back
+          port eyepiece_mount = scope_rear.top
+        }
+      }
+    }
+
+    group optics_eyepiece {
+      paint copper_eyepiece {
+        let eye_collar = attach eye_collar_p.bottom to scope_elev.eyepiece_mount
+        let eye_cup    = attach eye_cup_p.bottom to eye_collar.top
+      }
+    }
+  }
+}
+
+// --- Screen 1: Stylized Demodulated Cel + Technical Ink Outlines ---
+scene toon_ink {
+  sky #dfe6ef 0.42 studio=1
+  sun #fff6e6 2.2 0.62 0.85 0.52
+  camera 0.58 0.58 0.78 0.02 0.26 0.02 36
+  place TransitWorkspace 0 0 0
+  rig transit_studio
+  response toon {
+    bands 3
+    softness 0.04
+    shadow_tint #364564
+    spec_band 0.62
+    ink_width 1.4
+    ink_color #14171f
+    ink_depth_tol 0.028
+    ink_normal_tol 32
+    gi_weight 0.85
+  }
+}
+
+// --- Screen 2: Technical Cross-Hatching + Ink ---
+scene hatch_draft {
+  sky #ece8de 0.42 studio=1
+  sun #fff8ea 2.2 0.62 0.85 0.52
+  camera 0.58 0.58 0.78 0.02 0.26 0.02 36
+  place TransitWorkspace 0 0 0
+  rig transit_studio
+  response hatch {
+    bands 4
+    softness 0.05
+    shadow_tint #3c3a36
+    ink_width 1.3
+    ink_color #1a1815
+    hatch_scale 14
+    gi_weight 0.75
+  }
+}
+
+// --- Screen 3: PBR Look-Dev (Default) ---
+scene main {
+  sky #d4dce6 0.42 studio=1
+  sun #fff6e6 2.2 0.62 0.85 0.52
+  camera 0.58 0.58 0.78 0.02 0.26 0.02 36
+  place TransitWorkspace 0 0 0
+  rig transit_studio
+  response pbr
+}

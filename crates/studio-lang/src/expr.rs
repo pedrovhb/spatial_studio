@@ -6,6 +6,7 @@ use crate::{LangError, Result};
 pub enum Value {
     Num(f64),
     Str(String),
+    Vec3([f64; 3]),
 }
 
 impl Value {
@@ -13,6 +14,10 @@ impl Value {
         match self {
             Value::Num(v) => Ok(*v),
             Value::Str(s) => Err(LangError::Expr(format!("expected number, got '{s}'"))),
+            Value::Vec3(v) => Err(LangError::Expr(format!(
+                "expected number, got vec3({}, {}, {})",
+                v[0], v[1], v[2]
+            ))),
         }
     }
 
@@ -20,6 +25,18 @@ impl Value {
         match self {
             Value::Str(s) => Ok(s),
             Value::Num(v) => Err(LangError::Expr(format!("expected string/color, got {v}"))),
+            Value::Vec3(v) => Err(LangError::Expr(format!(
+                "expected string/color, got vec3({}, {}, {})",
+                v[0], v[1], v[2]
+            ))),
+        }
+    }
+
+    pub fn as_vec3(&self) -> Result<[f64; 3]> {
+        match self {
+            Value::Vec3(v) => Ok(*v),
+            Value::Num(v) => Err(LangError::Expr(format!("expected (x, y, z) vec3, got number {v}"))),
+            Value::Str(s) => Err(LangError::Expr(format!("expected (x, y, z) vec3, got '{s}'"))),
         }
     }
 }
@@ -53,6 +70,7 @@ pub enum Expr {
     Num(f64),
     Color(String),
     Ident(String),
+    Tuple3(Box<Expr>, Box<Expr>, Box<Expr>),
     Field(Box<Expr>, String),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
@@ -131,6 +149,11 @@ pub fn substitute_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
         Expr::Num(v) => Expr::Num(*v),
         Expr::Color(c) => Expr::Color(c.clone()),
         Expr::Ident(id) => bindings.get(id).cloned().unwrap_or_else(|| Expr::Ident(id.clone())),
+        Expr::Tuple3(a, b, c) => Expr::Tuple3(
+            Box::new(substitute_expr(a, bindings)),
+            Box::new(substitute_expr(b, bindings)),
+            Box::new(substitute_expr(c, bindings)),
+        ),
         Expr::Field(base, f) => Expr::Field(Box::new(substitute_expr(base, bindings)), f.clone()),
         Expr::Unary(op, inner) => Expr::Unary(*op, Box::new(substitute_expr(inner, bindings))),
         Expr::Binary(op, l, r) => Expr::Binary(
@@ -478,11 +501,30 @@ impl ExprParser {
                 }
             }
             Some(Tok::LParen) => {
-                let inner = self.parse_or()?;
-                if !matches!(self.next(), Some(Tok::RParen)) {
-                    return Err(LangError::Expr("expected ')'".into()));
+                let first = self.parse_or()?;
+                if matches!(self.peek(), Some(Tok::Comma)) {
+                    self.next();
+                    let second = self.parse_or()?;
+                    if !matches!(self.next(), Some(Tok::Comma)) {
+                        return Err(LangError::Expr(
+                            "expected 3 components '(x, y, z)' in vector literal".into(),
+                        ));
+                    }
+                    let third = self.parse_or()?;
+                    if !matches!(self.next(), Some(Tok::RParen)) {
+                        return Err(LangError::Expr("expected ')' after vector literal".into()));
+                    }
+                    Ok(Expr::Tuple3(
+                        Box::new(first),
+                        Box::new(second),
+                        Box::new(third),
+                    ))
+                } else {
+                    if !matches!(self.next(), Some(Tok::RParen)) {
+                        return Err(LangError::Expr("expected ')'".into()));
+                    }
+                    Ok(first)
                 }
-                Ok(inner)
             }
             other => Err(LangError::Expr(format!("unexpected token {other:?}"))),
         }
@@ -602,6 +644,12 @@ fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value
     match expr {
         Expr::Num(v) => Ok(Value::Num(*v)),
         Expr::Color(c) => Ok(Value::Str(c.clone())),
+        Expr::Tuple3(a, b, c) => {
+            let x = eval_expr_depth(a, ctx, depth)?.as_num()?;
+            let y = eval_expr_depth(b, ctx, depth)?.as_num()?;
+            let z = eval_expr_depth(c, ctx, depth)?.as_num()?;
+            Ok(Value::Vec3([x, y, z]))
+        }
         Expr::Ident(name) => {
             if let Some(v) = ctx.vars.get(name) {
                 Ok(v.clone())
@@ -632,14 +680,24 @@ fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value
                     };
                 }
             }
+            if let Ok(Value::Vec3(v)) = eval_expr_depth(base, ctx, depth) {
+                return match field.as_str() {
+                    "x" | "r" => Ok(Value::Num(v[0])),
+                    "y" | "g" => Ok(Value::Num(v[1])),
+                    "z" | "b" => Ok(Value::Num(v[2])),
+                    _ => Err(LangError::Expr(format!("unknown vec3 field '.{field}'"))),
+                };
+            }
             Err(LangError::Expr(format!("unsupported field access '.{field}'")))
         }
         Expr::Unary(op, inner) => {
-            let v = eval_expr_depth(inner, ctx, depth)?.as_num()?;
-            Ok(Value::Num(match op {
-                UnaryOp::Neg => -v,
-                UnaryOp::Not => if v == 0.0 { 1.0 } else { 0.0 },
-            }))
+            let val = eval_expr_depth(inner, ctx, depth)?;
+            match (op, val) {
+                (UnaryOp::Neg, Value::Num(v)) => Ok(Value::Num(-v)),
+                (UnaryOp::Neg, Value::Vec3(v)) => Ok(Value::Vec3([-v[0], -v[1], -v[2]])),
+                (UnaryOp::Not, Value::Num(v)) => Ok(Value::Num(if v == 0.0 { 1.0 } else { 0.0 })),
+                _ => Err(LangError::Expr("invalid unary operand type".into())),
+            }
         }
         Expr::Binary(op, l, r) => {
             if matches!(op, BinOp::And) {
@@ -658,8 +716,37 @@ fn eval_expr_depth(expr: &Expr, ctx: &EvalContext, depth: usize) -> Result<Value
                 let rv = eval_expr_depth(r, ctx, depth)?.as_num()?;
                 return Ok(Value::Num(if rv != 0.0 { 1.0 } else { 0.0 }));
             }
-            let a = eval_expr_depth(l, ctx, depth)?.as_num()?;
-            let b = eval_expr_depth(r, ctx, depth)?.as_num()?;
+            let lv = eval_expr_depth(l, ctx, depth)?;
+            let rv = eval_expr_depth(r, ctx, depth)?;
+            if matches!((&lv, &rv), (Value::Vec3(_), _) | (_, Value::Vec3(_))) {
+                let res = match (op, lv, rv) {
+                    (BinOp::Add, Value::Vec3(a), Value::Vec3(b)) => {
+                        [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+                    }
+                    (BinOp::Sub, Value::Vec3(a), Value::Vec3(b)) => {
+                        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+                    }
+                    (BinOp::Mul, Value::Vec3(a), Value::Num(s))
+                    | (BinOp::Mul, Value::Num(s), Value::Vec3(a)) => [a[0] * s, a[1] * s, a[2] * s],
+                    (BinOp::Div, Value::Vec3(a), Value::Num(s)) => {
+                        if s == 0.0 {
+                            return Err(LangError::Expr("division by zero".into()));
+                        }
+                        [a[0] / s, a[1] / s, a[2] / s]
+                    }
+                    _ => {
+                        return Err(LangError::Expr(
+                            "unsupported vector binary operation".into(),
+                        ))
+                    }
+                };
+                if !res.iter().all(|c| c.is_finite()) {
+                    return Err(LangError::Expr("non-finite vector arithmetic result".into()));
+                }
+                return Ok(Value::Vec3(res));
+            }
+            let a = lv.as_num()?;
+            let b = rv.as_num()?;
             let res = match op {
                 BinOp::Add => a + b,
                 BinOp::Sub => a - b,
@@ -704,6 +791,38 @@ fn eval_call(name: &str, args: &[Expr], ctx: &EvalContext, depth: usize) -> Resu
         let choices = &args[1..];
         let k = idx.rem_euclid(choices.len() as isize) as usize;
         return eval_expr_depth(&choices[k], ctx, depth);
+    }
+    if name == "vec3" && args.len() == 3 {
+        let x = eval_expr_depth(&args[0], ctx, depth)?.as_num()?;
+        let y = eval_expr_depth(&args[1], ctx, depth)?.as_num()?;
+        let z = eval_expr_depth(&args[2], ctx, depth)?.as_num()?;
+        return Ok(Value::Vec3([x, y, z]));
+    }
+    if name == "normalize" && args.len() == 1 {
+        let v = eval_expr_depth(&args[0], ctx, depth)?.as_vec3()?;
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if len < 1e-12 {
+            return Ok(Value::Vec3([0.0, 1.0, 0.0]));
+        }
+        return Ok(Value::Vec3([v[0] / len, v[1] / len, v[2] / len]));
+    }
+    if name == "length" && args.len() == 1 {
+        let v = eval_expr_depth(&args[0], ctx, depth)?.as_vec3()?;
+        return Ok(Value::Num((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()));
+    }
+    if name == "dot" && args.len() == 2 {
+        let a = eval_expr_depth(&args[0], ctx, depth)?.as_vec3()?;
+        let b = eval_expr_depth(&args[1], ctx, depth)?.as_vec3()?;
+        return Ok(Value::Num(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]));
+    }
+    if name == "cross" && args.len() == 2 {
+        let a = eval_expr_depth(&args[0], ctx, depth)?.as_vec3()?;
+        let b = eval_expr_depth(&args[1], ctx, depth)?.as_vec3()?;
+        return Ok(Value::Vec3([
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]));
     }
     // Check user-defined pure functions first (supports arbitrary numeric or string/color values)
     if let Some(ufn) = ctx.fns.get(name) {

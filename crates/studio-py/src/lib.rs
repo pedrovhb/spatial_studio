@@ -6,10 +6,76 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use std::io::Cursor;
 use std::path::Path;
 use studio_export::{export_glb, export_html, export_usda};
-use studio_ir::{CameraSpec, CompiledWorld, SceneCompiler, SpaceIndex, View};
+use studio_ir::{
+    CameraSpec, CompileOptions, CompiledWorld, FindingKind, FindingSeverity, SceneCompiler,
+    SpaceIndex, VerifyReport, View,
+};
 use studio_lang::Project;
 use studio_pathtrace::PathTracer;
-use studio_render::{RenderMode, WgpuRenderer};
+use studio_render::{PassMode, RenderMode, WgpuRenderer};
+
+fn finding_kind_str(kind: FindingKind) -> &'static str {
+    match kind {
+        FindingKind::Overlap => "overlap",
+        FindingKind::Floating => "floating",
+        FindingKind::NearMissGap => "near_miss_gap",
+    }
+}
+
+fn finding_severity_str(sev: FindingSeverity) -> &'static str {
+    match sev {
+        FindingSeverity::Error => "error",
+        FindingSeverity::Warning => "warning",
+        FindingSeverity::Info => "info",
+    }
+}
+
+fn parse_pass_mode(name: &str) -> PyResult<PassMode> {
+    PassMode::from_name(name).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unknown pass '{name}' (expected albedo|normal|direct|shadow|indirect|final)"
+        ))
+    })
+}
+
+fn verify_report_to_pydict<'py>(
+    py: Python<'py>,
+    screen: &str,
+    geometry_only: bool,
+    report: &VerifyReport,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("screen", screen)?;
+    d.set_item("geometry_only", geometry_only)?;
+    d.set_item("parts_checked", report.parts_checked)?;
+    d.set_item("parts_excluded_bounds0", report.parts_excluded_bounds0)?;
+    d.set_item("pairs_broadphase", report.pairs_broadphase)?;
+    d.set_item("pairs_narrowphase", report.pairs_narrowphase)?;
+    d.set_item("unique_pairs_tested", report.unique_pairs_tested)?;
+    d.set_item("budget_capped_pairs", report.budget_capped_pairs)?;
+    d.set_item("budget_capped", report.budget_capped)?;
+    d.set_item("verify_ms", report.verify_ms)?;
+    d.set_item("overlaps", report.overlaps)?;
+    d.set_item("floating", report.floating)?;
+    d.set_item("near_miss_gaps", report.near_miss_gaps)?;
+    d.set_item("tol_mm", report.tol_mm)?;
+    d.set_item("gap_mm", report.gap_mm)?;
+    let findings = PyList::empty(py);
+    for f in &report.findings {
+        let item = PyDict::new(py);
+        item.set_item("kind", finding_kind_str(f.kind))?;
+        item.set_item("severity", finding_severity_str(f.severity))?;
+        item.set_item("part_a", &f.part_a)?;
+        item.set_item("part_b", &f.part_b)?;
+        item.set_item("metric_mm", f.metric_mm)?;
+        item.set_item("point", f.point)?;
+        item.set_item("suggested_cut", &f.suggested_cut)?;
+        item.set_item("budget_capped", f.budget_capped)?;
+        findings.append(item)?;
+    }
+    d.set_item("findings", findings)?;
+    Ok(d)
+}
 
 fn encode_png(img: &RgbImage) -> PyResult<Vec<u8>> {
     let mut buf = Vec::new();
@@ -51,10 +117,12 @@ pub struct StudioEngine {
     pathtracer: Option<PathTracer>,
     world: Option<CompiledWorld>,
     space: Option<SpaceIndex>,
+    last_verify: Option<VerifyReport>,
     view: Option<View>,
     cuts: Vec3,
     cuts_min: Vec3,
     mode: RenderMode,
+    pass_mode: PassMode,
     time: f32,
     width: u32,
     height: u32,
@@ -79,11 +147,14 @@ impl StudioEngine {
             .compile(&self.project, &self.project.screen, self.time)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let space = world.build_space();
+        let vcfg = world.verify_config.clone().unwrap_or_default();
+        let verify_report = world.verify(&vcfg);
         if self.view.is_none() {
             self.view = Some(default_view(&world));
         }
         self.world = Some(world);
         self.space = Some(space);
+        self.last_verify = Some(verify_report);
         Ok(())
     }
 
@@ -93,6 +164,8 @@ impl StudioEngine {
         d.set_item("time", self.time)?;
         d.set_item("width", self.width)?;
         d.set_item("height", self.height)?;
+        d.set_item("mode", self.mode.name())?;
+        d.set_item("pass", self.pass_mode.name())?;
         if let Some(ref w) = self.world {
             d.set_item("parts", w.instances.len())?;
             d.set_item("unique_meshes", w.meshes.len())?;
@@ -110,6 +183,15 @@ impl StudioEngine {
             d.set_item("bounds_max", w.bounds.max.to_array())?;
             d.set_item("timeline_duration", w.timeline.duration)?;
             d.set_item("timeline_fps", w.timeline.fps)?;
+        }
+        if let Some(ref v) = self.last_verify {
+            d.set_item("verify_overlaps", v.overlaps)?;
+            d.set_item("verify_floating", v.floating)?;
+            d.set_item("verify_near_miss_gaps", v.near_miss_gaps)?;
+            d.set_item("verify_parts_checked", v.parts_checked)?;
+            d.set_item("verify_ms", v.verify_ms)?;
+            d.set_item("verify_tol_mm", v.tol_mm)?;
+            d.set_item("verify_gap_mm", v.gap_mm)?;
         }
         if let Some(ref r) = self.renderer {
             d.set_item("adapter", &r.ctx.adapter_name)?;
@@ -135,10 +217,12 @@ impl StudioEngine {
             pathtracer: None,
             world: None,
             space: None,
+            last_verify: None,
             view: None,
             cuts: Vec3::splat(1.0e6),
             cuts_min: Vec3::splat(-1.0e6),
             mode: RenderMode::Lit,
+            pass_mode: PassMode::Final,
             time: 0.0,
             width: width.clamp(64, 2048),
             height: height.clamp(64, 2048),
@@ -222,7 +306,7 @@ impl StudioEngine {
         self.stats_dict(py, None)
     }
 
-    #[pyo3(signature = (az=None, el=None, eye=None, target=None, fov=None, ortho=false, path=None, mode=None, cuts=None, cuts_min=None, time=None))]
+    #[pyo3(signature = (az=None, el=None, eye=None, target=None, fov=None, ortho=false, path=None, mode=None, cuts=None, cuts_min=None, time=None, pass_name=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn set_view<'py>(
         &mut self,
@@ -238,10 +322,21 @@ impl StudioEngine {
         cuts: Option<[f32; 3]>,
         cuts_min: Option<[f32; 3]>,
         time: Option<f32>,
+        pass_name: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if let Some(m) = mode {
             self.mode = RenderMode::from_name(m)
                 .ok_or_else(|| PyValueError::new_err(format!("unknown render mode '{m}'")))?;
+            if pass_name.is_none() {
+                self.pass_mode = PassMode::Final;
+            }
+        }
+        if let Some(p) = pass_name {
+            let pm = parse_pass_mode(p)?;
+            self.pass_mode = pm;
+            if mode.is_none() {
+                self.mode = pm.to_render_mode();
+            }
         }
         if let Some(c) = cuts {
             self.cuts = Vec3::from(c);
@@ -298,9 +393,11 @@ impl StudioEngine {
         self.stats_dict(py, None)
     }
 
+    #[pyo3(signature = (pass_name=None))]
     pub fn render_rgb<'py>(
         &mut self,
         py: Python<'py>,
+        pass_name: Option<&str>,
     ) -> PyResult<(Bound<'py, PyBytes>, u32, u32, Bound<'py, PyDict>)> {
         let world = self
             .world
@@ -308,7 +405,13 @@ impl StudioEngine {
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
         let view = self.view.unwrap_or_else(|| default_view(&world));
         let cuts = (self.cuts_min, self.cuts);
-        let mode = self.mode;
+        let (mode, eff_pass) = match pass_name {
+            Some(p) => {
+                let pm = parse_pass_mode(p)?;
+                (pm.to_render_mode(), pm.name())
+            }
+            None => (self.mode, self.pass_mode.name()),
+        };
         let renderer = self.ensure_renderer()?;
         let (img, gpu_ms) = renderer
             .render(&world, view, cuts, mode)
@@ -316,12 +419,16 @@ impl StudioEngine {
         let (w, h) = (img.width(), img.height());
         let bytes = PyBytes::new(py, img.as_raw());
         let d = self.stats_dict(py, Some(gpu_ms))?;
+        d.set_item("mode", mode.name())?;
+        d.set_item("pass", eff_pass)?;
         Ok((bytes, w, h, d))
     }
 
+    #[pyo3(signature = (pass_name=None))]
     pub fn render_png<'py>(
         &mut self,
         py: Python<'py>,
+        pass_name: Option<&str>,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
         let world = self
             .world
@@ -329,13 +436,21 @@ impl StudioEngine {
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
         let view = self.view.unwrap_or_else(|| default_view(&world));
         let cuts = (self.cuts_min, self.cuts);
-        let mode = self.mode;
+        let (mode, eff_pass) = match pass_name {
+            Some(p) => {
+                let pm = parse_pass_mode(p)?;
+                (pm.to_render_mode(), pm.name())
+            }
+            None => (self.mode, self.pass_mode.name()),
+        };
         let renderer = self.ensure_renderer()?;
         let (img, gpu_ms) = renderer
             .render(&world, view, cuts, mode)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let png = encode_png(&img)?;
         let d = self.stats_dict(py, Some(gpu_ms))?;
+        d.set_item("mode", mode.name())?;
+        d.set_item("pass", eff_pass)?;
         Ok((PyBytes::new(py, &png), d))
     }
 
@@ -450,7 +565,7 @@ impl StudioEngine {
         Ok((list, w_out, h_out, d))
     }
 
-    #[pyo3(signature = (width=384, height=384, spp=16, bounces=5))]
+    #[pyo3(signature = (width=384, height=384, spp=16, bounces=5, pass_name=None))]
     pub fn pathtrace_png<'py>(
         &mut self,
         py: Python<'py>,
@@ -458,12 +573,18 @@ impl StudioEngine {
         height: u32,
         spp: u32,
         bounces: u32,
+        pass_name: Option<&str>,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
         let world = self
             .world
             .clone()
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
+        let pmode = match pass_name {
+            Some(p) => parse_pass_mode(p)?,
+            None => self.pass_mode,
+        };
         let view = self.view.unwrap_or_else(|| default_view(&world));
+        let cuts = (self.cuts_min, self.cuts);
         let _ = self.ensure_renderer()?;
         let r = self.renderer.as_ref().unwrap();
         if self.pathtracer.is_none() {
@@ -472,12 +593,24 @@ impl StudioEngine {
         let pt = self.pathtracer.as_ref().unwrap();
         let space = self.space.as_ref().unwrap();
         let (img, pt_ms) = pt
-            .render(&r.ctx, &world, space, view, width, height, spp, bounces)
+            .render_with_options(
+                &r.ctx,
+                &world,
+                space,
+                view,
+                width,
+                height,
+                spp,
+                bounces,
+                cuts,
+                pmode,
+            )
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let png = encode_png(&img)?;
         let d = self.stats_dict(py, Some(pt_ms))?;
         d.set_item("spp", spp)?;
         d.set_item("bounces", bounces)?;
+        d.set_item("pass", pmode.name())?;
         Ok((PyBytes::new(py, &png), d))
     }
 
@@ -502,6 +635,96 @@ impl StudioEngine {
         space
             .pick(view, (self.cuts_min, self.cuts), px, py_coord, self.width, self.height)
             .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (tol_mm=None, gap_mm=None, check_internal=false, max_findings=200, geometry_only=false))]
+    pub fn query_verify<'py>(
+        &mut self,
+        py: Python<'py>,
+        tol_mm: Option<f32>,
+        gap_mm: Option<f32>,
+        check_internal: bool,
+        max_findings: usize,
+        geometry_only: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if self.project.screen.is_empty() {
+            return Err(PyValueError::new_err("no screen defined yet; call build() first"));
+        }
+        let geom_only = geometry_only || self.world.is_none();
+        let owned_world;
+        let world_ref: &CompiledWorld = if geom_only {
+            owned_world = self
+                .compiler
+                .compile_with_options(
+                    &self.project,
+                    &self.project.screen,
+                    self.time,
+                    CompileOptions::geometry_only(),
+                )
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            &owned_world
+        } else {
+            self.world.as_ref().unwrap()
+        };
+        let mut cfg = world_ref.verify_config.clone().unwrap_or_default();
+        if let Some(t) = tol_mm {
+            cfg.tol_mm = t;
+        }
+        if let Some(g) = gap_mm {
+            cfg.gap_mm = g;
+        }
+        if check_internal {
+            cfg.ignore_same_parent = false;
+            cfg.ignore_scatter_overlaps = false;
+        }
+        cfg.max_findings = max_findings;
+        let report = world_ref.verify(&cfg);
+        verify_report_to_pydict(py, &self.project.screen, geom_only, &report)
+    }
+
+    #[pyo3(signature = (tol_mm=None, gap_mm=None, check_internal=false, max_findings=200, geometry_only=false))]
+    pub fn query_verify_json(
+        &mut self,
+        tol_mm: Option<f32>,
+        gap_mm: Option<f32>,
+        check_internal: bool,
+        max_findings: usize,
+        geometry_only: bool,
+    ) -> PyResult<String> {
+        if self.project.screen.is_empty() {
+            return Err(PyValueError::new_err("no screen defined yet; call build() first"));
+        }
+        let geom_only = geometry_only || self.world.is_none();
+        let owned_world;
+        let world_ref: &CompiledWorld = if geom_only {
+            owned_world = self
+                .compiler
+                .compile_with_options(
+                    &self.project,
+                    &self.project.screen,
+                    self.time,
+                    CompileOptions::geometry_only(),
+                )
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            &owned_world
+        } else {
+            self.world.as_ref().unwrap()
+        };
+        let mut cfg = world_ref.verify_config.clone().unwrap_or_default();
+        if let Some(t) = tol_mm {
+            cfg.tol_mm = t;
+        }
+        if let Some(g) = gap_mm {
+            cfg.gap_mm = g;
+        }
+        if check_internal {
+            cfg.ignore_same_parent = false;
+            cfg.ignore_scatter_overlaps = false;
+        }
+        cfg.max_findings = max_findings;
+        let report = world_ref.verify(&cfg);
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
     #[pyo3(signature = (out_path, format=None))]
@@ -585,12 +808,13 @@ impl StudioEngine {
         self.stats_dict(py, None)
     }
 
-    #[pyo3(signature = (format="jpeg", quality=85))]
+    #[pyo3(signature = (format="jpeg", quality=85, pass_name=None))]
     pub fn render_frame<'py>(
         &mut self,
         py: Python<'py>,
         format: &str,
         quality: u8,
+        pass_name: Option<&str>,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
         let world = self
             .world
@@ -598,7 +822,13 @@ impl StudioEngine {
             .ok_or_else(|| PyValueError::new_err("no compiled world"))?;
         let view = self.view.unwrap_or_else(|| default_view(&world));
         let cuts = (self.cuts_min, self.cuts);
-        let mode = self.mode;
+        let (mode, eff_pass) = match pass_name {
+            Some(p) => {
+                let pm = parse_pass_mode(p)?;
+                (pm.to_render_mode(), pm.name())
+            }
+            None => (self.mode, self.pass_mode.name()),
+        };
         let renderer = self.ensure_renderer()?;
         let (img, gpu_ms) = renderer
             .render(&world, view, cuts, mode)
@@ -615,12 +845,15 @@ impl StudioEngine {
         };
         let d = self.stats_dict(py, Some(gpu_ms))?;
         d.set_item("format", fmt)?;
+        d.set_item("mode", mode.name())?;
+        d.set_item("pass", eff_pass)?;
         Ok((PyBytes::new(py, &bytes), d))
     }
 
     pub fn camera_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("mode", self.mode.name())?;
+        d.set_item("pass", self.pass_mode.name())?;
         d.set_item("time", self.time)?;
         d.set_item("width", self.width)?;
         d.set_item("height", self.height)?;

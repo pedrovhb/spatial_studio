@@ -13,37 +13,41 @@ Spatial Studio is a standalone, deliberately engineered Rust + Python studio bui
 ## Architecture
 
 ```
-.studio source (const, fn, tex, image, mat, def, scene)
+.studio v2 source (const, fn, tex, image, mat/extends, def/ports/joints, rig, response, verify, scene)
    │
    ▼
 studio-lang       Unified parser (with `\` & multiline `(...)`), unit-aware evaluator,
-                  incremental editor, strict-typed NaN-safe WGSL emitter
+                  incremental editor, strict-typed NaN-safe WGSL emitter + parameter hoisting
 studio-canvas2d   Deterministic 2D vector/procedural decal rasterizer (tiny-skia) +
                   external PNG/JPEG/RGBA `image` loader (crop, linear data maps)
 studio-geom       Beveled primitives, Catmull-Clark SubD & creased lofts, SDF smooth CSG +
                   Surface Nets, elliptical tapered tubes, cloth drape (XPBD), Poisson scatter,
                   image-driven 3D `relief_mesh` & watertight beveled `cutout_mesh`,
-                  parallel vertex AO/curvature baking, 32-byte GPU SAH BVH with UVs
+                  parallel vertex AO/curvature/edge/cavity baking, 32-byte GPU SAH BVH with UVs
    │
    ▼
 studio-ir         Content-addressed blake3 incremental DAG + texture/HDRI/scatter cache,
-                  4D time (t) evaluator, and exact BVH SpaceIndex (measure, overlap, ray pick)
+                  6-DOF port algebra (`place`/`attach`/`span`/`seat`/`project`), dual-tree
+                  kinematic `joint` evaluator, compile-time dual-BVH `verify`, layered `mat`
+                  weathering, calibrated `rig` lighting, and exact BVH SpaceIndex
    │
-   ├──▶ studio-render      Native wgpu PBR rasterizer (clearcoat, Fresnel glass, SSS, bump,
-   │                       tangent-space `normal_map`, `matcap`, `alpha_cut` shadows, colored
-   │                       emission, equirectangular HDRI IBL + skybox, GPU vertex deformation,
-   │                       section-cut pochè shading, sun PCF + local shadows, GTAO, bloom,
-   │                       AgX, diagnostic views, 2x2 sheets, turntables)
-   ├──▶ studio-pathtrace   Progressive WGSL compute BVH path tracer (textured UV sampling,
-   │                       colored emission, bilateral denoiser + AgX)
-   ├──▶ studio-export      glTF 2.0 (.glb), OpenUSD (.usda), standalone offline HTML viewer
-   ├──▶ studio-cli         `spatial-studio` CLI (`render`, `sheet`, `pathtrace`, `turntable`,
-   │                       `play`, `export`, `query`, `bench`)
+   ├──▶ studio-render      Native wgpu PBR + stylized `response` rasterizer (`toon`/`cel`/`hatch`/
+   │                       `stipple`/`posterize`/`ink` + Sobel outlines, 6 intrinsic AOV passes:
+   │                       `final`/`albedo`/`normal`/`direct`/`shadow`/`indirect`, clearcoat,
+   │                       Fresnel glass, SSS, bump, `normal_map`, `matcap`, `alpha_cut` shadows,
+   │                       HDRI IBL, GPU vertex deformation, section-cut pochè, GTAO, bloom, AgX)
+   ├──▶ studio-pathtrace   Progressive WGSL compute BVH path tracer (matching `response` modes,
+   │                       6 intrinsic AOV passes, textured UVs, colored emission, denoiser + AgX)
+   ├──▶ studio-export      Deterministic hierarchical & animated glTF 2.0 (.glb with `children`,
+   │                       joint `animations`, `KHR_lights_punctual`), OpenUSD (.usda with nested
+   │                       `Xform`, `.timeSamples`, `UsdLux`), standalone offline HTML viewer
+   ├──▶ studio-cli         `spatial-studio` CLI (`check`, `render --pass --verify`, `sheet`,
+   │                       `pathtrace`, `turntable`, `play`, `export`, `query`, `bench`)
    └──▶ studio-py          PyO3 native module (`spatial_studio._core`) + Python package:
                            pure-procedural 5-tool agent surface (`build`, `add`, `edit`, `view`,
-                           `query`), strictly opt-in 6th `imagine` look-dev tool, JSONL replay,
-                           Skydive adapter, MCP server, FastAPI + WebSocket hybrid WebGPU/WebGL2
-                           web IDE (`spatial-studio serve`), and optional Blender Cycles bridge
+                           `query` with `pass` AOVs & structured `verify`), strictly opt-in 6th
+                           `imagine` look-dev tool, JSONL replay, Skydive adapter, MCP server,
+                           FastAPI + WebSocket hybrid WebGPU/WebGL2 web IDE (`spatial-studio serve`)
 ```
 
 ## Quick Start
@@ -67,7 +71,7 @@ pytest tests/
 
 ```bash
 # Default pure-procedural 5-tool server on http://127.0.0.1:8765 (no API keys needed)
-spatial-studio serve --port 8765 --scene examples/challenge_1_orrery.studio
+spatial-studio serve --port 8765 --scene examples/v2_surveyor_lookdev.studio
 
 # Optional: pre-load a recorded .jsonl agent replay to step/play live in the browser
 spatial-studio serve --port 8765 --watch-replay session_replay.jsonl
@@ -84,30 +88,31 @@ Features included with zero frontend build step or external CDN dependencies:
 ### 4. Rust CLI Usage
 
 ```bash
-# Single PBR or diagnostic render (lit, clay, wire, albedo, rough, normal, ao, curv, depth)
-spatial-studio render examples/b3_apothecary_workbench.studio -o out.png --mode lit
+# Fast geometry-only spatial verification (overlaps, floating parts, near-miss gaps)
+spatial-studio check examples/v2_surveyor_transit.studio --json
 
-# Thick 3D beveled cutout_mesh A/B & stylized Ligne Claire Airship Bridge examples
-spatial-studio render examples/iron_cutout_ab.studio -o iron_cutout_ab.png
-spatial-studio render examples/airship_bridge/final_bridge.studio -o airship_bridge.png
+# Single PBR, stylized look-dev screen, or intrinsic AOV pass render with verification
+spatial-studio render examples/v2_surveyor_lookdev.studio --screen main -o lookdev.png --verify
+spatial-studio render examples/v2_surveyor_lookdev.studio --screen toon_ink -o toon.png
+spatial-studio render examples/v2_surveyor_transit.studio --pass albedo -o albedo.png
 
 # 2x2 turnaround contact sheet (Front / Right / Top / 3/4 Hero)
 spatial-studio sheet examples/b1_organic_sculpt.studio -o sheet.png
 
-# Native WGSL compute path-traced look-dev
-spatial-studio pathtrace examples/b3_apothecary_workbench.studio -o pt.png --spp 32 --bounces 5
+# Native WGSL compute path-traced look-dev (supports --pass and response modes)
+spatial-studio pathtrace examples/v2_surveyor_lookdev.studio -o pt.png --spp 32 --bounces 5
 
 # 360-degree parallax turntable & 4D animation sequence
 spatial-studio turntable examples/b2_courtyard_facade.studio -o frames_tt/ --frames 12
 spatial-studio play examples/b4_animated_harbor.studio -o frames_4d/ --t0 0 --t1 6 --frames 16
 
-# Export glTF 2.0 (.glb), OpenUSD (.usda), or standalone offline HTML viewer
-spatial-studio export examples/b3_apothecary_workbench.studio -o scene.glb
-spatial-studio export examples/b3_apothecary_workbench.studio -o scene.usda
-spatial-studio export examples/b3_apothecary_workbench.studio -o viewer.html
+# Deterministic hierarchical & animated glTF 2.0 (.glb), OpenUSD (.usda), or offline HTML viewer
+spatial-studio export examples/v2_surveyor_transit.studio -o transit.glb
+spatial-studio export examples/v2_surveyor_transit.studio -o transit.usda
+spatial-studio export examples/v2_surveyor_transit.studio -o viewer.html
 
 # Exact BVH spatial query & incremental DAG benchmark
-spatial-studio query examples/b3_apothecary_workbench.studio --path ""
+spatial-studio query examples/v2_surveyor_transit.studio --path ""
 spatial-studio bench examples/b3_apothecary_workbench.studio
 ```
 
@@ -118,17 +123,18 @@ from spatial_studio import StudioSession, SkydiveStudioAdapter, McpStudioServer
 
 # Default: pure-procedural 5-tool surface (`build`, `add`, `edit`, `view`, `query`), zero API keys
 session = StudioSession(width=768, height=768)
-res = session.build(open("examples/b3_apothecary_workbench.studio").read())
-print(res.text)
+res = session.build(open("examples/v2_surveyor_lookdev.studio").read())
+print(res.text)  # includes compact one-line `| verify: 0 overlaps, 0 floating, 0 near_miss_gaps`
 
-# Inspect silhouettes, contact geometry, and GPU path-traced look-dev
-sheet = session.view(mode="sheet")
-info = session.query(path="")
+# Inspect intrinsic AOV passes, structured verification, and GPU path-traced look-dev
+albedo = session.view(pass_name="albedo")
+report = session.query(kind="verify")
 pt = session.view(mode="pathtrace", spp=16)
 
-# Export deterministic action replay log & glTF/USD assets
+# Export deterministic action replay log & hierarchical/animated glTF/USD assets
 session.replay.save("session_replay.jsonl")
-session.query(export_path="apothecary.glb")
+session.query(export_path="transit.glb")
+session.query(export_path="transit.usda")
 ```
 
 To opt into the 6th `imagine` tool (concept pre-vis, viewport blockout paintover, 2×2 PBR splitting, 3-EV chrome-ball HDRI unwrapping, and RGBA atlas slicing):
@@ -140,6 +146,6 @@ session = StudioSession(image_gen=ImageGenConfig(enabled=True))
 ```
 
 ## Documentation
-- **[docs/LANGUAGE.md](docs/LANGUAGE.md)** — Complete `.studio` DSL specification (including `image`, `normal_map`, `matcap`, `relief_mesh`, `cutout_mesh`, `alpha_cut`, and `sky { hdri: ... }`).
+- **[docs/LANGUAGE.md](docs/LANGUAGE.md)** — Complete `.studio` v2 DSL specification (6-DOF ports, `place`/`attach`/`span`/`seat`/`project`, `joint`, `verify`, layered `mat extends`, `rig`, `response`, intrinsic AOV passes, and hierarchical animated glTF/USD export).
 - **[docs/IMAGE_WORKFLOW.md](docs/IMAGE_WORKFLOW.md)** — Strictly opt-in image generation, Blockout→Paintover, Concept-First, and 3D `cutout_mesh` look-dev guide.
 - **[docs/IMAGE_GEN_SPIKE.md](docs/IMAGE_GEN_SPIKE.md)** — Quantitative empirical benchmarks across 18 image-generation and `/v1/images/edits` probes.

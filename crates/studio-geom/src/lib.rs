@@ -9,9 +9,10 @@ pub mod primitives;
 pub mod scatter;
 pub mod sdf;
 pub mod subd;
+pub mod verify;
 
-pub use bvh::{Aabb, Bvh, BvhNode, RayHit};
-pub use mesh::{bake_ao_and_curvature, Mesh, Vertex};
+pub use bvh::{Aabb, Bvh, BvhHit, BvhNode, RayHit};
+pub use mesh::{bake_ao_and_curvature, Mesh, MeshSurfaceStats, SolidProvenance, Vertex};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GeomError {

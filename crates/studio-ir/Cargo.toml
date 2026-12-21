@@ -13,3 +13,6 @@ studio-canvas2d = { path = "../studio-canvas2d" }
 studio-geom = { path = "../studio-geom" }
 studio-lang = { path = "../studio-lang" }
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -2,16 +2,28 @@
 //! and exact BVH spatial query engine.
 
 pub mod compiler;
+pub mod material;
+pub mod ports;
 pub mod query;
+pub mod rig;
+pub mod verify;
 
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use studio_canvas2d::Texture2d;
-use studio_geom::{Aabb, Bvh, Mesh};
+use studio_geom::{Aabb, Mesh};
 
-pub use compiler::{CompileStats, SceneCompiler};
+pub use compiler::{CompileOptions, CompileStats, SceneCompiler};
+pub use material::{compile_material_with_inheritance, MaterialLayerEval};
+pub use ports::{AttachAlign, PortFrame, PortSnapKind};
 pub use query::{CameraSpec, SpaceIndex, View};
+pub use rig::{
+    eval_light_atten, parse_response_ir, resolve_rig, RigSpec, STUDIO_LIGHT_ATTEN_K,
+};
+pub use verify::{
+    verify_world, FindingKind, FindingSeverity, SpatialFinding, VerifyConfig, VerifyReport,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum IrError {
@@ -28,6 +40,69 @@ pub enum IrError {
 }
 
 pub type Result<T> = std::result::Result<T, IrError>;
+
+/// Stylized or physical tone-response transfer operator applied on pre-albedo irradiance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseMode {
+    #[default]
+    Pbr = 0,
+    Toon = 1,
+    Cel = 2,
+    Hatch = 3,
+    Stipple = 4,
+    Posterize = 5,
+    Ink = 6,
+}
+
+impl ResponseMode {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "pbr" => Some(Self::Pbr),
+            "toon" => Some(Self::Toon),
+            "cel" => Some(Self::Cel),
+            "hatch" => Some(Self::Hatch),
+            "stipple" => Some(Self::Stipple),
+            "posterize" => Some(Self::Posterize),
+            "ink" => Some(Self::Ink),
+            _ => None,
+        }
+    }
+}
+
+/// Complete scene response parameters shared across `studio-render` and `studio-pathtrace`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResponseIr {
+    pub mode: ResponseMode,
+    pub bands: f32,
+    pub softness: f32,
+    pub shadow_tint: [f32; 3],
+    pub spec_band: f32,
+    pub ink_width: f32,
+    pub ink_color: [f32; 3],
+    pub ink_depth_tol: f32,
+    pub ink_normal_tol: f32,
+    pub hatch_scale: f32,
+    pub gi_weight: f32,
+}
+
+impl Default for ResponseIr {
+    fn default() -> Self {
+        Self {
+            mode: ResponseMode::Pbr,
+            bands: 3.0,
+            softness: 0.04,
+            shadow_tint: [0.05, 0.07, 0.13],
+            spec_band: 0.55,
+            ink_width: 0.0,
+            ink_color: [0.009, 0.007, 0.006], // ~#181412 linear
+            ink_depth_tol: 0.03,
+            ink_normal_tol: 32.0,
+            hatch_scale: 16.0,
+            gi_weight: 0.70,
+        }
+    }
+}
 
 /// Multi-channel PBR material definition (both static scalar defaults for glTF/USD/pathtrace
 /// and optional compiled WGSL shader body for per-pixel procedural PBR).
@@ -55,6 +130,12 @@ pub struct MaterialIr {
     pub emit_color: Option<[f32; 3]>,
     /// Optional texture index if the material primarily references a 2D canvas texture (for glTF export / path tracer).
     pub primary_tex: Option<u32>,
+    /// Starting offset in `CompiledWorld::mat_params` for hoisted literal constants.
+    #[serde(default)]
+    pub param_offset: u32,
+    /// Hoisted literal constants (`vec4f` slots) referenced by `wgsl_body` as `mat_params[p_base + k]`.
+    #[serde(default)]
+    pub param_slots: Vec<[f32; 4]>,
     /// Compiled WGSL body statements evaluated inside `evalMaterial(id, ...)`. Empty => constant scalar PBR.
     pub wgsl_body: String,
     /// Compiled WGSL vertex deformation statements evaluated inside `evalDeform(id, ...)`. Empty => rigid.
@@ -87,6 +168,8 @@ impl MaterialIr {
             has_alpha_cut: false,
             emit_color: None,
             primary_tex: None,
+            param_offset: 0,
+            param_slots: Vec::new(),
             wgsl_body: String::new(),
             deform_wgsl_body: String::new(),
             content_hash: String::new(),
@@ -98,6 +181,46 @@ impl MaterialIr {
     }
 }
 
+/// Articulated revolute joint parameters stored on a kinematic `TransformNode`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JointSpec {
+    pub pivot: [f32; 3],
+    pub axis: [f32; 3],
+    pub local_frame: bool,
+    pub angle_rad: f32,
+    /// Deterministic `(time_s, angle_rad)` keyframes sampled over `[0, timeline.duration]`.
+    #[serde(default)]
+    pub keyframes: Vec<(f32, f32)>,
+}
+
+/// First-class kinematic transform node decoupled from lexical `paint`/`group`/`bounds` scopes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransformNode {
+    pub id: usize,
+    pub name: String,
+    pub parent: Option<usize>,
+    pub local_static: Mat4,
+    pub joint: Option<JointSpec>,
+    pub world_matrix: Mat4,
+}
+
+/// Relationship kind for declared spatial contacts emitted by `attach`, `seat`, and `span`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactKind {
+    Attach,
+    Seat,
+    Span,
+}
+
+/// Declared intentional contact between two emitted scene instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContactLink {
+    pub inst_a: usize,
+    pub inst_b: usize,
+    pub kind: ContactKind,
+}
+
 #[derive(Debug, Clone)]
 pub struct InstanceIr {
     pub mesh_id: u32,
@@ -107,6 +230,7 @@ pub struct InstanceIr {
     pub path: String,
     pub world_bounds: Aabb,
     pub include_in_bounds: bool,
+    pub node_id: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -195,12 +319,19 @@ pub struct CompiledWorld {
     pub time: f32,
     pub meshes: Vec<Arc<Mesh>>,
     pub materials: Vec<MaterialIr>,
+    /// Flattened GPU material parameter slots (`mat_params` storage buffer).
+    pub mat_params: Vec<[f32; 4]>,
     pub textures: Vec<Arc<Texture2d>>,
     pub envmap: Option<Arc<EnvMapHdr>>,
     pub instances: Vec<InstanceIr>,
+    pub nodes: Vec<TransformNode>,
+    pub contact_links: Vec<ContactLink>,
+    pub verify_config: Option<VerifyConfig>,
     pub lights: Vec<LightIr>,
     pub camera: Option<CameraSpec>,
     pub sky: SkyIr,
+    pub response: ResponseIr,
+    pub rig_warnings: Vec<String>,
     pub timeline: TimelineIr,
     pub bounds: Aabb,
     pub triangle_count: usize,
@@ -213,8 +344,16 @@ impl CompiledWorld {
         SpaceIndex::build(self)
     }
 
+    pub fn verify(&self, config: &VerifyConfig) -> VerifyReport {
+        verify_world(self, config)
+    }
+
+    /// Hash only shader WGSL topology (`wgsl_body`, `deform_wgsl_body`, `response.mode`).
+    /// Deliberately excludes raw `param_slots` and scalar `MaterialIr` defaults so editing
+    /// numeric/color literals updates GPU storage buffers with ZERO shader rebuilds.
     pub fn shader_hash(&self) -> String {
         let mut h = blake3::Hasher::new();
+        h.update(&[self.response.mode as u8]);
         for m in &self.materials {
             h.update(m.id.to_le_bytes().as_slice());
             h.update(m.wgsl_body.as_bytes());

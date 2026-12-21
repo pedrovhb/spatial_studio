@@ -60,8 +60,10 @@ class EditReq(BaseModel):
 
 
 class ViewReq(BaseModel):
+    model_config = {"populate_by_name": True}
     screen: str | None = None
     mode: str | None = None
+    pass_name: str | None = Field(default=None, alias="pass")
     az: float | None = None
     el: float | None = None
     eye: list[float] | None = None
@@ -83,6 +85,11 @@ class QueryReq(BaseModel):
     path: str = ""
     pick: list[float] | None = None
     read_source: str | None = None
+    kind: str | None = None
+    verify: bool = False
+    tol_mm: float | None = None
+    gap_mm: float | None = None
+    check_internal: bool = False
 
 
 class ToolCallReq(BaseModel):

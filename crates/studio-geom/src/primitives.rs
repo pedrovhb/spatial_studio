@@ -1,7 +1,7 @@
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
-use crate::mesh::{Mesh, Vertex};
+use crate::mesh::{Mesh, SolidProvenance, Vertex};
 use crate::{GeomError, Result};
 
 /// Rounded or sharp box centered at origin with full dimensions `(w, h, d)`.
@@ -42,7 +42,7 @@ pub fn make_box(w: f32, h: f32, d: f32, bevel: f32, segs: usize, sharp_deg: f32)
             }
             idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
-        return Mesh::new(verts, idx);
+        return Ok(Mesh::new(verts, idx)?.with_provenance(SolidProvenance::ClosedSolid));
     }
 
     // Rounded box via spherified cube grid projected onto inner box + radius r!
@@ -91,8 +91,8 @@ pub fn make_box(w: f32, h: f32, d: f32, bevel: f32, segs: usize, sharp_deg: f32)
                     + v_ax * (sv_in * v_ax.abs().dot(inner));
                 let p = anchor + dir * r;
                 let uv = Vec2::new(
-                    (p.dot(u_ax) + u_ax.abs().dot(Vec3::new(hw, hh, hd))),
-                    (p.dot(v_ax) + v_ax.abs().dot(Vec3::new(hw, hh, hd))),
+                    p.dot(u_ax) + u_ax.abs().dot(Vec3::new(hw, hh, hd)),
+                    p.dot(v_ax) + v_ax.abs().dot(Vec3::new(hw, hh, hd)),
                 );
                 verts.push(Vertex::new(p, dir, uv));
             }
@@ -108,7 +108,9 @@ pub fn make_box(w: f32, h: f32, d: f32, bevel: f32, segs: usize, sharp_deg: f32)
             }
         }
     }
-    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+    Ok(Mesh::new(verts, indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(SolidProvenance::ClosedSolid))
 }
 
 /// Ellipsoid centered at origin with radii `(rx, ry, rz)`.
@@ -151,7 +153,7 @@ pub fn make_ball(rx: f32, ry: f32, rz: f32, segs: usize) -> Result<Mesh> {
             }
         }
     }
-    Mesh::new(verts, indices)
+    Ok(Mesh::new(verts, indices)?.with_provenance(SolidProvenance::ClosedSolid))
 }
 
 /// Cylinder or cone centered on Y with optional top/bottom chamfer bevel.
@@ -222,7 +224,7 @@ pub fn make_ring(major_r: f32, minor_r: f32, segs: usize) -> Result<Mesh> {
             indices.extend_from_slice(&[a, b, d, a, d, c]);
         }
     }
-    Mesh::new(verts, indices)
+    Ok(Mesh::new(verts, indices)?.with_provenance(SolidProvenance::ClosedSolid))
 }
 
 /// Revolve a 2D `(radius, y)` profile around the Y axis.
@@ -272,7 +274,16 @@ pub fn make_lathe(profile: &[Vec2], segs: usize, sharp_deg: f32) -> Result<Mesh>
             }
         }
     }
-    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+    let closed_poles = profile.first().map(|p| p.x <= 1e-5).unwrap_or(false)
+        && profile.last().map(|p| p.x <= 1e-5).unwrap_or(false);
+    let prov = if closed_poles {
+        SolidProvenance::ClosedSolid
+    } else {
+        SolidProvenance::OpenSheet
+    };
+    Ok(Mesh::new(verts, indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(prov))
 }
 
 /// Simple ear-clipping triangulation of a 2D simple polygon (CCW normalized).
@@ -446,7 +457,9 @@ pub fn make_extrude(
     for [a, b, c] in &cap_tris {
         indices.extend_from_slice(&[top_base + *a as u32, top_base + *b as u32, top_base + *c as u32]);
     }
-    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+    Ok(Mesh::new(verts, indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(SolidProvenance::ClosedSolid))
 }
 
 /// Catmull-Rom curve interpolation through 3D control points.
@@ -632,7 +645,14 @@ pub fn sweep_profile_along_path(
             indices.extend_from_slice(&[e_base + *a as u32, e_base + *c as u32, e_base + *b as u32]);
         }
     }
-    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+    let prov = if cap_ends {
+        SolidProvenance::ClosedSolid
+    } else {
+        SolidProvenance::OpenSheet
+    };
+    Ok(Mesh::new(verts, indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(prov))
 }
 
 pub fn circle_profile(radius: f32, n: usize) -> Vec<Vec2> {
@@ -733,7 +753,9 @@ pub fn make_shell(mesh: &Mesh, thickness: f32, sharp_deg: f32) -> Result<Mesh> {
             }
         }
     }
-    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+    Ok(Mesh::new(verts, indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(SolidProvenance::ThinShell))
 }
 
 /// Solidify an open surface into two separate meshes: `(front_plus_rim, underside_back)` so distinct
@@ -753,7 +775,9 @@ pub fn make_shell_split(mesh: &Mesh, thickness: f32, sharp_deg: f32) -> Result<(
     for tri in mesh.indices.chunks_exact(3) {
         back_indices.extend_from_slice(&[tri[0], tri[2], tri[1]]);
     }
-    let back_mesh = Mesh::new(back_verts.clone(), back_indices)?.with_split_normals(sharp_deg)?;
+    let back_mesh = Mesh::new(back_verts.clone(), back_indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(SolidProvenance::OpenSheet);
 
     // Front surface + rim walls bridging true geometric boundary edges only
     let mut front_verts = Vec::with_capacity(n * 2);
@@ -785,7 +809,9 @@ pub fn make_shell_split(mesh: &Mesh, thickness: f32, sharp_deg: f32) -> Result<(
             }
         }
     }
-    let front_mesh = Mesh::new(front_verts, front_indices)?.with_split_normals(sharp_deg)?;
+    let front_mesh = Mesh::new(front_verts, front_indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(SolidProvenance::OpenSheet);
     Ok((front_mesh, back_mesh))
 }
 
@@ -932,7 +958,9 @@ pub fn make_disc(
         }
     }
 
-    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+    Ok(Mesh::new(verts, indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(SolidProvenance::ClosedSolid))
 }
 
 /// Hollow cylindrical band, collar, or partial arc-wall centered at origin.
@@ -1054,7 +1082,9 @@ pub fn make_band(
         add_cap(&mut verts, &mut indices, a0 + da, !sign_flip);
     }
 
-    Mesh::new(verts, indices)?.with_split_normals(sharp_deg)
+    Ok(Mesh::new(verts, indices)?
+        .with_split_normals(sharp_deg)?
+        .with_provenance(SolidProvenance::ThinShell))
 }
 
 /// Deterministic recursive branching tree/vine skeleton (`branch`).
@@ -1277,7 +1307,7 @@ pub fn make_convex_hull(points: &[Vec3]) -> Result<Mesh> {
         verts.push(Vertex::new(pc, n, Vec2::new(pc.x, pc.z)));
         indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
-    Mesh::new(verts, indices)
+    Ok(Mesh::new(verts, indices)?.with_provenance(SolidProvenance::ClosedSolid))
 }
 
 /// Image-driven 3D bas-relief mesh displaced along `+Z` from grayscale luminance of an RGBA8 buffer.
@@ -1476,7 +1506,12 @@ pub fn make_relief_mesh(
         indices.extend_from_slice(&[back_center, b, a]);
     }
 
-    Mesh::new(verts, indices)
+    let prov = if base_z > 1e-5 {
+        SolidProvenance::ClosedSolid
+    } else {
+        SolidProvenance::ThinShell
+    };
+    Ok(Mesh::new(verts, indices)?.with_provenance(prov))
 }
 
 /// Exact 1D squared Euclidean distance transform via Felzenszwalb & Huttenlocher (2012)
@@ -2453,7 +2488,7 @@ pub fn make_cutout_mesh(
         v.normal = nrm.to_array();
     }
 
-    Mesh::new(verts, indices)
+    Ok(Mesh::new(verts, indices)?.with_provenance(SolidProvenance::ThinShell))
 }
 
 #[cfg(test)]

@@ -263,5 +263,7 @@ pub fn drape_cloth(
             indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
-    Mesh::new(verts, indices)?.with_split_normals(85.0)
+    Ok(Mesh::new(verts, indices)?
+        .with_split_normals(85.0)?
+        .with_provenance(crate::mesh::SolidProvenance::OpenSheet))
 }
