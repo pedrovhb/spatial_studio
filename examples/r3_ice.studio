@@ -1,0 +1,264 @@
+// Round 3: ice-fishing village on a frozen lake at blue hour.
+// Painted shanties on runners with glowing windows, drilled holes with tip-ups,
+// a hand auger, a gear sled, a snowmobile, pressure ridge, drifts, treeline, aurora.
+// Screens: main (pbr hero), close (gear close-up), toon (stylized response).
+// Always pass --screen: the default screen is the last scene in the file (toon).
+
+fn h1(k) = fract(sin(k * 91.7 + 13.0) * 437.5)
+
+mat ice {
+  let e = voronoi_edge(wx * 0.22 + fbm(wx * 0.6, 0.0, wz * 0.6) * 0.5, 0.0, wz * 0.22)
+  let crack = 1.0 - smooth(0.0, 0.035, e)
+  let fine = 1.0 - smooth(0.0, 0.02, voronoi_edge(wx * 1.3, 0.0, wz * 1.3))
+  let snowy = smooth(0.60, 0.74, fbm(wx * 0.16, 0.0, wz * 0.16))
+  let deep = mix(#061520, #0d2c3c, fbm(wx * 0.5, 0.0, wz * 0.5))
+  let cr = mix(deep, #7fb8d0, clamp(crack * 0.7 + fine * 0.15, 0.0, 1.0))
+  color = mix(cr, #8ea4c8, snowy)
+  rough = mix(0.22, 0.9, snowy)
+}
+mat snow #d4e0f0 #b9c8e0 fbm(wx*2,wy*2,wz*2) rough=0.9
+mat ridge_ice #8fc4d8 rough=0.18 coat=0.5
+mat water #02080c rough=0.03
+mat sh_paint #b8352c rough=0.6
+mat p_red #b8352c #a02a24 fbm(wx*5,wy*30,wz*5) rough=0.6
+mat p_teal #1f8a8c #17767a fbm(wx*5,wy*30,wz*5) rough=0.6
+mat p_yellow #e0b030 #c99a24 fbm(wx*5,wy*30,wz*5) rough=0.6
+mat p_green #3f8f45 #347a3b fbm(wx*5,wy*30,wz*5) rough=0.6
+mat p_orange #e06a22 #c95a1a fbm(wx*5,wy*30,wz*5) rough=0.6
+mat p_blue #3458b8 #2a4aa0 fbm(wx*5,wy*30,wz*5) rough=0.6
+mat trim #e8e4d8 rough=0.7
+mat wood #6a4a2c #4e3520 fbm(wx*4,wy*4,wz*20) rough=0.7
+mat tin #5a6068 rough=0.35 metal=0.9
+mat steel #9098a0 rough=0.3 metal=0.9
+mat black #15161a rough=0.6
+mat rubber #0c0c0e rough=0.9
+mat flag #ff5a1e rough=0.7
+mat sled_mat #b02020 rough=0.5
+mat sm_body #f0c020 rough=0.3 coat=0.6
+mat glassy #a0c8e0 rough=0.05 trans=0.8 ior=1.4
+mat pine #0a1612 rough=0.95
+mat glow {
+  color = #ffb050
+  emit_color = mix(#ff8a28, #ffd890, v) * 1.3
+  rough = 0.5
+}
+mat headlamp {
+  color = #fff0c0
+  emit_color = #fff0c0 * 4.0
+}
+mat ember {
+  color = #ff5010
+  emit_color = #ff6018 * 3.0
+}
+mat smoke #56648c rough=1.0
+mat aurora {
+  let band = pow(sin(u * 180.0), 0.6) * pow(1.0 - v, 1.6) * smooth(0.0, 0.08, v)
+  let rays = clamp(pow(fbm(u * 90.0, v * 0.8, 3.0), 2.0) * 3.2, 0.0, 1.6)
+  color = #000000
+  emit_color = mix(#22ff88, #8040ff, smooth(0.3, 0.95, v)) * band * rays * 2.4
+  alpha_cut = 0.5
+  alpha = clamp(band * rays * 2.2, 0.0, 1.0)
+  rough = 1.0
+}
+
+// One parametric shanty: w x d footprint, wall height h, chimney 0/1, door side, lit 0..1.
+def shanty w=2.0 d=2.4 h=1.9 chimney=1 lit=1 lean=8 {
+  // runners
+  for sx -1, 1 {
+    box wood (sx*(w*0.5-0.12)) 0.06 0 0.10 0.12 (d+0.5) bevel=0.02
+    box wood (sx*(w*0.5-0.12)) 0.09 (d*0.5+0.27) 0.10 0.10 0.14 rx=-35
+  }
+  for sz -1, 1 { box wood 0 0.15 (sz*d*0.35) w 0.06 0.10 }
+  // body
+  box sh_paint 0 (0.18+h*0.5) 0 w h d bevel=0.01
+  // corner trim
+  for sx -1, 1 { for sz -1, 1 {
+    box trim (sx*w*0.5) (0.18+h*0.5) (sz*d*0.5) 0.07 h 0.07
+  } }
+  // roof (single pitch)
+  box tin 0 (0.18+h+0.10) 0 (w+0.3) 0.05 (d+0.3) rx=lean
+  box snow 0 (0.18+h+0.15) (0-0.05) (w+0.1) 0.07 (d*0.8) rx=lean bevel=0.03
+  // door on +z
+  box trim (0-w*0.18) (0.18+0.80) (d*0.5+0.005) 0.66 1.56 0.03
+  box wood (0-w*0.18) (0.18+0.80) (d*0.5+0.015) 0.58 1.48 0.03
+  ball steel (0-w*0.18+0.22) 1.0 (d*0.5+0.04) 0.025
+  // windows: +z beside door, and +x side
+  if lit > 0.5 {
+    box trim (w*0.27) (0.18+h*0.62) (d*0.5+0.005) 0.46 0.46 0.03
+    box glow (w*0.27) (0.18+h*0.62) (d*0.5+0.015) 0.38 0.38 0.03
+    box trim (w*0.27) (0.18+h*0.62) (d*0.5+0.032) 0.03 0.38 0.01
+    box trim (w*0.5+0.005) (0.18+h*0.62) 0 0.03 0.46 0.60
+    box glow (w*0.5+0.015) (0.18+h*0.62) 0 0.03 0.38 0.52
+    light #ffa040 (w*0.27) (0.18+h*0.5) (d*0.5+1.5) 6.0 0.5 shadow=0
+    light #ffa040 (w*0.5+1.5) (0.18+h*0.5) 0 5.0 0.7 shadow=0
+  } else {
+    box trim (w*0.27) (0.18+h*0.62) (d*0.5+0.005) 0.46 0.46 0.03
+    box black (w*0.27) (0.18+h*0.62) (d*0.5+0.015) 0.38 0.38 0.03
+  }
+  if chimney > 0.5 {
+    cyl tin (w*0.25) (0.18+h+0.45) (0-d*0.2) 0.06 0.9
+    cyl tin (w*0.25) (0.18+h+0.93) (0-d*0.2) 0.11 0.06 0.02
+    ball ember (w*0.25) (0.18+h+0.88) (0-d*0.2) 0.04
+    group smoke bounds=0 {
+      for k 9 {
+        ball smoke (w*0.25+k*k*0.028) (0.18+h+1.02+k*0.17) (0-d*0.2+sin(k*70)*0.05) (0.06+k*0.035) (0.05+k*0.026) (0.06+k*0.035)
+      }
+    }
+  }
+}
+
+def hole {
+  disc water 0 0.004 0 0.13 h=0.006
+  ring snow 0 0.02 0 0.17 0.045
+}
+
+def tipup {
+  place hole
+  box wood 0 0.05 0 0.50 0.02 0.04 ry=45
+  box wood 0 0.05 0 0.50 0.02 0.04 ry=-45
+  rod wood 0 0.05 0 0 0.42 0 0.008
+  rod steel 0 0.42 0 0.20 0.52 0 0.004
+  box flag 0.17 0.50 0 0.10 0.07 0.004 rz=26
+}
+
+def auger {
+  rod steel 0 0.0 0 0 1.0 0 0.012
+  // helicoid flight, four turns, inner edge on the shaft
+  surface steel 96 3 ((0.008+v*0.075)*cos(u*1440)) (0.04+u*0.5-v*0.02) ((0.008+v*0.075)*sin(u*1440)) thickness=0.004
+  cyl steel 0 0.02 0 0.03 0.04 0.004
+  rod steel 0 1.0 0 0.16 1.0 0 0.012
+  rod steel 0.16 1.0 0 0.16 1.16 0 0.012
+  rod steel 0 1.0 0 -0.16 1.12 0 0.012
+  cyl sled_mat 0.16 1.20 0 0.022 0.10
+  cyl sled_mat -0.16 1.16 0 0.022 0.10
+}
+
+def sled {
+  for sx -1, 1 {
+    box steel (sx*0.26) 0.012 0 0.03 0.024 1.30
+    for sz -0.4, 0.4 { box wood (sx*0.26) 0.07 sz 0.03 0.10 0.03 }
+    box wood (sx*0.26) 0.13 0 0.04 0.03 1.20
+  }
+  for k 6 { box sled_mat 0 0.155 (k*0.2-0.5) 0.60 0.02 0.16 }
+  // gear: bucket, crate, rolled tarp, rods
+  cyl trim -0.12 0.31 0.36 0.13 0.29 0.15
+  box wood 0.08 0.30 -0.10 0.36 0.27 0.42 bevel=0.01
+  cyl p_teal 0 0.25 -0.47 0.09 0.5 rz=90
+  rod black -0.22 0.17 -0.5 -0.20 0.50 0.62 0.006
+  rod black -0.18 0.17 -0.5 -0.24 0.44 0.62 0.006
+  catenary wood 0.008 -0.2 0.16 0.6 0.2 0.16 0.6 0.0
+  catenary wood 0.008 -0.2 0.16 0.6 0 0.02 1.5 0.05
+  catenary wood 0.008 0.2 0.16 0.6 0 0.02 1.5 0.05
+}
+
+def snowmobile {
+  // track + tunnel
+  box rubber 0 0.13 -0.45 0.40 0.26 1.30 bevel=0.12
+  box black 0 0.36 -0.45 0.48 0.10 1.35 bevel=0.03
+  // seat
+  box black 0 0.50 -0.55 0.36 0.20 0.90 bevel=0.07
+  box sm_body 0 0.56 -1.06 0.30 0.22 0.16 bevel=0.05
+  // cowl
+  // faceted wedge cowl: hull of a low nose, a wide belly and a dash block
+  hull {
+    box sm_body 0 0.30 1.02 0.34 0.12 0.10
+    box sm_body 0 0.40 0.50 0.60 0.30 0.60
+    box sm_body 0 0.64 0.26 0.40 0.10 0.24
+  }
+  box glassy 0 0.83 0.30 0.44 0.34 0.02 rx=-32
+  box headlamp 0 0.31 1.075 0.22 0.06 0.03
+  // bars
+  rod black 0 0.62 0.20 0 0.94 0.06 0.02
+  rod black -0.32 0.94 0.06 0.32 0.94 0.06 0.016
+  // skis + struts
+  for sx -1, 1 {
+    box steel (sx*0.50) 0.025 0.85 0.13 0.03 1.10 bevel=0.01
+    box steel (sx*0.50) 0.075 1.44 0.13 0.03 0.22 rx=-35
+    rod black (sx*0.22) 0.34 0.80 (sx*0.50) 0.04 0.85 0.02
+    rod black (sx*0.22) 0.30 0.55 (sx*0.50) 0.04 0.70 0.015
+  }
+  light #fff0c0 0 0.5 2.6 6.0 0.9 shadow=0
+}
+
+def pine_tree hh=6 {
+  cyl pine 0 (hh*0.5) 0 (hh*0.22) hh 0.01 n=7
+}
+
+def village {
+  disc ice 0 -0.05 0 62 h=0.1 n=64 bounds=0
+  // shanties
+  group s1 -1.5 0 -1.0 ry=18 { paint sh_paint -> p_red { place shanty w=2.0 d=2.4 h=1.9 } }
+  group s2 3.6 0 -4.2 ry=-28 { paint sh_paint -> p_teal { place shanty w=1.7 d=2.0 h=1.8 lean=-6 } }
+  group s3 -6.8 0 -3.6 ry=40 { paint sh_paint -> p_yellow { place shanty w=2.4 d=3.0 h=2.0 } }
+  group s4 8.5 0 -9.5 ry=-10 { paint sh_paint -> p_green { place shanty w=1.6 d=1.8 h=1.7 chimney=0 } }
+  group s5 -2.0 0 -11 ry=5 { paint sh_paint -> p_orange { place shanty w=2.0 d=2.2 h=1.9 lean=10 } }
+  group s6 -13 0 -12 ry=60 { paint sh_paint -> p_blue { place shanty w=1.8 d=2.6 h=1.8 lit=0 } }
+  group s7 14 0 -17 ry=-40 { paint sh_paint -> p_red { place shanty w=1.8 d=2.0 h=1.8 } }
+  group s8 3 0 -20 ry=20 { paint sh_paint -> p_yellow { place shanty w=1.6 d=2.0 h=1.7 chimney=0 } }
+  group s9 -9 0 -22 ry=-15 { paint sh_paint -> p_teal { place shanty w=2.2 d=2.4 h=1.9 } }
+  // holes with tip-ups
+  group tips {
+    for k 7 {
+      at (1.2+k*1.15+h1(k)*0.6) 0 (2.2+h1(k+9)*2.6-k*0.5) ry=(h1(k+3)*180) { place tipup }
+    }
+  }
+  at 0.6 0 1.5 { place hole }
+  at 0.6 0 1.5 rz=9 rx=-5 { place auger }
+  group sled1 -2.4 0 2.6 ry=-35 { place sled }
+  group sm 5.0 0 0.2 ry=-55 { place snowmobile }
+  // pressure ridge
+  group ridge bounds=0 {
+    for k 26 {
+      at (-16+k*1.25+h1(k)*0.5) (0.12+h1(k+40)*0.15) (-7.5+sin(k*23)*1.2+k*0.12) ry=(h1(k+5)*180) {
+        box ridge_ice 0 0 0 (0.5+h1(k+1)*0.7) (0.10+h1(k+2)*0.10) (0.4+h1(k+7)*0.4) rx=(20+h1(k+11)*45)
+      }
+    }
+  }
+  // drifts
+  group drifts bounds=0 {
+    for k 16 {
+      ball snow (-18+h1(k+20)*36) 0 (-24+h1(k+60)*28) (1.2+h1(k+70)*2.2) (0.10+h1(k+80)*0.22) (0.7+h1(k+90)*1.2)
+    }
+    ball snow -3.0 0 -1.4 1.2 0.22 1.6
+    ball snow 4.9 0 -4.6 1.0 0.2 1.3
+    ball snow -8.5 0 -3.9 1.4 0.25 1.8
+  }
+  // far treeline
+  group trees {
+    for k 90 {
+      at (-58+k*1.3+h1(k)*0.8) 0 (-52+h1(k+31)*5-abs(k-45)*-0.25) { place pine_tree hh=(4.5+h1(k+17)*5) }
+    }
+    ball snow 0 -1 -58 60 3.5 6
+  }
+  // aurora curtain
+  surface aurora 60 8 (-110+u*220) (8+v*30) (-60+sin(u*540)*5+v*-6)
+}
+
+scene close {
+  sky #081028 0.05 0.0
+  sun #5f7fd0 0.12 -0.5 0.45 0.4
+  camera 1.6 1.0 5.6 3.4 0.55 0.6 50
+  place village
+}
+
+scene main {
+  sky #081028 0.05 0.0
+  sun #5f7fd0 0.12 -0.5 0.45 0.4
+  camera 6.5 1.9 9.5 0.5 1.1 -3.0 46
+  place village
+}
+
+scene toon {
+  sky #0a1430 0.12 0.0
+  sun #7f9fe8 0.3 -0.5 0.45 0.4
+  camera 6.5 1.9 9.5 0.5 1.1 -3.0 46
+  place village
+  response toon {
+    bands 4
+    softness 0.05
+    shadow_tint #182050
+    ink_width 1.3
+    ink_color #05060c
+    gi_weight 1.0
+  }
+}

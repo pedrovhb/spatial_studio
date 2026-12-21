@@ -1,0 +1,366 @@
+// R3 "walker": a wind-powered kinetic walking beast striding across a tidal flat at dawn.
+// Twelve legs of pale conduit tubing hang from a six-throw crankshaft; every leg is an
+// eleven-bar planar linkage whose loop closures are solved per frame with circle-circle
+// intersections written as `fn`s, and the body advances by exactly the stance foot's travel.
+// Scenes: flat (default; raster hero and `play`), flat_pt (path-tracer exposure),
+// specimen (beast alone, for `sheet`), locus (hatched onion-skin of one leg and its foot path).
+
+// ---------------------------------------------------------------- linkage numbers (metres)
+const SC  = 0.02            // metres per linkage unit
+const LA  = 38.0 * SC       // fixed pivot offset x
+const LL  = 7.8 * SC        // fixed pivot offset y (below crank)
+const LB  = 41.5 * SC
+const LC  = 39.3 * SC
+const LD  = 40.1 * SC
+const LE  = 55.8 * SC
+const LF  = 39.4 * SC
+const LG  = 36.7 * SC
+const LH  = 65.7 * SC
+const LI  = 49.0 * SC
+const LJ  = 50.0 * SC
+const LK  = 61.9 * SC
+const LM  = 15.0 * SC       // crank radius
+const OMEGA = 60.0          // crank deg/s -> one gait cycle per 6 s
+const NST = 6
+const DZ  = 0.62
+const ZL = (NST - 1) * DZ * 0.5
+const LEGZ = 0.075
+const FAN = 1.75
+const TUBE = 0.021
+
+// ---------------------------------------------------------------- circle-circle intersection
+// Point at distance r1 from A and r2 from B; s=+1/-1 picks the side of the A->B line.
+fn cc_d(ax, ay, bx, by) = max(hypot(bx - ax, by - ay), 0.00001)
+fn cc_a(ax, ay, r1, bx, by, r2) = (r1 * r1 - r2 * r2 + cc_d(ax, ay, bx, by) ** 2) / (2 * cc_d(ax, ay, bx, by))
+fn cc_h(ax, ay, r1, bx, by, r2) = sqrt(max(r1 * r1 - cc_a(ax, ay, r1, bx, by, r2) ** 2, 0))
+fn ccx(ax, ay, r1, bx, by, r2, s) = ax + (cc_a(ax, ay, r1, bx, by, r2) * (bx - ax) - s * cc_h(ax, ay, r1, bx, by, r2) * (by - ay)) / cc_d(ax, ay, bx, by)
+fn ccy(ax, ay, r1, bx, by, r2, s) = ay + (cc_a(ax, ay, r1, bx, by, r2) * (by - ay) + s * cc_h(ax, ay, r1, bx, by, r2) * (bx - ax)) / cc_d(ax, ay, bx, by)
+
+// Whole leg as nested pure functions of crank angle (used for the body's no-slip advance).
+fn crx(th) = LM * cos(th)
+fn cry(th) = LM * sin(th)
+fn p1x(th) = ccx(crx(th), cry(th), LJ, -LA, -LL, LB, -1)
+fn p1y(th) = ccy(crx(th), cry(th), LJ, -LA, -LL, LB, -1)
+fn p2x(th) = ccx(-LA, -LL, LD, p1x(th), p1y(th), LE, 1)
+fn p2y(th) = ccy(-LA, -LL, LD, p1x(th), p1y(th), LE, 1)
+fn p3x(th) = ccx(crx(th), cry(th), LK, -LA, -LL, LC, 1)
+fn p3y(th) = ccy(crx(th), cry(th), LK, -LA, -LL, LC, 1)
+fn p4x(th) = ccx(p2x(th), p2y(th), LF, p3x(th), p3y(th), LG, -1)
+fn p4y(th) = ccy(p2x(th), p2y(th), LF, p3x(th), p3y(th), LG, -1)
+fn footx(th) = ccx(p4x(th), p4y(th), LH, p3x(th), p3y(th), LI, -1)
+fn footy(th) = ccy(p4x(th), p4y(th), LH, p3x(th), p3y(th), LI, -1)
+
+// Gait bookkeeping: u = crank travel in degrees. Every 120 deg a new primary leg takes over.
+fn gait_n(u) = floor((u + 60) / 120)
+fn gait_psi(u) = u - 120 * gait_n(u)
+const STRIDE = footx(60) - footx(-60)
+fn body_x(u) = gait_n(u) * STRIDE + footx(60) - footx(-gait_psi(u))
+fn body_y(u) = -footy(-gait_psi(u))
+
+// ---------------------------------------------------------------- materials
+mat conduit {
+  base painted
+  color = mix(#efe6cf, #d9cba6, fbm(wx * 9, wy * 9, wz * 9))
+  rough = 0.42
+  grime 0.35 color=#8c7a58
+}
+mat conduit_dark extends conduit {
+  color = #b9a77c
+}
+mat ziptie #2a2622 rough=0.5
+mat rubber #3b352e rough=0.85
+mat sailcloth {
+  base cloth
+  let wv = weave(u * 60, v * 60)
+  color = mix(#f4ead6, #e2d3b4, wv * 0.6 + 0.4 * fbm(wx * 2, wy * 2, wz * 2))
+  rough = 0.8
+  sss = 0.5
+}
+mat sail_red extends sailcloth {
+  color = mix(#d9694a, #c2553c, weave(u * 60, v * 60))
+}
+mat wet_sand {
+  let pool = smooth(0.46, 0.38, fbm(wx * 0.16 + 3.1, 0.0, wz * 0.30 + 1.7))
+  let rip = sin((wz * 2.6 + wx * 0.5 + fbm(wx * 0.4, 0.0, wz * 0.4) * 2.4) * 360)
+  let damp = fbm(wx * 0.7, 2.0, wz * 0.7)
+  color = mix(mix(#7a6248, #a08462, damp) * (0.9 + 0.1 * rip), #c9b8c4, pool)
+  rough = mix(mix(0.5, 0.85, damp), 0.03, pool)
+  metal = pool * 0.6
+  bump = rip * (1 - pool) * 0.5 + fbm(wx * 30, 0, wz * 30) * 0.2
+  bump_scale = 0.012
+}
+// Path-tracer variant: no high-frequency bump (it turns the low sun into fireflies).
+mat wet_sand_pt extends wet_sand {
+  color = mix(mix(#4e3c2b, #6f5940, damp) * (0.9 + 0.1 * rip), #c9b8c4, pool)
+  bump = rip * (1 - pool) * 0.5
+  rough = mix(0.8, 0.03, pool)
+}
+mat print_sand #2f241b rough=0.08
+mat dune #cdb69c rough=0.9
+mat bottle #cfe6d8 rough=0.12 trans=0.55 ior=1.4
+mat sky_wall {
+  color = #000000
+  rough = 1.0
+  emit_color = ramp(clamp(wy / 14.0, 0, 1), #ffc58f, #f3a9a6, #b9a6dc, #7f9fd8)
+}
+
+verify {
+  tol_mm = 2.0
+  gap_mm = 8.0
+  ignore_same_parent = 1
+}
+
+// ---------------------------------------------------------------- one leg
+// th = crank angle (deg), sg = +1 primary / -1 mirrored about the crank's vertical plane.
+def leg th=0 sg=1 {
+  let cx = crx(th)
+  let cy = cry(th)
+  let ax = p1x(th)
+  let ay = p1y(th)
+  let bx = p2x(th)
+  let by = p2y(th)
+  let dx = p3x(th)
+  let dy = p3y(th)
+  let ex = p4x(th)
+  let ey = p4y(th)
+  let fx = footx(th)
+  let fy = footy(th)
+  let z1 = 0.034 * sg
+  // crank links
+  rod conduit (sg*cx) cy z1 (sg*ax) ay z1 TUBE
+  rod conduit (sg*cx) cy z1 (sg*dx) dy z1 TUBE
+  // upper triangle b-d-e
+  rod conduit (-sg*LA) (-LL) 0 (sg*ax) ay 0 TUBE
+  rod conduit (-sg*LA) (-LL) 0 (sg*bx) by 0 TUBE
+  rod conduit (sg*ax) ay 0 (sg*bx) by 0 TUBE
+  // lower rocker c, parallel links f/g
+  rod conduit (-sg*LA) (-LL) 0 (sg*dx) dy 0 TUBE
+  rod conduit (sg*bx) by 0 (sg*ex) ey 0 TUBE
+  // foot triangle g-h-i
+  rod conduit_dark (sg*dx) dy 0 (sg*ex) ey 0 TUBE
+  rod conduit_dark (sg*ex) ey 0 (sg*fx) fy 0 TUBE
+  rod conduit_dark (sg*dx) dy 0 (sg*fx) fy 0 TUBE
+  // zip-tie joints
+  ball ziptie (sg*ax) ay 0 0.028
+  ball ziptie (sg*bx) by 0 0.028
+  ball ziptie (sg*dx) dy 0 0.028
+  ball ziptie (sg*ex) ey 0 0.028
+  rod ziptie (sg*ax) ay -0.02 (sg*ax) ay (z1 + 0.02*sg) 0.012
+  rod ziptie (sg*dx) dy -0.02 (sg*dx) dy (z1 + 0.02*sg) 0.012
+  // foot pad
+  ball rubber (sg*fx) (fy + 0.022) 0 0.045 0.022 0.045
+}
+
+// ---------------------------------------------------------------- the beast (body frame: crank axis = z)
+def beast u=0 {
+  let zl = (NST - 1) * DZ * 0.5
+  // crankshaft: one joint carries all six throws
+  joint crank 0 0 0 0 0 1 (-u) {
+    for k NST {
+      let zk = k * DZ - zl
+      let ph = 120 * k
+      rod conduit_dark (crx(ph)) (cry(ph)) (zk - 0.12) (crx(ph)) (cry(ph)) (zk + 0.12) 0.014
+      rod conduit_dark 0 0 (zk - 0.12) (crx(ph)) (cry(ph)) (zk - 0.12) 0.014
+      rod conduit_dark 0 0 (zk + 0.12) (crx(ph)) (cry(ph)) (zk + 0.12) 0.014
+      rod conduit_dark 0 0 (zk + 0.12) 0 0 (zk + DZ - 0.12) 0.014
+    }
+    rod conduit_dark 0 0 (-zl - DZ + 0.12) 0 0 (-zl - 0.12) 0.014
+  }
+  // legs
+  for k NST {
+    let zk = k * DZ - zl
+    at 0 0 (zk - LEGZ) { leg th=(120*k - u) sg=1 }
+    at 0 0 (zk + LEGZ) { leg th=(180 - 120*k + u) sg=-1 }
+  }
+  // frames between stations
+  group chassis {
+  for k (NST + 1) {
+    let zf = (k - 0.5) * DZ - zl
+    rod conduit (-LA) (-LL) zf LA (-LL) zf TUBE
+    rod conduit (-LA) (-LL) zf 0 0.95 zf TUBE
+    rod conduit LA (-LL) zf 0 0.95 zf TUBE
+    rod conduit 0 (-LL) zf 0 0.95 zf TUBE
+    ball ziptie 0 0 zf 0.03
+  }
+  // long rails
+  rod conduit (-LA) (-LL) (-zl - DZ*0.5 - 0.1) (-LA) (-LL) (zl + DZ*0.5 + 0.1) 0.02
+  rod conduit LA (-LL) (-zl - DZ*0.5 - 0.1) LA (-LL) (zl + DZ*0.5 + 0.1) 0.02
+  rod conduit 0 0.95 (-zl - DZ*0.5 - 0.1) 0 0.95 (zl + DZ*0.5 + 0.1) 0.02
+  // ballast bottles slung under the spine
+  for k 12 {
+    at 0 0.80 (k * 0.3 - 1.65) rx=90 { cyl bottle 0.05 0.24 }
+    rod ziptie 0 0.95 (k * 0.3 - 1.65) 0 0.84 (k * 0.3 - 1.65) 0.006
+  }
+  }
+  // masthead anemometer: templates mated port-to-port, spun by a port-anchored joint
+  let mast_p = cyl conduit 0.016 1.7
+  let hub_p  = cyl ziptie 0.035 0.05
+  let arm_p  = box conduit 0.34 0.014 0.014
+  let cup_p  = ball conduit_dark 0.07 0.07 0.035
+  let mast = place mast_p LA (0.85 - LL) (ZL + DZ * 0.5 + 0.1)
+  joint whirl at mast.top axis=(0, 1, 0) angle=(u * 5) {
+    let hub = attach hub_p.bottom to mast.top
+    let arm_r = attach arm_p.left to hub.right
+    let arm_l = attach arm_p.left to hub.left
+    let arm_f = attach arm_p.left to hub.front
+    let arm_b = attach arm_p.left to hub.back
+    let cup_r = attach cup_p.left to arm_r.right
+    let cup_l = attach cup_p.left to arm_l.right
+    let cup_f = attach cup_p.left to arm_f.right
+    let cup_b = attach cup_p.left to arm_b.right
+  }
+  // dorsal crest: a fan of cloth panels between seven ribs, swaying on one joint
+  joint crest 0 0.95 0 0 0 1 (5 * sin(u * 0.9) + 3) local=1 {
+    for i 7 {
+      let a = -48 + 16 * i
+      let zb = (i - 3) * 0.5
+      rod conduit 0 0 zb 0 (FAN * cos(a)) (zb + FAN * sin(a)) 0.017
+      ball ziptie 0 (FAN * cos(a)) (zb + FAN * sin(a)) 0.03
+    }
+    // (`port name = (x,y,z) n=.. t=..` from the docs is not implemented; export a placed knob's port instead)
+    let knob_p = ball ziptie 0.032
+    let knob_f = place knob_p 0 (FAN * cos(48)) (1.5 + FAN * sin(48))
+    let knob_a = place knob_p 0 (FAN * cos(-48)) (-1.5 + FAN * sin(-48))
+    port tip_fore = knob_f.center
+    port tip_aft  = knob_a.center
+    for i 6 {
+      let a0 = -48 + 16 * i
+      let z0 = (i - 3) * 0.5
+      let bil = 0.16 + 0.05 * sin(u * 3.1 + i * 67)
+      if mod(i, 2) < 0.5 {
+        surface sailcloth 10 14 (bil * sin(u * 180) * sin(v * 170)) \
+          ((0.10 + 0.86 * v) * FAN * cos(a0 + 16 * u)) \
+          (z0 + 0.5 * u + (0.10 + 0.86 * v) * FAN * sin(a0 + 16 * u)) thickness=0.004
+      } else {
+        surface sail_red 10 14 (bil * sin(u * 180) * sin(v * 170)) \
+          ((0.10 + 0.86 * v) * FAN * cos(a0 + 16 * u)) \
+          (z0 + 0.5 * u + (0.10 + 0.86 * v) * FAN * sin(a0 + 16 * u)) thickness=0.004
+      }
+    }
+  }
+  // guy lines from the crest tips down to the rail ends follow the swaying joint
+// (span endpoints must be port references; bare 3D points are rejected, so lugs carry the ports)
+  let zend = ZL + DZ * 0.5 + 0.1
+  let lug_p = ball ziptie 0.03
+  let lug_fr = place lug_p LA (-LL) zend
+  let lug_fl = place lug_p (-LA) (-LL) zend
+  let lug_ar = place lug_p LA (-LL) (-zend)
+  let lug_al = place lug_p (-LA) (-LL) (-zend)
+  span catenary ziptie from crest.tip_fore to lug_fr.center r=0.004 sag=0.10
+  span catenary ziptie from crest.tip_fore to lug_fl.center r=0.004 sag=0.10
+  span catenary ziptie from crest.tip_aft to lug_ar.center r=0.004 sag=0.10
+  span catenary ziptie from crest.tip_aft to lug_al.center r=0.004 sag=0.10
+}
+
+// Onion-skin study: one leg instantiated at twelve crank phases about a shared pivot, with the
+// foot locus traced by 120 beads evaluated from the same `fn`s.
+mat ghost #e9dfc6 rough=0.5 trans=0.55
+mat bead #d9694a rough=0.4
+mat bead_stance #2f6f8f rough=0.4
+mat study_floor #cdbfae rough=0.9
+scene locus {
+  response hatch ink_width=1.2 ink_color=#2a2622 hatch_scale=48
+  sky #efe6dc 0.55 0.0
+  sun #fff0dc 2.6 0.35 0.6 0.7
+  camera -0.75 -0.55 5.4 -0.75 -0.62 0 36
+  for a 0..330..30 {
+    at 0 0 (-a * 0.0012) { leg th=a sg=1 }
+  }
+  for a 0..357..3 {
+    if footy(a) < footy(0) + 0.006 {
+      ball bead_stance (footx(a)) (footy(a)) 0.09 0.014
+    } else {
+      ball bead (footx(a)) (footy(a)) 0.09 0.011
+    }
+  }
+  disc ziptie 0 0 -0.5 LM inner_r=(LM - 0.01) h=0.01
+  group floor bounds=0 {
+    box study_floor -0.75 (footy(0) - 0.06) 0 4.5 0.1 1.6 bounds=0
+    box study_floor -0.75 0 -0.9 4.5 4.0 0.1 bounds=0
+  }
+}
+
+// Specimen view for contact sheets: the beast alone (auto-framing would otherwise chase the backdrop).
+rig specimen_rig {
+  subject walker
+  frame camera
+  key  az=40  elev=38 dist=3.0 ev=0.0 color=#fff1dc
+  fill az=-55 elev=20 dist=3.4 ratio=0.35 color=#d4e4ff
+  rim  az=150 elev=30 dist=3.0 ratio=0.6 color=#ffd9b0
+  ambient 0.22
+}
+scene specimen {
+  timeline duration=6 fps=24 loop=1
+  sky #e9e2d8 0.4 0.0
+  rig specimen_rig
+  let u = OMEGA * t
+  group ground bounds=0 {
+    box study_floor 0 -0.05 0 9 0.1 9 bounds=0
+  }
+  group walker {
+    at 0 (body_y(u)) 0 { beast u=u }
+  }
+}
+
+// ---------------------------------------------------------------- the tidal flat (shared by scenes)
+def tide_flat u=0 {
+  group ground bounds=0 {
+    box wet_sand 0 -0.1 0 60 0.2 60 bounds=0
+    // sky cyclorama, open on the sun side so it does not shadow the flat
+    band sky_wall 0 9 0 27 24 start=172 span=288 bounds=0
+    for i 9 {
+      ball dune (-26 + i * 6.5 + 2 * sin(i * 77)) -0.2 (-22 + 2 * cos(i * 50)) (5 + 1.6 * sin(i * 131)) (0.75 + 0.3 * cos(i * 91)) 2.5 bounds=0
+    }
+  }
+  // footprints appear as each foot lands
+  group prints bounds=0 {
+    for q 16 {
+      let n = q - 10
+      if n <= gait_n(u) {
+        let k = mod(n + 30, 3)
+        let px = n * STRIDE + footx(60) - 3 * STRIDE
+        disc print_sand px 0.001 (k * DZ - ZL - LEGZ) 0.095 h=0.002 bounds=0
+        disc print_sand px 0.001 ((k + 3) * DZ - ZL - LEGZ) 0.095 h=0.002 bounds=0
+      }
+      if u >= 120 * (n - 1) {
+        let k = mod(n + 31, 3)
+        let px = n * STRIDE - footx(0) - 3 * STRIDE
+        disc print_sand px 0.001 (k * DZ - ZL + LEGZ) 0.095 h=0.002 bounds=0
+        disc print_sand px 0.001 ((k + 3) * DZ - ZL + LEGZ) 0.095 h=0.002 bounds=0
+      }
+    }
+  }
+  // WORKAROUND: the far clip plane is derived from non-`bounds=0` geometry only, so the
+  // backdrop is clipped ~13 m out unless a counted marker stretches the bounds.
+  group far_marker {
+    ball dune -20 0.05 -20 0.3 0.08 0.3
+  }
+}
+
+// Path-tracer exposure: the same world under a weaker sun and sky fill.
+scene flat_pt {
+  timeline duration=12 fps=24 loop=0
+  sky #f2cdbd 0.02 0.0
+  sun #ffc890 3.6 -0.72 0.30 0.30
+  camera 6.6 0.95 8.4 0.2 1.95 0 42
+  let u = OMEGA * t
+  paint wet_sand -> wet_sand_pt {
+    tide_flat u=u
+  }
+  group walker {
+    at (body_x(u) - 3 * STRIDE) (body_y(u)) 0 { beast u=u }
+  }
+}
+
+// Default scene: raster hero and `play` sequence.
+scene flat {
+  timeline duration=12 fps=24 loop=0
+  sky #f2cdbd 0.26 0.0
+  sun #ffc890 4.0 -0.72 0.30 0.30
+  camera 6.6 0.95 8.4 0.2 1.95 0 42
+  let u = OMEGA * t
+  tide_flat u=u
+  group walker {
+    at (body_x(u) - 3 * STRIDE) (body_y(u)) 0 { beast u=u }
+  }
+}

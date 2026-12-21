@@ -1,0 +1,616 @@
+// Round 3 — "Hot Shop": a glassblower's studio.
+// A brick furnace with a glowing glory hole, the gaffer's bench with a blowpipe carrying a
+// molten gather, a marver, an annealer, racked pipes, a tool bucket — and a table and wall
+// shelves of finished blown glass (latticino goblets, a murrine bowl, a twisted vase,
+// paperweights with internal swirls, a chandelier arm).
+// All glass vessels come from one parametric thin-wall family: `def vessel`.
+// Screens: main (whole shop), glassware (display table, lit only by emissive geometry; the
+// path-trace target, use --bounces 12), glassware_raster (same camera with analytic lights and
+// the subject rig), gather (bench close-up).
+
+verify {
+  tol_mm = 1.5
+  gap_mm = 6.0
+}
+
+const TABLE_Y = 0.80
+const GATHER_X = 0.16     // world x of the gather centre (blowpipe tip)
+
+// ---------------------------------------------------------------- profile helpers
+fn bulge(v, c, w) = exp(0 - ((v - c) / w) * ((v - c) / w))   // NB: `-(x) ** 2` parses as `(-x) ** 2`
+// radius along normalised height v: foot -> belly bulge -> neck -> flared lip
+fn vprof(v, rf, rb, cb, wb, rn, rl) = \
+  mix(rf, rn, smooth(0.0, 0.75, v)) + rb * bulge(v, cb, wb) + (rl - rn) * smooth(0.78, 1.0, v) ** 2
+fn lobe(u, lobes, amp) = 1.0 + amp * cos(u * 360 * lobes)
+
+// ---------------------------------------------------------------- materials: shop
+mat brick {
+  base stone
+  let b = brick(wx * 2.2 + wz * 2.2, wy * 6.5, 0.07)
+  let n = fbm(wx * 9.0, wy * 9.0, wz * 9.0)
+  color = mix(#3a332e, mix(#7d3f2a, #a25a3a, n), b)
+  rough = 0.86
+  bump = n * 0.4 + b * 0.6
+  bump_scale = 0.012
+  grime 0.45 color=#1a1512
+}
+mat firebrick extends brick {
+  let b = brick(wx * 2.2 + wz * 2.2, wy * 6.5, 0.07)
+  let n = fbm(wx * 9.0, wy * 9.0, wz * 9.0)
+  color = mix(#4a4038, mix(#b59a72, #d2b98c, n), b)
+  layer soot {
+    mask clamp(smooth(1.0, 1.75, wy) * fbm(wx * 3.0, wy * 2.0, wz * 3.0) * 1.3, 0.0, 1.0)
+    color = #15110f
+    rough = 0.95
+  }
+}
+mat refractory {
+  base stone
+  color = mix(#8a7f70, #b8ab95, fbm(wx * 20, wy * 20, wz * 20))
+  rough = 0.9
+  layer scorch {
+    mask clamp(fbm(wx * 8, wy * 8, wz * 8) * 1.2, 0.0, 1.0)
+    color = #2a1a12
+    rough = 0.95
+  }
+}
+mat furnace_glow {
+  // radial falloff from the centre of the glory hole (world x=-1.70, y=1.15): yellow core, red rim
+  let d = clamp(hypot(wx + 1.70, wy - 1.15) / 0.185, 0.0, 1.0)
+  let n = fbm(wx * 16.0 + t * 0.4, wy * 16.0, wz * 16.0)
+  color = #1a0603
+  rough = 1.0
+  emit_color = ramp(clamp(d + (n - 0.5) * 0.35, 0.0, 1.0), rgb(1.25, 0.70, 0.10), rgb(1.0, 0.28, 0.0), rgb(0.55, 0.04, 0.0), rgb(0.18, 0.0, 0.0))
+}
+mat concrete {
+  base stone
+  let n = fbm(wx * 1.6, wy * 1.6, wz * 1.6)
+  color = mix(#4c4a47, #6a6762, n)
+  rough = 0.82
+  layer stains {
+    mask clamp((fbm(wx * 0.9 + 4.0, 0.0, wz * 0.9) - 0.45) * 2.0, 0.0, 0.7)
+    color = #2c2a28
+    rough = 0.6
+  }
+}
+mat plaster {
+  base painted
+  color = mix(#57534c, #6b665d, fbm(wx * 2.0, wy * 2.0, wz * 2.0))
+  rough = 0.9
+  grime 0.3 color=#3a342c
+}
+mat steel {
+  base metal
+  color = mix(#4c5058, #6c727c, fbm(wx * 22.0, wy * 22.0, wz * 22.0))
+  rough = 0.34
+  metal = 0.9
+}
+mat steel_worn extends steel {
+  grime 0.4 color=#1c1b1a
+  wear 0.5 color=#a9b0ba
+}
+mat marver_steel {
+  base metal
+  color = #7b828c
+  rough = 0.16
+  metal = 0.95
+}
+mat black_iron {
+  base metal
+  color = #1d1e21
+  rough = 0.55
+  metal = 0.8
+  wear 0.4 color=#6a6f78
+}
+mat pipe_steel {
+  base metal
+  color = mix(#8b9098, #3a2a22, smooth(GATHER_X - 0.55, GATHER_X - 0.05, wx))
+  rough = 0.3
+  metal = 0.9
+}
+mat bench_wood {
+  base wood
+  let g = sin(wx * 60.0 + fbm(wx * 5.0, wy * 5.0, wz * 18.0) * 7.0) * 0.5 + 0.5
+  color = mix(#5a3b22, #86603a, g)
+  rough = 0.6
+  grime 0.3 color=#1e150e
+  wear 0.3 color=#b08a5c
+}
+mat table_wood {
+  base wood
+  let g = sin(wz * 90.0 + fbm(wx * 14.0, wy * 5.0, wz * 5.0) * 6.0) * 0.5 + 0.5
+  color = mix(#9c8566, #b89e7c, g)
+  rough = 0.7
+}
+mat wet_wood {
+  base wood
+  color = mix(#2a1c12, #4a3220, fbm(wx * 30, wy * 8, wz * 30))
+  rough = 0.3
+  coat = 0.5
+}
+mat window_glow {
+  color = #dfeaff
+  rough = 1.0
+  emit_color = rgb(4.0, 4.6, 5.5)
+}
+mat frit_col {
+  color = hsv(fract(floor((wx + 0.86) / 0.12 + 0.5) * 0.37), 0.85, 0.85)
+  rough = 0.35
+  coat = 0.8
+}
+mat lamp_enamel #2f4a3e rough=0.25 coat=0.6
+mat lamp_bulb {
+  color = #fff0d0
+  rough = 1.0
+  emit_color = rgb(8.0, 6.5, 4.0)
+}
+mat water #18303a rough=0.03 trans=0.9 ior=1.33
+mat brass #c99a44 rough=0.28 metal=0.92
+
+// ---------------------------------------------------------------- materials: glass
+// The molten gather: white-yellow at the far tip, orange in the body, dull red at the pipe.
+mat gather_glass {
+  let h = smooth(GATHER_X - 0.11, GATHER_X + 0.13, wx)
+  color = #1a0603
+  rough = 0.25
+  coat = 0.6
+  emit_color = ramp(h, rgb(0.10, 0.0, 0.0), rgb(0.55, 0.03, 0.0), rgb(0.95, 0.20, 0.0), rgb(1.05, 0.50, 0.05))
+}
+mat glass_clear {
+  base glass
+  color = #eef6f4
+  rough = 0.02
+  trans = 0.95
+  ior = 1.5
+}
+mat glass_cobalt extends glass_clear {
+  color = #1436c8
+}
+mat glass_amber extends glass_clear {
+  color = #e88a12
+}
+mat glass_ruby extends glass_clear {
+  color = #c81424
+}
+mat glass_green extends glass_clear {
+  color = #1fa860
+}
+mat glass_violet extends glass_clear {
+  color = #7a2fc0
+}
+// latticino: opaque white canes laid into clear glass, twisted with height
+mat glass_latticino extends glass_clear {
+  let s = smooth(0.55, 0.8, sin(u * 360 * 14 + v * 300) * 0.5 + 0.5)
+  color = mix(#eaf4f2, #ffffff, s)
+  trans = mix(0.95, 0.05, s)
+  rough = mix(0.02, 0.25, s)
+}
+// filigrana in two colours, counter-twisted
+mat glass_filigree extends glass_clear {
+  let s1 = smooth(0.6, 0.85, sin(u * 360 * 9 + v * 420) * 0.5 + 0.5)
+  let s2 = smooth(0.7, 0.9, sin(u * 360 * 9 - v * 420 + 90) * 0.5 + 0.5)
+  color = mix(mix(#eaf4f2, #d81838, s1), #f4f0e0, s2)
+  trans = mix(0.95, 0.12, max(s1, s2))
+}
+// twisted vase: amber-to-teal body with spiral optic ribs
+mat glass_twist extends glass_clear {
+  let s = sin(u * 360 * 8 + v * 540) * 0.5 + 0.5
+  color = mix(mix(#3fc4c8, #f0b040, smooth(0.15, 0.85, v)), #f6f2e4, smooth(0.8, 0.95, s) * 0.8)
+  trans = mix(0.93, 0.35, smooth(0.8, 0.95, s))
+}
+// murrine: fused mosaic of cane slices — cell colour + dark outline + bright core
+mat glass_murrine {
+  base glass
+  let c = voronoi(u * 26.0, v * 9.0, 0.5)
+  let id = voronoi_cell(u * 26.0, v * 9.0, 0.5)
+  let core = smooth(0.22, 0.10, c.dist)
+  let rim = smooth(0.10, 0.03, c.edge)
+  color = mix(mix(hsv(fract(id * 7.31) * 0.55 + 0.52, 0.85, 0.9), #fff4d0, core), #0c0a18, rim)
+  rough = 0.06
+  trans = mix(0.75, 0.1, max(rim, core))
+  ior = 1.5
+}
+mat swirl_a #ff3a6a rough=0.3 emit=0.15
+mat swirl_b #20d0e0 rough=0.3 emit=0.15
+mat swirl_c #ffd020 rough=0.3 emit=0.15
+mat swirl_w #f8f8f0 rough=0.3
+
+// ---------------------------------------------------------------- the vessel family
+// One thin-walled blown form. Defaults give a plain vase; callers bend it into bowls, cups,
+// bottles and lobed/twisted vases. Material is supplied with `paint glass_clear -> X { ... }`.
+def vessel h=0.30 rf=0.035 rb=0.05 cb=0.35 wb=0.22 rn=0.03 rl=0.045 lobes=0 lamp=0.0 twist=0 wall=0.0035 nu=48 nv=30 {
+  surface glass_clear nu nv \
+    (vprof(v, rf, rb, cb, wb, rn, rl) * lobe(u, lobes, lamp * sin(v * 180)) * cos(u * 360 + twist * v)) \
+    (v * h) \
+    (vprof(v, rf, rb, cb, wb, rn, rl) * lobe(u, lobes, lamp * sin(v * 180)) * sin(u * 360 + twist * v)) \
+    thickness=wall
+  // punty-ground base closing the bottom
+  cyl glass_clear 0 0.003 0 (rf + 0.001) 0.006 n=32
+}
+
+// goblet = foot + knopped stem + a vessel cup
+def goblet cup_h=0.11 stem_h=0.10 cup_rb=0.02 cup_rl=0.05 {
+  lathe glass_clear 0,0 0.042,0 0.040,0.004 0.012,0.010 0.006,0.016 0,0.016 n=32
+  lathe glass_clear 0,0.014 0.005,0.014 0.0045,(stem_h * 0.45) 0.012,(stem_h * 0.55) 0.012,(stem_h * 0.62) \
+    0.0045,(stem_h * 0.72) 0.005,(stem_h - 0.006) 0.0095,stem_h 0,stem_h n=24
+  at 0 stem_h 0 {
+    vessel h=cup_h rf=0.008 rb=cup_rb cb=0.45 wb=0.35 rn=0.035 rl=cup_rl wall=0.0025
+  }
+}
+
+// paperweight: solid dome with coloured canes spiralling inside it (nested refraction test)
+def paperweight r=0.045 turns=1.0 {
+  ball glass_clear 0 (r * 0.72) 0 r (r * 0.74) r n=32
+  for k 3 {
+    at 0 0 0 ry=(k * 120) {
+      sweep swirl_a 24 (r * 0.07) \
+        (r * 0.55 * sin(u * 180) * cos(u * 360 * turns)) \
+        (r * 0.08 + u * r * 1.08) \
+        (r * 0.55 * sin(u * 180) * sin(u * 360 * turns)) n=8
+    }
+  }
+  ball swirl_w 0 (r * 0.25) 0 (r * 0.5) (r * 0.08) (r * 0.5) n=20
+}
+
+// ---------------------------------------------------------------- shop furniture
+def furnace {
+  box firebrick 0 0.90 0 1.40 1.80 1.20 bevel=0.01
+  box black_iron 0 1.83 0 1.48 0.06 1.28 bevel=0.01
+  box black_iron 0 0.03 0.02 1.46 0.06 1.26 bevel=0.01
+  // steel strapping
+  for sx -0.66, 0.66 {
+    box black_iron sx 0.90 0.605 0.07 1.74 0.02
+  }
+  // glory hole: refractory collar + incandescent interior
+  at 0 1.15 0.60 rx=90 {
+    band refractory 0 0.04 0 0.27 0.10 thickness=0.09 n=40
+    disc furnace_glow 0 0.002 0 0.185 h=0.004 n=40
+  }
+  // door on a rail, slid half open
+  box black_iron 0 1.50 0.66 1.20 0.03 0.03
+  box black_iron -0.36 1.17 0.685 0.34 0.62 0.02 bevel=0.004
+  box refractory -0.36 1.17 0.672 0.30 0.58 0.012
+  // flue
+  cyl black_iron 0.35 2.25 -0.25 0.11 0.80 n=20
+}
+
+def annealer {
+  box steel_worn 0 0.50 0 1.30 1.00 0.80 bevel=0.012
+  box black_iron 0 0.02 0 1.34 0.04 0.84
+  // lid, hinged at the back, propped ajar
+  // v1 coordinate joint syntax: the v2 `joint at (point)` form ignores the enclosing group translation
+  joint lid 0 1.0 -0.40 1 0 0 (-14 - 4 * sin(t * 60)) {
+    box steel_worn 0 1.03 0.01 1.32 0.06 0.82 bevel=0.01
+    box black_iron 0 1.05 0.43 0.30 0.02 0.03
+  }
+  // controller box + dial
+  box black_iron 0.40 0.62 0.415 0.26 0.20 0.03 bevel=0.004
+  at 0.40 0.64 0.432 rx=90 { disc brass 0 0 0 0.04 h=0.006 n=24 }
+}
+
+def marver {
+  let top_p = box marver_steel 0.80 0.03 0.55 bevel=0.003
+  let top = place top_p 0 0.845 0
+  let frame_p = box black_iron 0.74 0.04 0.49
+  let fr = attach frame_p.top to top.bottom
+  for sx -0.34, 0.34 {
+    for sz -0.22, 0.22 {
+      box black_iron sx 0.395 sz 0.04 0.79 0.04
+    }
+  }
+  box black_iron 0 0.20 0.22 0.70 0.03 0.03
+  box black_iron 0 0.20 -0.22 0.70 0.03 0.03
+}
+
+// Gaffer's bench: seat plank, two arm rails capped with steel, tool shelf at the side.
+def bench {
+  let seat_p = box bench_wood 1.20 0.05 0.36 bevel=0.006
+  let seat_b = place seat_p 0 0.47 -0.30
+  for sx -0.62, 0.62 {
+    box bench_wood sx 0.375 -0.30 0.05 0.75 0.34 bevel=0.004
+    // arm rail running forward from the bench end
+    box bench_wood sx 0.735 0.14 0.05 0.07 1.24 bevel=0.004
+    box steel_worn sx 0.774 0.14 0.036 0.008 1.24
+    box bench_wood sx 0.35 0.70 0.05 0.70 0.07 bevel=0.004
+  }
+  box bench_wood 0 0.18 -0.30 1.19 0.04 0.05
+  // tool shelf on the right arm
+  box bench_wood 0.80 0.70 -0.10 0.30 0.025 0.50 bevel=0.003
+  box bench_wood 0.93 0.34 -0.10 0.04 0.70 0.05
+}
+
+def jacks {
+  // spring tweezers-like jacks: two blades joined by a U spring
+  tube steel_worn 0.004 -0.012,0,0.26 -0.014,0,0.06 0,0,0 0.014,0,0.06 0.012,0,0.26 n=8
+  box black_iron -0.012 0 0.17 0.006 0.012 0.20
+  box black_iron 0.012 0 0.17 0.006 0.012 0.20
+}
+
+def bucket {
+  // staved wooden bucket, iron hoops, water, soaked cherry-wood blocks and tools standing in it
+  lathe bench_wood 0.15,0 0.17,0.30 0.158,0.30 0.14,0.02 0,0.02 0,0 n=28 sharp=60
+  ring black_iron 0 0.07 0 0.156 0.006 n=28
+  ring black_iron 0 0.24 0 0.168 0.006 n=28
+  disc water 0 0.245 0 0.160 h=0.004 n=28
+  // wooden block (ladle-shaped) leaning out
+  at 0.04 0.20 0.02 rz=-22 rx=8 {
+    cyl wet_wood 0 0.19 -0.045 0.012 0.30 n=10
+    sdf wet_wood res=28 { sdiff 0.01 { ball 0 0 0 0.065; ball 0 0.05 0.035 0.055 } }
+  }
+  at -0.06 0.14 -0.03 rz=14 rx=-10 { rod black_iron 0 0 0 0 0.42 0 0.006 }
+  at -0.02 0.14 0.07 rz=6 rx=18 {
+    // diamond shears
+    rod steel_worn 0 0 0 0.012 0.40 0 0.005
+    rod steel_worn 0.012 0 0 0 0.40 0 0.005
+    ring black_iron -0.022 0.40 0 0.022 0.005 n=14
+    ring black_iron 0.034 0.40 0 0.022 0.005 n=14
+  }
+}
+
+def display_table {
+  let top_p = box table_wood 1.60 0.04 0.74 bevel=0.004
+  let top = place top_p 0 (TABLE_Y - 0.02) 0
+  for sx -0.72, 0.72 {
+    for sz -0.30, 0.30 {
+      box black_iron sx ((TABLE_Y - 0.04) / 2) sz 0.035 (TABLE_Y - 0.04) 0.035
+    }
+  }
+  box black_iron 0 0.25 -0.30 1.42 0.025 0.025
+  box black_iron 0 0.25 0.30 1.42 0.025 0.025
+  port top = top.top
+}
+
+// Yoke stand in front of the glory hole: the pipe rests on its rollers while reheating.
+def yoke {
+  let base_p = box black_iron 0.40 0.02 0.30
+  let post_p = cyl black_iron 0.018 1.06 n=12
+  let fork_p = box black_iron 0.22 0.025 0.03
+  let base = place base_p 0 0.01 0
+  let post = attach post_p.bottom to base.top
+  let fork = attach fork_p.bottom to post.top
+  for sx -0.09, 0.09 {
+    box black_iron sx 1.135 0 0.02 0.07 0.03
+    at sx 1.15 0 rx=90 { cyl steel 0 0 0 0.022 0.02 n=16 }
+  }
+}
+
+// Colour shelf: jars of frit and powder, seated on the board.
+def frit_shelf {
+  let board_p = box bench_wood 0.90 0.025 0.16 bevel=0.003
+  let board = place board_p 0 0 0
+  let jar_p = cyl frit_col 0.036 0.10 n=20
+  let lid_p = cyl brass 0.038 0.012 n=20
+  for k 7 {
+    let jar = attach jar_p.bottom to board.top offset=(-0.36 + k * 0.12, 0, 0)
+    let lid = attach lid_p.bottom to jar.top
+  }
+  for sx -0.38, 0.38 {
+    beam black_iron sx -0.012 0.07 sx -0.16 -0.07 0.016
+    box black_iron sx -0.09 -0.07 0.016 0.16 0.016
+  }
+}
+
+// Enamelled shop pendant over the bench.
+def pendant {
+  rod black_iron 0 0.16 0 0 1.4 0 0.004
+  lathe lamp_enamel 0.03,0.16 0.05,0.13 0.16,0.03 0.20,0.0 0.195,0.0 0.155,0.025 0.045,0.12 0.03,0.15 n=32
+  cyl black_iron 0 0.15 0 0.034 0.03 n=16
+  cyl black_iron 0 0.115 0 0.014 0.05 n=12
+  ball lamp_bulb 0 0.06 0 0.035
+}
+
+// ---------------------------------------------------------------- glass arrangements
+def table_glass {
+  // tall twisted vase (lobed + 200 deg twist)
+  at -0.55 0 -0.12 {
+    paint glass_clear -> glass_twist {
+      vessel h=0.46 rf=0.045 rb=0.055 cb=0.32 wb=0.22 rn=0.028 rl=0.06 lobes=6 lamp=0.14 twist=200 nu=72 nv=40
+    }
+  }
+  // latticino goblets
+  at -0.25 0 0.10 { paint glass_clear -> glass_latticino { goblet cup_h=0.12 stem_h=0.11 } }
+  at -0.10 0 -0.14 { paint glass_clear -> glass_filigree { goblet cup_h=0.10 stem_h=0.13 cup_rb=0.028 cup_rl=0.042 } }
+  at 0.03 0 0.12 { paint glass_clear -> glass_latticino { goblet cup_h=0.09 stem_h=0.09 cup_rb=0.012 cup_rl=0.058 } }
+  // murrine bowl
+  at 0.30 0 -0.08 {
+    paint glass_clear -> glass_murrine {
+      vessel h=0.085 rf=0.05 rb=0.0 rn=0.14 rl=0.17 wall=0.005 nu=64 nv=24
+    }
+  }
+  // cobalt bottle and a small ruby bud vase
+  at 0.60 0 -0.16 {
+    paint glass_clear -> glass_cobalt {
+      vessel h=0.30 rf=0.04 rb=0.045 cb=0.28 wb=0.2 rn=0.014 rl=0.024 nv=36
+    }
+  }
+  at 0.52 0 0.14 {
+    paint glass_clear -> glass_ruby {
+      vessel h=0.15 rf=0.025 rb=0.04 cb=0.3 wb=0.2 rn=0.012 rl=0.03
+    }
+  }
+  // a run of small tumblers
+  at -0.02 0 0.27 { paint glass_clear -> glass_amber { vessel h=0.085 rf=0.028 rb=0.004 rn=0.034 rl=0.036 wall=0.003 nv=16 } }
+  at 0.09 0 0.29 { paint glass_clear -> glass_green { vessel h=0.085 rf=0.028 rb=0.004 rn=0.034 rl=0.036 wall=0.003 nv=16 } }
+  at -0.13 0 0.29 { paint glass_clear -> glass_violet { vessel h=0.085 rf=0.028 rb=0.004 rn=0.034 rl=0.036 wall=0.003 nv=16 } }
+  // paperweights along the front edge
+  at -0.48 0 0.24 { paperweight r=0.048 turns=1.2 }
+  at 0.26 0 0.25 { paint swirl_a -> swirl_b { paperweight r=0.042 turns=0.8 } }
+  at 0.68 0 0.24 { paint swirl_a -> swirl_c { paperweight r=0.036 turns=1.6 } }
+}
+
+def wall_shelves {
+  for sy 1.15, 1.58 {
+    box bench_wood 0 sy 0 1.50 0.03 0.24 bevel=0.003
+    for sx -0.6, 0.6 {
+      box black_iron sx (sy - 0.10) -0.10 0.02 0.18 0.02
+      beam black_iron sx (sy - 0.19) -0.11 sx (sy - 0.02) 0.09 0.015
+    }
+  }
+  // lower shelf
+  at -0.52 1.165 0.0 { paint glass_clear -> glass_amber { vessel h=0.24 rb=0.06 cb=0.4 rn=0.035 rl=0.05 } }
+  at -0.22 1.165 0.0 { paint glass_clear -> glass_green { vessel h=0.17 rf=0.04 rb=0.05 cb=0.5 wb=0.3 rn=0.05 rl=0.062 lobes=8 lamp=0.08 } }
+  at 0.08 1.165 0.0 { paint glass_clear -> glass_violet { vessel h=0.28 rf=0.03 rb=0.07 cb=0.25 wb=0.16 rn=0.012 rl=0.02 nv=36 } }
+  at 0.36 1.165 0.0 { paint glass_clear -> glass_ruby { goblet cup_h=0.10 stem_h=0.09 } }
+  at 0.58 1.165 0.0 { paint glass_clear -> glass_cobalt { goblet cup_h=0.10 stem_h=0.09 } }
+  // upper shelf
+  at -0.50 1.595 0.0 { paint glass_clear -> glass_cobalt { vessel h=0.11 rf=0.04 rb=0.0 rn=0.09 rl=0.11 wall=0.004 } }
+  at -0.18 1.595 0.0 { vessel h=0.22 rf=0.03 rb=0.05 cb=0.35 rn=0.02 rl=0.035 }
+  at 0.12 1.595 0.0 { paint glass_clear -> glass_amber { vessel h=0.19 rf=0.035 rb=0.04 cb=0.6 wb=0.25 rn=0.03 rl=0.04 lobes=5 lamp=0.16 twist=140 nu=60 } }
+  at 0.45 1.595 0.0 { paint glass_clear -> glass_green { vessel h=0.26 rf=0.032 rb=0.04 cb=0.3 rn=0.016 rl=0.045 } }
+}
+
+// Chandelier arm: an S-curved hollow-looking clear arm, drip pan and candle cup, on a brass wall plate
+def chandelier_arm {
+  disc brass 0 0 0 0.05 h=0.012 n=28
+  cyl brass 0 0.03 0 0.018 0.05 n=16
+  tube glass_clear 0.011 0,0.05,0 0,0.13,0.01:0.010 0.05,0.22,0.0:0.009 0.14,0.20,0.0:0.009 0.20,0.10,0.0:0.010 \
+    0.28,0.08,0.0:0.010 0.33,0.16,0.0:0.011 n=12
+  // optic twist rings on the arm
+  ring glass_amber 0.0 0.10 0.005 0.014 0.004 n=16
+  at 0.33 0.165 0 {
+    paint glass_clear -> glass_amber {
+      vessel h=0.02 rf=0.012 rb=0.0 rn=0.05 rl=0.062 wall=0.003 nv=12
+    }
+    at 0 0.006 0 { vessel h=0.05 rf=0.012 rb=0.006 cb=0.5 wb=0.4 rn=0.018 rl=0.024 wall=0.003 nv=14 }
+  }
+}
+
+// ---------------------------------------------------------------- lighting rig for the glass
+rig glass_rig {
+  subject glassware
+  frame world
+  auto_clear 1 margin=0.08
+  key az=-55 elev=52 dist=3.0 ev=-1.0 color=#fff2dc
+  fill az=60 elev=20 dist=3.2 ratio=0.25 color=#cfe0ff
+  rim az=150 elev=35 dist=2.6 ratio=0.5 color=#ffd9a8
+  ambient 0.05
+}
+
+def hot_shop {
+  // ---- shell
+  box concrete 0 -0.05 0 7.0 0.10 6.0 bounds=0
+  box brick 0 2.3 -2.35 7.0 4.6 0.30 bounds=0
+  box plaster 2.55 2.3 0 0.30 4.6 6.0 bounds=0
+  box plaster -3.45 2.3 0 0.30 4.6 6.0 bounds=0
+
+  group furnace_g -1.70 0 -1.60 {
+    let f = place furnace 0 0 0
+  }
+  group annealer_g 0.75 0 -1.78 { annealer }
+  group marver_g -2.40 0 0.75 ry=90 { marver }
+
+  // ---- pipes racked against the back wall between furnace and annealer
+  group pipe_rack -0.45 0 -2.14 {
+    box black_iron 0 1.30 0.005 0.70 0.04 0.14
+    box black_iron 0 0.06 0.20 0.70 0.12 0.12
+    for k 5 {
+      rod pipe_steel (-0.26 + k * 0.13) 0.12 0.20 (-0.26 + k * 0.13) 1.62 0.045 0.008 0.006
+      rod steel (-0.26 + k * 0.13) 1.62 0.045 (-0.26 + k * 0.13) 1.74 0.035 0.011
+    }
+  }
+
+  // ---- gaffer's bench with the blowpipe rolling on the rails
+  group bench_g -0.80 0 0.0 {
+    let b = place bench 0 0 0
+    // the pipe rolls back and forth along the rails' top as the gaffer turns it
+    joint roll 0 0.787 0.35 1 0 0 (140 * sin(t * 60)) {
+      rod pipe_steel -0.95 0.787 0.35 0.84 0.787 0.35 0.009
+      rod steel -1.10 0.787 0.35 -0.95 0.787 0.35 0.012 0.007
+      // gather: asymmetrical half-formed bubble with a neck at the pipe
+      sdf gather_glass res=40 {
+        smin 0.03 {
+          ball 0.96 0.787 0.35 0.075
+          ball 1.03 0.780 0.35 0.060
+          capsule 0.84 0.787 0.35 0.92 0.787 0.35 0.022
+        }
+      }
+    }
+    // jacks and a paddle lying on the tool shelf
+    at 0.71 0.7187 -0.30 { jacks }
+    at 0.86 0.7125 -0.10 ry=-8 {
+      box wet_wood 0 0.006 0 0.09 0.012 0.22 bevel=0.002
+      box wet_wood 0 0.006 0.18 0.03 0.012 0.14 bevel=0.002
+    }
+  }
+  group bucket_g 0.42 0 0.72 { bucket }
+  // skylight over the display table: emissive pane in an iron frame hung from chains
+  group skylight_g 1.25 3.30 1.10 {
+    box window_glow 0 0 0 1.70 0.01 1.20
+    box black_iron 0 0.02 0 1.80 0.03 1.30
+    for sx -0.8, 0.8 { rod black_iron sx 0.03 0 sx 0.40 0 0.006 }
+  }
+  // ceiling joists, wall to wall: the pendant and the skylight hang from these
+  group joists {
+    for jz -1.2, 0.20, 1.10, 2.2 {
+      box bench_wood -0.45 3.80 jz 5.70 0.20 0.12
+    }
+  }
+  group yoke_g -1.70 0 -0.55 { yoke }
+  group frit_g -0.45 1.95 -2.12 { frit_shelf }
+  group pendant_g -0.70 2.30 0.20 { pendant }
+
+  // ---- display table and glass
+  group table_g 1.30 0 1.15 ry=-12 {
+    let tb = place display_table 0 0 0
+    group glassware 0 TABLE_Y 0 { table_glass }
+  }
+  group shelves_g 2.28 0 -0.95 ry=-90 { wall_shelves }
+  group chandelier_g 2.394 2.05 0.02 rz=90 { chandelier_arm }
+  // north-light window in the right wall, behind the display table: a frosted emissive pane
+  group window_g 2.397 1.62 1.25 {
+    box window_glow 0 0 0 0.006 1.30 1.50
+    box black_iron -0.004 0 0 0.02 1.36 0.04
+    box black_iron -0.004 0 -0.76 0.03 1.40 0.05
+    box black_iron -0.004 0 0.76 0.03 1.40 0.05
+    box black_iron -0.004 0.22 0 0.02 0.03 1.50
+    box black_iron -0.004 0.67 0 0.03 0.05 1.56
+    box black_iron -0.004 -0.67 0 0.03 0.05 1.56
+    box bench_wood -0.05 -0.71 0 0.12 0.03 1.60
+  }
+}
+
+scene main {
+  sky #0e131c 0.05 0.0
+  sun #cfdcff 0.25 -0.45 0.80 0.55
+  // furnace throw, the gather's own glow, pendant, window daylight stand-in
+  light #ff7a22 -1.70 1.20 -0.10 5.5 4.0
+  light #ff9a3a 0.16 0.80 0.55 1.6 1.2
+  light #ffe6c0 -0.70 2.28 0.20 4.0 3.0
+  light #dfeaff 2.05 1.65 1.25 5.0 2.0
+  light #dfeaff 1.25 3.10 1.10 5.0 1.6
+  camera -1.25 1.75 4.30 0.05 1.05 -0.45 46
+  timeline duration=6 fps=24 loop=1
+  hot_shop
+}
+
+// Path-trace target: lit only by emissive geometry (window, furnace, bulb, gather) + dim sky,
+// so light that reaches the table has actually passed through the glass.
+scene glassware {
+  sky #0e131c 0.05 0.0
+  sun #000000 0.0 0 1 0        // a scene without `sun` gets a default one; switch it off
+  camera 0.40 1.30 2.70 1.28 0.94 1.05 36
+  hot_shop
+}
+
+// Same camera with analytic stand-in lights and the subject rig, for the rasterizer.
+scene glassware_raster {
+  sky #0e131c 0.05 0.0
+  light #ff7a22 -1.70 1.20 -0.10 5.5 4.0
+  light #dfeaff 2.05 1.65 1.25 5.0 2.0
+  light #dfeaff 1.25 3.10 1.10 5.0 1.6
+  rig glass_rig
+  camera 0.40 1.30 2.70 1.28 0.94 1.05 36
+  hot_shop
+}
+
+// Close-up of the bench: blowpipe, gather, tools.
+scene gather {
+  sky #0e131c 0.05 0.0
+  light #ff7a22 -1.70 1.20 -0.10 5.5 4.0
+  light #ff9a3a 0.16 0.80 0.55 1.6 1.2
+  light #ffe6c0 -0.70 2.28 0.20 4.0 3.0
+  light #dfeaff 2.05 1.65 1.25 5.0 2.0
+  light #dfeaff 1.25 3.10 1.10 5.0 1.6
+  camera 0.75 1.15 1.45 0.05 0.78 0.30 40
+  hot_shop
+}

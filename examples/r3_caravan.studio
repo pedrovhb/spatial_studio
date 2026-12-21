@@ -1,0 +1,677 @@
+// r3_caravan — "Salt Caravan at Dusk"
+// A salt caravan arriving at a mudbrick caravanserai at dusk, authored as a stylized
+// illustration and used as an NPR stress test: the same world (`def World`) is shown in
+// every `response` mode (one `scene` per mode) plus the plain lit look.
+//
+//   hero        tuned toon look (palette, ink weights and light chosen for this mode)
+//   lit         plain PBR, same light as the comparison set
+//   toon / cel / hatch / stipple / posterize / ink / outlines   comparison set
+//
+// Subject list: walled courtyard building with pointed-arch gate, corner towers, projecting
+// timber beams, well with pulley, palms, stacked salt slabs and bundles, a line of laden
+// camels (one parametric posable `def camel`) with robed handlers, layered dunes, stars, moon.
+
+verify {
+  tol_mm = 2.0
+  gap_mm = 8.0
+  ignore_same_parent = 1
+}
+
+// ---------------------------------------------------------------- palette
+// In the stylized modes albedo passes through unquantized, so the palette IS the materials.
+const MUD_LIT   = #d98248
+const MUD_DARK  = #b05f36
+const SAND_NEAR = #dc9a58
+const SAND_MID  = #c9838a
+const SAND_FAR  = #9a6f96
+const SAND_HAZE = #7a6399
+const SKY_HOR   = #ffb169
+const SKY_MID   = #d9607a
+const SKY_TOP   = #1d1c4a
+const INDIGO    = #27306e
+const SALT      = #f3ece0
+
+fn dune(x, z) = smooth(24, 60, hypot(x, z + 4)) * (1 - smooth(78, 106, max(abs(x), abs(z)))) * ( \
+    5.5 * pow(1 - abs(sin(x * 3.1 + z * 1.3 + 30 * sin(z * 2.2))), 1.6) \
+  + 1.2 * sin(x * 9 + 40) * sin(z * 7 + 10) + 1.0)
+
+mat mud {
+  base matte
+  let n = fbm(wx * 0.9, wy * 2.4, wz * 0.9)
+  color = mix(MUD_DARK, MUD_LIT, smooth(0.25, 0.7, n))
+  rough = 0.95
+  dust 0.35 color=#e8b47c
+}
+mat mud_trim #e3a56c rough=0.95
+mat sand {
+  base matte
+  let rip = sin(wx * 300 + wz * 140 + 60 * fbm(wx * 0.4, 0, wz * 0.4)) * 0.5 + 0.5
+  color = mix(SAND_NEAR, #cf9058, rip * 0.35)
+  rough = 1.0
+}
+mat sand_mid  #c9838a rough=1.0
+// distant ridges are flat unlit shapes (aerial perspective painted by hand, identical in every mode)
+mat ridge_1 {
+  color = #000000
+  metal = 1.0
+  emit_color = #b8707c
+}
+mat ridge_2 {
+  color = #000000
+  metal = 1.0
+  emit_color = #8d5f8e
+}
+mat ridge_3 {
+  color = #000000
+  metal = 1.0
+  emit_color = #6f5693
+}
+mat sand_haze #7a6399 rough=1.0
+mat timber #4a2e20 rough=0.8
+mat dark_in {
+  color = #1a0f0c
+  rough = 1.0
+  emit_color = #ff8a30 * 0.22
+}
+mat glow {
+  color = #ffb050
+  emit_color = #ffb858 * 3.0
+}
+mat camel_fur #8f5530 rough=0.95
+mat camel_dark #4e2e20 rough=0.95
+mat blanket_red {
+  base cloth
+  color = mix(#b8322a, #f0c05a, step(0.78, fract(wy * 6.0)))
+  rough = 0.9
+}
+mat blanket_blue {
+  base cloth
+  color = mix(#2b4a9a, #f0e2c0, step(0.78, fract(wy * 6.0)))
+  rough = 0.9
+}
+mat pad #6e3d2a rough=0.9
+mat salt {
+  base stone
+  color = mix(#f3ece0, #d9cdbd, fbm(wx * 5, wy * 5, wz * 5))
+  rough = 0.7
+}
+mat sack #b89766 rough=0.95
+mat rope #5a4028 rough=0.9
+mat robe_indigo #27306e rough=0.9
+mat robe_white #efe6d6 rough=0.9
+mat robe_ochre #c9792e rough=0.9
+mat skin #7a4a30 rough=0.7
+mat stone_well #a89684 rough=0.9
+mat palm_trunk #6a4a34 rough=0.9
+mat palm_leaf #3f6a3c rough=0.8
+mat water #2c5a78 rough=0.15
+mat tuft_m #8a7a3a rough=0.9
+
+mat sky_grad {
+  // black + metal=1 removes both diffuse and the dielectric specular, i.e. a poor man's "unlit"
+  color = #000000
+  rough = 1.0
+  metal = 1.0
+  let h = clamp(wy / 155.0, 0.0, 1.0)
+  let vc = voronoi(wx * 0.11, wy * 0.11, wz * 0.11)
+  let twinkle = step(0.82, fract(vc.cell * 7.31)) * smooth(0.16, 0.5, h)
+  let star_on = twinkle * (1 - smooth(0.07, 0.13, vc.dist))
+  emit_color = ramp(pow(h, 0.62), SKY_HOR, SKY_MID, #6a3f86, SKY_TOP, #0d0e2c) + #fff4d8 * (3.0 * star_on)
+}
+mat star {
+  color = #000000
+  metal = 1.0
+  emit_color = #fff4d8 * 2.4
+}
+tex moon_t 128 {
+  clear #000000
+  circle #ffffff 0.5 0.5 0.44
+  circle #000000 0.64 0.44 0.42
+}
+mat moon_m {
+  color = #000000
+  metal = 1.0
+  emit_color = #fff2c8 * 3.0
+  alpha = sample(moon_t, u, v).r
+  alpha_cut = 0.5
+}
+
+// ---------------------------------------------------------------- camel
+// Posable dromedary, facing +X, feet on y=0.
+//   phase  walk cycle angle in degrees (pacing gait: same-side legs swing together)
+//   kneel  1 = couched on the ground with folded legs
+//   neck   neck pitch in degrees (+ raised, - lowered to drink/graze)
+//   load   0 bare saddle, 1 salt slabs, 2 sacks and bedroll
+def camel phase=0 kneel=0 neck=0 load=1 {
+  let H = 1.30
+  let by = choose(kneel > 0.5, -0.80, 0.025 * cos(phase * 2))
+  let sw = 0.34 * sin(phase)
+  let lf = 0.11 * max(0, cos(phase))
+  let lf2 = 0.11 * max(0, -cos(phase))
+
+  if kneel < 0.5 {
+    // Four legs, each solved with 2-bone IK in its own XY plane (hip at the local origin).
+    // Inlined rather than a `def camel_leg` so the legs stay verify-siblings of the torso.
+    //   kd +1 = knee forward (front legs), -1 = hock backward (hind legs)
+    for li 4 {
+      let front = choose(li < 2, 1, 0)
+      let side = choose(mod(li, 2) < 0.5, 1, -1)
+      let kd = choose(front > 0.5, 1, -1)
+      let dx = side * sw * choose(front > 0.5, 1.0, 0.9)
+      let lift = choose(side > 0, lf, lf2)
+      let Hh = H + by
+      let l1 = 0.70
+      let l2 = 0.68
+      let fy = -Hh + lift
+      let d = min(hypot(dx, fy), l1 + l2 - 0.004)
+      let th = atan2(dx, -fy)
+      let al = acos(clamp((l1 * l1 + d * d - l2 * l2) / (2 * l1 * d), -1, 1))
+      let kx = l1 * sin(th + kd * al)
+      let ky = -l1 * cos(th + kd * al)
+      at (choose(front > 0.5, 0.56, -0.60)) Hh (side * 0.19) {
+        rod camel_fur 0 0.05 0 kx ky 0 0.13 0.07
+        ball camel_fur kx ky 0 0.082
+        rod camel_fur kx ky 0 dx (fy + 0.07) 0 0.066 0.05
+        ball camel_dark (dx + 0.03) (fy + 0.04) 0 0.115 0.04 0.095
+      }
+    }
+  } else {
+    mirror z {
+      // folded foreleg: forearm forward to the knee on the ground, cannon tucked back
+      rod camel_fur 0.56 0.50 0.20 0.98 0.10 0.22 0.12 0.075
+      ball camel_fur 0.98 0.10 0.22 0.095
+      rod camel_fur 0.98 0.09 0.22 0.42 0.06 0.24 0.062 0.05
+      // folded hind leg
+      rod camel_fur -0.60 0.50 0.20 -0.22 0.12 0.26 0.13 0.08
+      rod camel_fur -0.22 0.11 0.26 -0.88 0.07 0.27 0.07 0.05
+      ball camel_dark -0.92 0.045 0.27 0.11 0.045 0.09
+    }
+  }
+
+  at 0 by 0 {
+    // torso, chest, rump, hump
+    // One smooth-union SDF skin for torso, hump, neck and head, so the ink pass sees a single
+    // object (separate ellipsoids each got their own outline). Neck points are rotated by hand
+    // because transforms are not available inside `sdf`.
+    let cn = cos(neck)
+    let sn = sin(neck)
+    let hd = 0.25 * neck - 8
+    let n1x = 0.78 + 0.26 * cn + 0.10 * sn
+    let n1y = 1.50 + 0.26 * sn - 0.10 * cn
+    let n2x = 0.78 + 0.50 * cn - 0.16 * sn
+    let n2y = 1.50 + 0.50 * sn + 0.16 * cn
+    let n3x = 0.78 + 0.58 * cn - 0.62 * sn
+    let n3y = 1.50 + 0.58 * sn + 0.62 * cn
+    let n4x = 0.78 + 0.64 * cn - 1.00 * sn
+    let n4y = 1.50 + 0.64 * sn + 1.00 * cn
+    sdf camel_fur res=40 {
+      smin 0.10 {
+        capsule -0.52 1.50 0 0.50 1.48 0 0.36
+        ball -0.04 1.86 0 0.30
+        ball 0.62 1.40 0 0.30
+        capsule 0.70 1.48 0 n1x n1y 0 0.19
+        capsule n1x n1y 0 n2x n2y 0 0.15
+        capsule n2x n2y 0 n3x n3y 0 0.115
+        capsule n3x n3y 0 n4x n4y 0 0.10
+        capsule n4x n4y 0 (n4x + 0.20 * cos(hd)) (n4y + 0.20 * sin(hd)) 0 0.115
+        capsule (n4x + 0.20 * cos(hd)) (n4y + 0.20 * sin(hd)) 0 (n4x + 0.40 * cos(hd)) (n4y + 0.40 * sin(hd) - 0.02) 0 0.08
+      }
+    }
+    tube camel_dark 0.03 -0.80,1.62,0:0.05 -1.06,1.40,0:0.028 -1.09,1.02,0:0.022 -1.07,0.90,0:0.045 n=8
+    let tail_p = ball camel_dark 0.02
+    let tail_mk = place tail_p -0.84 1.58 0
+    port tail = tail_mk.center
+
+    // neck + head, pitched about the base of the neck
+    at 0.78 1.50 0 rz=neck {
+      at 0.64 1.00 0 rz=(-neck * 0.75 - 8) {
+        ball camel_dark 0.46 -0.03 0 0.04 0.045 0.055
+        mirror z {
+          ball camel_dark -0.03 0.13 0.085 0.045 0.065 0.028
+          ball camel_dark 0.16 0.06 0.095 0.026
+        }
+        // halter
+        ring rope 0.27 -0.03 0 0.092 0.012 rz=90
+        let muz_p = ball rope 0.022
+        let muz_mk = place muz_p 0.27 -0.135 0
+        port muzzle = muz_mk.center
+      }
+    }
+
+    // saddle blanket + pack pad around the hump
+    ball blanket_red 0 1.56 0 0.56 0.37 0.375
+    ball pad -0.04 1.90 0 0.50 0.27 0.29
+    ring rope 0.10 1.52 0 0.385 0.016 rz=90
+    ring rope -0.25 1.52 0 0.385 0.016 rz=90
+
+    if load == 1 {
+      // salt slabs slung either side, lashed over the hump
+      mirror z {
+        at -0.04 1.60 0.47 rx=-14 {
+          box salt 0 0 0 1.05 0.56 0.075 bevel=0.012
+          box salt 0.03 -0.02 0.085 0.98 0.52 0.07 bevel=0.012
+          box rope 0.25 0 0.045 0.03 0.60 0.18
+          box rope -0.28 0 0.045 0.03 0.60 0.18
+        }
+        rod rope 0.21 1.86 0.40 0.21 2.19 0 0.014
+        rod rope -0.32 1.86 0.40 -0.32 2.19 0 0.014
+      }
+    }
+    if load == 2 {
+      mirror z {
+        ball sack -0.02 1.55 0.50 0.46 0.33 0.20
+        ball sack 0.10 1.30 0.47 0.30 0.20 0.16
+        rod rope 0.10 1.80 0.42 0.10 2.20 0 0.014
+      }
+      rod blanket_blue -0.04 2.27 -0.42 -0.04 2.27 0.42 0.13
+      rod rope -0.04 2.27 -0.20 -0.04 2.27 -0.18 0.14
+      rod rope -0.04 2.27 0.18 -0.04 2.27 0.20 0.14
+    }
+  }
+}
+
+// ---------------------------------------------------------------- people
+// Robed, veiled handler facing +X. arm = forward reach of the leading hand (degrees).
+def handler arm=40 staff=1 {
+  lathe robe_indigo 0.30,0 0.27,0.45 0.21,1.10 0.23,1.36 0.11,1.47 0.0,1.49 n=14
+  ball robe_indigo 0 1.36 0 0.15 0.10 0.27
+  ring robe_white 0 1.02 0 0.215 0.028
+  rod robe_white 0.12 1.02 0.17 0.16 0.62 0.19 0.03 0.045
+  mirror z {
+    ball skin 0.10 0.035 0.10 0.11 0.035 0.055
+  }
+  rod robe_white -0.08 1.70 0 -0.17 1.28 0.03 0.05 0.03
+  ball skin 0 1.60 0 0.105
+  ball robe_white 0 1.66 0 0.15 0.11 0.15
+  ball robe_white 0.015 1.545 0 0.115 0.07 0.115
+  // leading arm
+  let hx = 0.20 + 0.52 * sin(arm)
+  let hy = 1.36 - 0.52 * cos(arm)
+  rod robe_indigo 0.05 1.36 0.20 hx hy 0.24 0.085 0.10
+  ball skin hx hy 0.24 0.05
+  let hand_p = ball skin 0.03
+  let hand_mk = place hand_p hx hy 0.24
+  port hand = hand_mk.center
+  // trailing arm
+  rod robe_indigo 0.0 1.36 -0.21 -0.10 0.88 -0.27 0.085 0.10
+  ball skin -0.11 0.84 -0.27 0.05
+  if staff > 0.5 {
+    rod timber -0.02 0.0 -0.32 -0.16 1.95 -0.30 0.02
+  }
+}
+
+// ---------------------------------------------------------------- props
+def palm h=6 lean=0.8 seed=1 {
+  tube palm_trunk 0.2 0,0,0:0.26 (lean * 0.2),(h * 0.35),0:0.19 (lean * 0.65),(h * 0.72),0:0.16 lean,h,0:0.15 n=10
+  at lean h 0 {
+    ball palm_trunk 0 0 0 0.26
+    radial 11 {
+      at 0 0 0 rz=(18 + 14 * sin(i * 97 + seed * 40)) {
+        tube palm_leaf 0.05 0,0,0:0.05 0.9,0.30,0:0.13 1.8,0.12,0:0.12 2.6,-0.55,0:0.06 3.0,-1.15,0:0.015 aspect=0.22 n=6
+      }
+    }
+    radial 7 start=25 {
+      at 0 0.05 0 rz=52 {
+        tube palm_leaf 0.05 0,0,0:0.05 0.8,0.20,0:0.12 1.6,0.0,0:0.10 2.3,-0.5,0:0.02 aspect=0.22 n=6
+      }
+    }
+    for k 3 {
+      ball robe_ochre (0.22 * cos(k * 120)) -0.38 (0.22 * sin(k * 120)) 0.13 0.2 0.13
+    }
+  }
+}
+
+def well {
+  let ring_p = band stone_well 1.0 0.75 thickness=0.22 n=20
+  let post_p = box timber 0.14 1.9 0.14
+  let wring = place ring_p 0 0.375 0
+  disc water 0 0.42 0 0.90
+  let pl = attach post_p.bottom to wring.top offset=(-0.89, 0, 0)
+  let pr = attach post_p.bottom to wring.top offset=(0.89, 0, 0)
+  let beam = span beam timber from pl.top to pr.top w=0.14 h=0.14
+  // pulley wheel under the beam, rope down to a bucket and off to the side
+  cyl timber 0 2.38 0 0.20 0.07 rx=90 n=16
+  rod rope 0 2.62 0 0 2.42 0 0.012
+  rod rope 0.0 2.38 0.20 0.0 1.0 0.89 0.014
+  cyl timber 0 0.88 0.89 0.15 0.26 0.18 n=12
+  rod rope 0.0 2.38 -0.20 0.45 0.0 -1.9 0.014
+  // trough
+  box stone_well 0 0.22 2.1 2.4 0.44 0.8 bevel=0.04
+  box water 0 0.445 2.1 2.1 0.02 0.52
+}
+
+def salt_stack n=4 {
+  for k n {
+    box salt (0.04 * sin(k * 130)) (0.0425 + k * 0.085) (0.03 * cos(k * 70)) 1.05 0.085 0.56 bevel=0.012 ry=(6 * sin(k * 200))
+  }
+}
+
+def sack_pile {
+  ball sack 0 0.24 0 0.46 0.24 0.30
+  ball sack 0.78 0.22 0.10 0.42 0.22 0.30
+  ball sack 0.40 0.60 0.05 0.44 0.22 0.28
+  ball sack 0.30 0.22 0.62 0.40 0.22 0.28
+}
+
+// ---------------------------------------------------------------- caravanserai
+// Local frame: gate centre on the front wall at the origin, building extends to -Z.
+def caravanserai {
+  let W = 10.5
+  let Dp = 15.0
+  let Hw = 5.4
+  // front wall with pointed-arch gateway (one concave extrusion)
+  at 0 0 -0.45 {
+    extrude mud 0.9 (-W),0 -1.45,0 -1.45,2.5 -1.15,3.3 -0.6,3.95 0,4.35 0.6,3.95 1.15,3.3 1.45,2.5 1.45,0 W,0 W,Hw (-W),Hw
+  }
+  // side and rear walls
+  box mud (-W + 0.45) (Hw * 0.5) (-Dp * 0.5) 0.9 Hw Dp
+  box mud (W - 0.45) (Hw * 0.5) (-Dp * 0.5) 0.9 Hw Dp
+  box mud 0 (Hw * 0.5) (-Dp + 0.45) (2 * W) Hw 0.9
+  // gate portal: raised frontispiece with buttresses and pinnacles
+  mirror x {
+    box mud_trim 2.15 3.4 0.22 0.95 6.8 0.75 bevel=0.05
+    at 2.15 6.8 0.22 { cyl mud_trim 0 (1.5 * 0.5) 0 0.36 1.5 0.05 n=8 }
+  }
+  at 0 0 0.10 {
+    extrude mud_trim 0.5 -1.70,4.6 -1.70,3.3 -1.15,3.3 -0.6,3.95 0,4.35 0.6,3.95 1.15,3.3 1.70,3.3 1.70,6.3 -1.70,6.3
+  }
+  for k -1, 0, 1 {
+    at (k * 0.95) 6.3 0.35 { cyl mud_trim 0 ((1.25 - 0.3 * abs(k)) * 0.5) 0 0.26 (1.25 - 0.3 * abs(k)) 0.05 n=8 }
+  }
+  // gate passage: dark warm interior, half-open doors, hanging lantern
+  box dark_in 0 2.3 -2.5 3.6 4.6 0.1
+  // door leaves hinged on the jambs; they creak a few degrees over the timeline
+  joint door_l -1.40 0 -0.95 0 1 0 (58 + 6 * sin(t * 75)) {
+    // (joint children are authored in the enclosing frame, not relative to the pivot)
+    box timber -0.74 1.6 -0.95 1.32 3.2 0.09
+    box rope -0.74 0.9 -0.90 1.32 0.10 0.03
+    box rope -0.74 2.4 -0.90 1.32 0.10 0.03
+  }
+  joint door_r 1.40 0 -0.95 0 1 0 (-58 - 6 * sin(t * 75 + 40)) {
+    box timber 0.74 1.6 -0.95 1.32 3.2 0.09
+    box rope 0.74 0.9 -0.90 1.32 0.10 0.03
+    box rope 0.74 2.4 -0.90 1.32 0.10 0.03
+  }
+  rod rope 0 4.45 -0.45 0 3.55 -0.45 0.012
+  ball glow 0 3.42 -0.45 0.13 0.17 0.13
+  // parapet pinnacles and two courses of toron beams along the front
+  for k 7 {
+    at (-9.0 + k * 0.98) Hw -0.45 { cyl mud_trim 0 (0.8 * 0.5) 0 0.25 0.8 0.05 n=8 }
+    at (9.0 - k * 0.98) Hw -0.45 { cyl mud_trim 0 (0.8 * 0.5) 0 0.25 0.8 0.05 n=8 }
+  }
+  for k 6 {
+    for lvl 2 {
+      rod timber (-8.3 + k * 1.02 + lvl * 0.5) (2.9 + lvl * 1.5) -0.2 (-8.3 + k * 1.02 + lvl * 0.5) (2.9 + lvl * 1.5) 0.7 0.055
+      rod timber (8.3 - k * 1.02 - lvl * 0.5) (2.9 + lvl * 1.5) -0.2 (8.3 - k * 1.02 - lvl * 0.5) (2.9 + lvl * 1.5) 0.7 0.055
+    }
+  }
+  for k 12 {
+    at (-W + 0.45) Hw (-1.6 - k * 1.1) { cyl mud_trim 0 (0.8 * 0.5) 0 0.25 0.8 0.05 n=8 }
+    rod timber (-W + 0.2) 4.3 (-1.9 - k * 1.1) (-W - 0.7) 4.3 (-1.9 - k * 1.1) 0.055
+  }
+  // corner towers with lit slit windows
+  // (inlined, not a `def tower`, so towers stay verify-siblings of the walls they are built into)
+  for ti 4 {
+    let r = choose(ti < 2, 1.9, 1.7)
+    let h = choose(ti < 2, 7.8, 7.0)
+    at (choose(mod(ti, 2) < 0.5, -W, W)) 0 (choose(ti < 2, 0, -Dp)) {
+      cyl mud 0 (h * 0.5) 0 r h (r * 0.80) n=18
+      cyl mud_trim 0 (h + 0.14) 0 (r * 0.86) 0.28 (r * 0.86) n=18
+      radial 8 r=(r * 0.70) {
+        cyl mud_trim 0 (h + 0.25 + 0.475) 0 0.24 0.95 0.05 n=8
+      }
+      // projecting toron beams, three courses
+      for lvl 3 {
+        radial 10 start=(lvl * 18) {
+          rod timber (r * 0.6) (2.6 + lvl * 1.7) 0 (r * (0.93 - lvl * 0.055) + 0.75) (2.6 + lvl * 1.7) 0 0.055
+        }
+      }
+    }
+  }
+  box glow (-W) 5.6 1.66 0.22 0.62 0.12
+  box glow W 5.6 1.66 0.22 0.62 0.12
+  box glow (-W - 1.25) 5.6 1.1 0.14 0.62 0.22 ry=-48
+  // courtyard: shade arcade on posts, a date palm, stores, a resting camel, lanterns
+  for k 6 {
+    box timber (-8.2 + k * 1.5) 1.5 -8.6 0.14 3.0 0.14
+  }
+  box timber -4.45 3.07 -8.6 7.9 0.14 0.2
+  box blanket_red -4.45 3.2 -9.25 8.2 0.06 1.5 rx=-8
+  at 5.5 0 -5.5 ry=40 { palm h=9.4 lean=0.9 seed=7 }
+  at -6.5 0 -3.2 ry=15 { salt_stack n=5 }
+  at -5.0 0 -3.0 ry=-20 { salt_stack n=3 }
+  at 2.0 0 -7.4 ry=60 { sack_pile }
+  at -1.5 0 -5.2 ry=110 { camel kneel=1 neck=6 load=0 }
+  rod rope -6.0 3.0 -8.6 -6.0 2.55 -8.6 0.012
+  ball glow -6.0 2.44 -8.6 0.10 0.13 0.10
+  rod rope -2.9 3.0 -8.6 -2.9 2.55 -8.6 0.012
+  ball glow -2.9 2.44 -8.6 0.10 0.13 0.10
+  // inner hall along the rear wall: flat roof, dome and a slim lookout
+  box mud 0 3.4 (-Dp + 3.0) (2 * W - 1.8) 6.8 4.4
+  ball mud_trim 3.2 6.8 (-Dp + 3.0) 2.3 2.0 2.3
+  cyl mud_trim 3.2 9.0 (-Dp + 3.0) 0.12 0.9 0.02 n=8
+  cyl mud -4.6 5.2 (-Dp + 3.2) 1.0 10.4 0.72 n=12
+  at -4.6 10.4 (-Dp + 3.2) { cyl mud_trim 0 (1.6 * 0.5) 0 0.66 1.6 0.05 n=8 }
+  for k 5 {
+    box glow (-7.0 + k * 1.3) 4.9 (-Dp + 5.22) 0.2 0.5 0.06
+  }
+}
+
+// ---------------------------------------------------------------- world
+def tuft {
+  radial 6 {
+    tube tuft_m 0.03 0,0,0:0.035 0.14,0.34,0:0.026 0.36,0.58,0:0.006 n=4
+  }
+}
+def stone s=1 {
+  ball stone_well 0 (0.07 * s) 0 (0.2 * s) (0.11 * s) (0.15 * s)
+}
+
+// backdrop=0 drops the sky, far ridges, far-plane marker and ground litter, so `sheet`
+// auto-framing sees only the caravanserai and caravan.
+def World backdrop=1 {
+  // ground: flat forecourt blending into dunes; layered dune ridges behind for aerial perspective
+  group ground bounds=0 {
+    box sand_mid 0 -0.5 -200 1100 0.6 500
+    group forecourt { surface sand 110 110 (u * 220 - 110) (dune(u * 220 - 110, v * 220 - 110)) (v * 220 - 110) }
+    if backdrop > 0.5 {
+      surface ridge_1 90 6 (u * 560 - 180) (v * (13 + 5 * sin(u * 1090 + 40) + 3 * sin(u * 2530))) (-105 - v * 6)
+      surface ridge_2 90 6 (u * 700 - 230) (v * (24 + 9 * sin(u * 850 + 200) + 5 * sin(u * 2130))) (-135 - v * 6)
+      surface ridge_3 90 6 (u * 840 - 280) (v * (33 + 14 * sin(u * 645 + 90) + 7 * sin(u * 1875))) (-165 - v * 6)
+    }
+  }
+  if backdrop > 0.5 {
+    // The camera far plane is derived from world bounds, which exclude bounds=0 geometry, so the
+    // backdrop would be clipped. This small bounded block resting on the far plain extends the bounds.
+    box sand_haze 0 0.2 -420 1 1 1
+    group heavens bounds=0 {
+      surface sky_grad 40 10 (430 * sin(u * 220 - 110)) (v * 330 - 12) (-430 * cos(u * 220 - 110)) flip=1
+      decal moon_m 62 74 -238 13 13
+    }
+  }
+
+  group serai { at 3 0 0 { caravanserai } }
+
+  // the well, palms and stores by the gate
+  group well_yard {
+    at 13.5 0 9.5 ry=20 { well }
+    at 17.5 0 6.0 { palm h=7.2 lean=1.0 seed=1 }
+    at 21.5 0 9.5 ry=140 { palm h=5.6 lean=1.3 seed=2 }
+    at 16.2 0 4.2 ry=250 { palm h=8.4 lean=0.7 seed=3 }
+    at -12.5 0 -2.0 ry=200 { palm h=7.6 lean=1.1 seed=4 }
+    at -16.5 0 2.5 ry=60 { palm h=5.4 lean=0.9 seed=5 }
+  }
+  group stores {
+    at 7.2 0 2.9 ry=8 { salt_stack n=6 }
+    at 8.5 0 2.5 ry=-12 { salt_stack n=4 }
+    at 7.6 0 4.0 ry=80 { salt_stack n=3 }
+    box salt 9.3 0.492 1.25 1.0 0.085 0.52 rz=74 ry=10
+    at 5.3 0 2.6 ry=30 { sack_pile }
+    at 9.9 0 4.6 ry=-50 { sack_pile }
+  }
+
+  // the caravan: five laden camels in line, each tied to the tail of the one ahead
+  group caravan {
+    let c1 = place camel (-0.6 + 0.437 * t) 0 (8.6 + -0.366 * t) ry=40 phase=(20 + t * 150) neck=8 load=1
+    let c2 = place camel (-4.4 + 0.478 * t) 0 (11.4 + -0.31 * t) ry=33 phase=(200 + t * 150) neck=-4 load=2
+    let c3 = place camel (-8.4 + 0.508 * t) 0 (13.7 + -0.259 * t) ry=27 phase=(95 + t * 150) neck=4 load=1
+    let c4 = place camel (-12.6 + 0.536 * t) 0 (15.5 + -0.195 * t) ry=20 phase=(290 + t * 150) neck=-10 load=1
+    let c5 = place camel (-16.9 + 0.553 * t) 0 (16.8 + -0.138 * t) ry=14 phase=(160 + t * 150) neck=12 load=2
+    paint robe_indigo -> robe_ochre {
+      let h1 = place handler (1.9 + 0.437 * t) 0 (6.9 - 0.366 * t) ry=215 arm=62
+    }
+    span catenary rope from h1.hand to c1.muzzle r=0.014 sag=0.22
+    span catenary rope from c1.tail to c2.muzzle r=0.014 sag=0.30
+    span catenary rope from c2.tail to c3.muzzle r=0.014 sag=0.30
+    span catenary rope from c3.tail to c4.muzzle r=0.014 sag=0.30
+    span catenary rope from c4.tail to c5.muzzle r=0.014 sag=0.30
+    place handler (-10.4 + 0.52 * t) 0 (16.6 - 0.23 * t) ry=24 arm=20
+  }
+  if backdrop > 0.5 {
+  group litter {
+    scatter forecourt count=160 min_dist=1.6 slope_max=30 align=up smin=0.6 smax=1.5 seed=5 exclude=serai,well_yard,stores,caravan,arrived exclude_pad=0.3 {
+      tuft
+    }
+    scatter forecourt count=110 min_dist=2.2 slope_max=30 align=normal smin=0.5 smax=1.6 seed=11 exclude=serai,well_yard,stores,caravan,arrived exclude_pad=0.3 {
+      stone
+    }
+  }
+  }
+  // already arrived: one couched for unloading, one drinking at the trough
+  group arrived {
+    paint blanket_red -> blanket_blue {
+      place camel 8.6 0 7.0 ry=-160 kneel=1 neck=14 load=1
+      place camel 11.6 0 11.5 ry=-25 phase=0 neck=-62 load=0
+    }
+    paint robe_indigo -> robe_white {
+      place handler 7.6 0 5.5 ry=-80 arm=75 staff=0
+    }
+  }
+}
+
+// ---------------------------------------------------------------- screens
+// `response` is per scene and there is no way to share a scene body, so each look repeats the
+// same sky / sun / camera lines. The comparison set deliberately shares one neutral dusk light.
+
+// Hero: tuned toon. Lower, redder sun so lit faces sit in the middle band and only sun-facing
+// planes reach the top band; violet shadow tint; plum ink instead of black; heavier line.
+scene hero {
+  sky #4a3c7c 0.20
+  sun #ff9a58 5.5 -0.72 0.22 0.52
+  light #ffa040 3 2.6 2.2 0.3 30
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  timeline duration=4.8 fps=12 loop=1
+  place World 0 0 0
+  response toon {
+    bands 3
+    softness 0.03
+    shadow_tint #4a3a86
+    spec_band 0.9
+    ink_width 2.4          // px, tuned for the 1920-wide hero frame
+    ink_color #2a1630
+    ink_depth_tol 0.03
+    ink_normal_tol 50
+    gi_weight 0.45
+  }
+}
+
+// Close-up of the string of camels under a subject-relative rig instead of the sun alone.
+rig caravan_rig {
+  subject caravan
+  frame world
+  key  az=-60 elev=14 dist=3.0 ev=1.0 color=#ffa868 kind=sun
+  fill az=70 elev=30 dist=3.0 ratio=0.25 color=#7c78d8
+  rim  az=150 elev=25 dist=3.0 ratio=0.6 color=#ffd0a0
+  ambient 0.22
+}
+scene closeup {
+  sky #4a3c7c 0.20
+  camera -6.0 1.7 23.5 -8.0 1.55 13 40
+  timeline duration=4.8 fps=12 loop=1
+  place World 0 0 0
+  rig caravan_rig
+  response toon {
+    bands 3
+    softness 0.03
+    shadow_tint #4a3a86
+    ink_width 1.8
+    ink_color #2a1630
+    ink_normal_tol 50
+    gi_weight 0.45
+  }
+}
+
+// For `sheet` / turntable: no far marker, so auto-framing fits the built scene.
+scene turnaround {
+  sky #5a4a8a 0.30
+  sun #ffb070 4.0 -0.72 0.5 0.52
+  place World 0 0 0 backdrop=0
+  response toon { bands 3; shadow_tint #4a3a86; ink_width 1.4; ink_color #2a1630; gi_weight 0.6 }
+}
+
+scene lit {
+  sky #5a4a8a 0.22
+  sun #ffb070 5.0 -0.72 0.24 0.52
+  light #ffa040 3 2.6 2.2 0.3 26
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  place World 0 0 0
+  response pbr
+}
+scene toon {
+  sky #5a4a8a 0.22
+  sun #ffb070 5.0 -0.72 0.24 0.52
+  light #ffa040 3 2.6 2.2 0.3 26
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  timeline duration=4.8 fps=12 loop=1
+  place World 0 0 0
+  response toon { bands 3; softness 0.04; shadow_tint #364564; ink_width 1.4; ink_color #14171f }
+}
+scene cel {
+  sky #5a4a8a 0.22
+  sun #ffb070 5.0 -0.72 0.24 0.52
+  light #ffa040 3 2.6 2.2 0.3 26
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  place World 0 0 0
+  response cel { bands 2; shadow_tint #3a2c66; ink_width 2.2; ink_color #14171f; gi_weight 1.6 }
+}
+scene hatch {
+  sky #5a4a8a 0.22
+  sun #ffb070 5.0 -0.72 0.24 0.52
+  light #ffa040 3 2.6 2.2 0.3 26
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  place World 0 0 0
+  response hatch { bands 4; softness 0.05; shadow_tint #3c3a36; ink_width 1.3; ink_color #1a1815; hatch_scale 3 }
+}
+scene stipple {
+  sky #5a4a8a 0.22
+  sun #ffb070 5.0 -0.72 0.24 0.52
+  light #ffa040 3 2.6 2.2 0.3 26
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  place World 0 0 0
+  response stipple { bands 4; shadow_tint #3c3a36; ink_width 1.2; ink_color #1a1815; hatch_scale 4 }
+}
+scene posterize {
+  sky #5a4a8a 0.22
+  sun #ffb070 5.0 -0.72 0.24 0.52
+  light #ffa040 3 2.6 2.2 0.3 26
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  place World 0 0 0
+  response posterize { bands 6; ink_width 0 }
+}
+scene ink {
+  sky #5a4a8a 0.22
+  sun #ffb070 5.0 -0.72 0.24 0.52
+  light #ffa040 3 2.6 2.2 0.3 26
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  place World 0 0 0
+  response ink { ink_width 1.6; ink_color #141210 }
+}
+// "outlines": the PBR look with only the Sobel ink pass switched on.
+scene outlines {
+  sky #5a4a8a 0.22
+  sun #ffb070 5.0 -0.72 0.24 0.52
+  light #ffa040 3 2.6 2.2 0.3 26
+  camera -19.5 3.2 33 2.5 6.4 -2 37
+  place World 0 0 0
+  response pbr { ink_width 1.8; ink_color #1a1208 }
+}

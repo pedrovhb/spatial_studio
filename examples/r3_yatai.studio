@@ -1,0 +1,797 @@
+// Round 3 scene: "Moon Rabbit Ramen" — a night-market noodle cart (yatai) on a rain-slicked back street.
+// Stress test of emissive materials, many small coloured lights, wet/glossy reflections,
+// translucent cloth + paper, and night exposure. All signage/branding is invented.
+// Screens: main (hero), counter (close-up of the bowls), toon (stylized response).
+
+verify {
+  tol_mm = 1.5
+  gap_mm = 6.0
+  decal_hover_tol_mm = 6.0
+}
+
+const WARM = #ffb060
+const LANTERN = #ff5a28
+const CYAN = #58e8ff
+const PINK = #ff3d9a
+const SODIUM = #ffa040
+
+fn sway(time, ph) = 3.5 * sin(time * 75 + ph) + 1.2 * sin(time * 190 + ph * 2)
+
+// ---------------------------------------------------------------- textures
+
+tex fascia_tex 512x96 {
+  clear #7a1410
+  rect #f4e6c4 0.015 0.10 0.97 0.80
+  rect #8c1a14 0.025 0.16 0.95 0.68
+  circle #f4e6c4 0.085 0.50 0.30
+  circle #8c1a14 0.105 0.44 0.25
+  circle #f4e6c4 0.915 0.50 0.30
+  circle #8c1a14 0.895 0.44 0.25
+  text #f8ecd0 0.50 0.50 0.42 "MOON RABBIT RAMEN" align=center weight=0.16 max_w=0.70
+}
+
+tex noren_tex 128x256 {
+  clear #1c2f6a
+  rect #16265a 0.0 0.0 1.0 0.08
+  circle #f1ead8 0.50 0.42 0.34
+  circle #1c2f6a 0.60 0.36 0.27
+  line #f1ead8 0.20 0.78 0.80 0.78 0.03
+  line #f1ead8 0.28 0.86 0.72 0.86 0.03
+}
+
+tex menu_tex 256x384 {
+  clear #1d2a24
+  rect #2a3a32 0.04 0.03 0.92 0.94
+  text #f4f0e2 0.50 0.10 0.085 "MENU" align=center weight=0.15
+  line #e8d46a 0.15 0.17 0.85 0.17 0.012
+  text #f4f0e2 0.10 0.26 0.050 "SHOYU" align=left
+  text #ffd070 0.90 0.26 0.050 "600" align=right
+  text #f4f0e2 0.10 0.36 0.050 "MISO" align=left
+  text #ffd070 0.90 0.36 0.050 "700" align=right
+  text #f4f0e2 0.10 0.46 0.050 "TONKOTSU" align=left
+  text #ffd070 0.90 0.46 0.050 "750" align=right
+  text #f4f0e2 0.10 0.56 0.050 "GYOZA X5" align=left
+  text #ffd070 0.90 0.56 0.050 "350" align=right
+  text #9fe0c0 0.10 0.66 0.050 "EXTRA EGG" align=left
+  text #ffd070 0.90 0.66 0.050 "100" align=right
+  line #e8d46a 0.15 0.74 0.85 0.74 0.008
+  text #ff9a8a 0.50 0.82 0.045 "OPEN TILL 3AM" align=center
+  ring #f4f0e2 0.50 0.91 0.045 0.010
+  circle #f4f0e2 0.47 0.865 0.016
+  circle #f4f0e2 0.53 0.865 0.016
+}
+
+tex vend_tex 256x512 {
+  clear #0c2a4a
+  rect #e9f6ff 0.07 0.05 0.86 0.50
+  for r 3 {
+    rect #9fb6c8 0.07 0.20+r*0.165 0.86 0.012
+    for c 6 {
+      let cx = 0.14 + c * 0.144
+      let cy = 0.075 + r * 0.165
+      let k = mod(c + r * 2, 4)
+      if k < 1 {
+        rect #e23a2c cx-0.04 cy 0.08 0.115
+      } else if k < 2 {
+        rect #2c9a55 cx-0.04 cy 0.08 0.115
+      } else if k < 3 {
+        rect #f0b020 cx-0.04 cy 0.08 0.115
+      } else {
+        rect #3558d0 cx-0.04 cy 0.08 0.115
+      }
+      rect #ffffff cx-0.04 cy+0.04 0.08 0.03
+      circle #ff4a3a cx cy+0.14 0.012
+    }
+  }
+  rect #0a1f38 0.07 0.58 0.86 0.10
+  text #58e8ff 0.50 0.63 0.060 "KUMO DRINKS" align=center weight=0.16
+  rect #162f52 0.60 0.72 0.28 0.10
+  rect #050a12 0.66 0.75 0.16 0.015
+  circle #7dff9a 0.20 0.77 0.030
+  text #c8e6ff 0.30 0.77 0.035 "100" align=left
+  rect #050a12 0.12 0.86 0.76 0.09
+}
+
+tex blade_tex 128x512 {
+  clear #12060e
+  rect #ff3d9a 0.06 0.015 0.88 0.97
+  rect #1a0812 0.10 0.030 0.80 0.94
+  text #ff6ab4 0.50 0.12 0.13 "L" align=center weight=0.18
+  text #ff6ab4 0.50 0.27 0.13 "U" align=center weight=0.18
+  text #ff6ab4 0.50 0.42 0.13 "N" align=center weight=0.18
+  text #ff6ab4 0.50 0.57 0.13 "A" align=center weight=0.18
+  line #58e8ff 0.25 0.68 0.75 0.68 0.02
+  text #58e8ff 0.50 0.78 0.10 "BAR" align=center weight=0.17 max_w=0.6
+  ring #58e8ff 0.50 0.90 0.16 0.035
+}
+
+tex lantern_tex 256x128 {
+  clear #e02808
+  rect #ffe6c0 0.0 0.0 1.0 0.07
+  rect #ffe6c0 0.0 0.93 1.0 0.07
+  for i 2 {
+    let cx = 0.25 + i * 0.5
+    ellipse #2a0a04 (cx-0.035) 0.36 0.018 0.17
+    ellipse #2a0a04 (cx+0.035) 0.36 0.018 0.17
+    circle #2a0a04 cx 0.60 0.20
+    circle #ffd9a0 cx 0.60 0.10
+  }
+}
+
+tex poster_tex 128x192 {
+  clear #d8cfae
+  rect #b02a20 0.08 0.06 0.84 0.30
+  text #f8f0d8 0.50 0.21 0.14 "FEST" align=center weight=0.18 max_w=0.7
+  circle #20304a 0.50 0.60 0.30
+  circle #d8cfae 0.60 0.54 0.24
+  text #20304a 0.50 0.90 0.07 "AUG 14" align=center
+}
+
+tex tag_tex 128x96 {
+  clear #f2ead6
+  rect #b02a20 0.05 0.07 0.90 0.86
+  rect #f2ead6 0.09 0.13 0.82 0.74
+  text #b02a20 0.50 0.40 0.30 "SOUP" align=center weight=0.18 max_w=0.7
+  text #20304a 0.50 0.72 0.18 "NO 7" align=center weight=0.16
+}
+
+tex arcade_tex 512x128 {
+  clear #06121c
+  rect #58e8ff 0.01 0.06 0.98 0.88
+  rect #06121c 0.02 0.11 0.96 0.78
+  text #7df0ff 0.50 0.50 0.50 "ARCADE" align=center weight=0.17 max_w=0.72
+  for i 2 {
+    poly #ff3d9a (0.06+i*0.82),0.50 (0.09+i*0.82),0.28 (0.12+i*0.82),0.50 (0.09+i*0.82),0.72
+  }
+}
+
+// ---------------------------------------------------------------- materials
+
+mat asphalt {
+  base stone
+  let pud = smooth(0.50, 0.58, fbm(wx * 0.55 + 3.1, 1.7, wz * 0.55 - 2.0) + 0.10 * fbm(wx * 3.0, 0.0, wz * 3.0))
+  let grit = fbm(wx * 38.0, 0.0, wz * 38.0)
+  color = mix(mix(#1a1c20, #2a2c30, grit), #07080a, pud)
+  rough = mix(0.30 + 0.25 * grit, 0.02, pud)
+  coat = mix(0.12, 1.0, pud)
+  coat_rough = mix(0.45, 0.02, pud)
+  bump = (1.0 - pud) * grit
+  bump_scale = 0.004
+}
+
+mat concrete_wall {
+  base stone
+  let stain = fbm(wx * 0.9, wy * 2.4, wz * 0.9)
+  let b = brick(wx * 2.2, wy * 6.5, 0.07)
+  color = mix(#3a3530, #5a4a40, stain) * (0.55 + 0.45 * b)
+  rough = 0.82
+  grime 0.4 color=#141210
+}
+
+mat shutter_mat {
+  base painted
+  let rib = sin(wy * 360 * 9.0) * 0.5 + 0.5
+  color = mix(#39424a, #5d6a74, rib)
+  rough = 0.42
+  metal = 0.6
+  bump = rib
+  bump_scale = 0.01
+}
+
+mat cart_wood {
+  base wood
+  let grain = sin(wy * 900.0 + fbm(wx * 3.0, wy * 30.0, wz * 3.0) * 70.0) * 0.5 + 0.5
+  color = mix(#4a2a16, #6e4424, grain)
+  rough = 0.50
+  coat = 0.35
+  coat_rough = 0.25
+  grime 0.35 color=#1a100a
+  wear 0.30 color=#a87a4a
+}
+
+mat counter_wood extends cart_wood {
+  let g2 = sin(wz * 360 * 55.0 + fbm(wx * 2.0, wy * 3.0, wz * 14.0) * 1400.0) * 0.5 + 0.5
+  color = mix(#5a3518, #8a5a2c, g2)
+  rough = 0.22
+  coat = 0.8
+  coat_rough = 0.08
+}
+
+mat roof_tin {
+  base metal
+  let rib = sin(wx * 360 * 7.0) * 0.5 + 0.5
+  color = mix(#4e3a30, #6a5446, fbm(wx * 4.0, wy * 4.0, wz * 4.0))
+  rough = 0.35
+  metal = 0.7
+  bump = rib
+  bump_scale = 0.012
+  grime 0.5 color=#20140e
+}
+
+mat steel #b8bcc2 rough=0.22 metal=0.95
+mat dark_iron #1c1d20 rough=0.45 metal=0.85
+mat rubber #0c0c0d rough=0.85
+mat wire_black #08080a rough=0.6
+mat vinyl_red #a01c18 rough=0.28 coat=0.6
+mat chrome #d8dce0 rough=0.5 metal=1.0
+mat ceramic_white #efe9dc rough=0.12 coat=0.9
+mat ceramic_blue #24407a rough=0.12 coat=0.9
+mat nori #0c1410 rough=0.7
+mat egg_white #f6f0e2 rough=0.3 sss=0.4
+mat pork #c08a6a rough=0.5
+mat scallion #4fae3a rough=0.5
+mat chopstick #2a1208 rough=0.3 coat=0.6
+mat glass_green #2f7a48 rough=0.05 trans=0.82 ior=1.5 coat=0.5
+mat glass_amber #a85a14 rough=0.05 trans=0.80 ior=1.5 coat=0.5
+mat glass_clear #dfeef2 rough=0.04 trans=0.9 ior=1.5 coat=0.5
+mat cap_red #c82a20 rough=0.4 metal=0.5
+mat vend_body #1a4f86 rough=0.3 metal=0.4 coat=0.5
+
+mat broth {
+  color = mix(#8a4a14, #c88a34, fbm(wx * 40.0, wy, wz * 40.0))
+  rough = 0.03
+  coat = 1.0
+  coat_rough = 0.02
+}
+
+mat noodle {
+  color = #f0d27a
+  rough = 0.35
+  sss = 0.3
+}
+
+mat yolk {
+  color = #f29a1c
+  rough = 0.25
+  emit = 0.15
+}
+
+mat naruto {
+  let r = hypot(u - 0.5, v - 0.5)
+  let sw = sin(atan2(v - 0.5, u - 0.5) * 2.0 + r * 1900.0)
+  color = mix(#f8f2ea, #ee5a8a, smooth(0.2, 0.6, sw) * step(r, 0.36))
+  rough = 0.4
+}
+
+mat noren_cloth {
+  base cloth
+  color = sample(noren_tex, u, v)
+  rough = 0.85
+  trans = 0.06
+  emit = 0.05
+}
+
+mat paper_lantern {
+  let rib = pow(abs(sin(v * 360 * 7.0)), 6.0)
+  color = sample(lantern_tex, u, v)
+  rough = 0.7
+  emit = 0.95 * (1.0 - 0.35 * rib) * (0.8 + 0.2 * sin(t * 300 + wx * 200))
+}
+
+mat paper_white {
+  let rib = pow(abs(sin(y * 360 * 16.0)), 6.0)
+  color = mix(#ffe2b0, #c8a070, rib)
+  rough = 0.7
+  emit = 2.2 * (1.0 - 0.4 * rib)
+}
+
+mat fascia_mat {
+  color = sample(fascia_tex, u, v)
+  rough = 0.5
+  emit = 0.55
+}
+
+mat menu_mat {
+  color = sample(menu_tex, u, v)
+  rough = 0.75
+}
+
+mat poster_mat {
+  color = sample(poster_tex, u, v)
+  rough = 0.8
+}
+
+mat vend_face {
+  color = sample(vend_tex, u, v)
+  rough = 0.08
+  coat = 1.0
+  emit = 1.2 * smooth(0.25, 0.8, luma(sample(vend_tex, u, v)))
+}
+
+mat blade_face {
+  let c = sample(blade_tex, u, v)
+  color = c
+  rough = 0.2
+  emit = 1.6 * smooth(0.10, 0.45, luma(c)) * (0.85 + 0.15 * step(0.2, sin(t * 520)))
+}
+
+mat neon_pink {
+  color = #ff3d9a
+  rough = 0.3
+  emit = 2.6
+}
+
+mat neon_cyan {
+  color = #58e8ff
+  rough = 0.3
+  emit = 2.4
+}
+
+mat bulb_warm {
+  color = #ffc070
+  emit = 2.6
+}
+
+mat window_glow {
+  let mull = step(0.04, abs(fract(u * 2.0) - 0.5)) * step(0.05, abs(fract(v * 2.0) - 0.5))
+  color = mix(#201408, #ffb85a, mull)
+  rough = 0.2
+  emit = 1.6 * mull * (0.7 + 0.3 * fbm(u * 3.0, v * 3.0, 1.0))
+}
+
+mat steam_mat {
+  color = #f4ece0
+  rough = 1.0
+  emit = 0.22
+}
+
+mat arcade_face {
+  let c = sample(arcade_tex, u, v)
+  color = c
+  rough = 0.2
+  emit = 1.5 * smooth(0.10, 0.45, luma(c))
+}
+
+mat tag_mat {
+  color = sample(tag_tex, u, v)
+  rough = 0.6
+}
+
+mat towel {
+  base cloth
+  let chk = step(0.5, fract(u * 6.0)) + step(0.5, fract(v * 10.0))
+  color = mix(#e8e2d2, #3a62a8, 0.5 * chk)
+  rough = 0.9
+}
+
+mat ac_white #b9bdb8 rough=0.5 metal=0.3
+mat gas_grey #6f7f8a rough=0.35 metal=0.6
+mat bucket_blue #2456b8 rough=0.3 coat=0.5
+
+mat crate_plastic {
+  let slot = step(0.5, fract(wy * 11.0)) * step(0.25, fract((wx + wz) * 9.0))
+  color = mix(#e8b21a, #6a4c06, slot * 0.8)
+  rough = 0.4
+  coat = 0.3
+}
+
+mat cat_fur {
+  base cloth
+  let stripe = smooth(0.45, 0.6, fbm(x * 9.0, y * 60.0, z * 9.0))
+  color = mix(#d98a2c, #8a4a12, stripe)
+  rough = 0.9
+  sss = 0.3
+}
+
+mat cat_eye {
+  color = #b8ff5a
+  emit = 2.0
+}
+
+// ---------------------------------------------------------------- rig
+
+rig night_street {
+  subject cart
+  frame world
+  auto_clear 1 margin=0.1
+  key  az=-140 elev=58 dist=3.2 ev=-6.0 color=#8fb0ff shadow=1
+  fill az=35   elev=18 dist=3.0 ratio=0.55 color=#ffb070
+  rim  az=160  elev=30 dist=2.6 ratio=0.9  color=#ff4fa8
+  ambient 0.008
+}
+
+// ---------------------------------------------------------------- parts
+
+def Lantern ph=0 big=1 {
+  joint swing at (0, 0, 0) axis=(1, 0, 0) angle=sway(t, ph) {
+    rod wire_black 0 0 0 0 -0.10 0 0.003
+    at 0 -0.10-0.19*big 0 s=big {
+      lathe paper_lantern 0.055,0.17 0.10,0.16 0.145,0.10 0.165,0 0.145,-0.10 0.10,-0.16 0.055,-0.17 n=28
+      cyl dark_iron 0 0.18 0 0.06 0.025
+      cyl dark_iron 0 -0.18 0 0.06 0.025
+    }
+    light #ff6a30 0 -0.10-0.19*big 0.22*big 3.5 1.1*big shadow=0
+  }
+}
+
+def Stool {
+  cyl vinyl_red 0 0.60 0 0.17 0.07 bevel=0.02 n=28
+  cyl chrome 0 0.555 0 0.15 0.02
+  radial 4 r=0.0 {
+    rod chrome 0.10 0.55 0 0.19 0 0 0.011
+  }
+  ring chrome 0 0.22 0 0.158 0.009
+}
+
+def Wheel {
+  // axis along local Y; caller rotates
+  ring rubber 0 0 0 0.36 0.035
+  band cart_wood 0 0 0 0.335 0.05 thickness=0.03
+  cyl dark_iron 0 0 0 0.06 0.09
+  radial 10 {
+    rod cart_wood 0.05 0 0 0.31 0 0 0.014
+  }
+}
+
+def Bowl kind=0 {
+  if kind < 1 {
+    lathe ceramic_white 0.045,0 0.05,0.012 0.085,0.05 0.105,0.085 0.100,0.085 0.080,0.052 0.045,0.018 0.0,0.016 n=32
+  } else {
+    lathe ceramic_blue 0.045,0 0.05,0.012 0.085,0.05 0.105,0.085 0.100,0.085 0.080,0.052 0.045,0.018 0.0,0.016 n=32
+  }
+  disc broth 0 0.066 0 0.090 h=0.004
+  // noodle nest
+  for k 5 {
+    at 0.012*cos(k*97) 0.070+0.002*k 0.012*sin(k*97) rx=8*sin(k*130) rz=7*cos(k*71) {
+      ring noodle 0 0 0 0.060-0.008*k 0.0045 n=28
+    }
+  }
+  // half egg
+  at 0.045 0.074 0.03 {
+    ball egg_white 0 0 0 0.022 0.010 0.028
+    ball yolk 0 0.005 0 0.012 0.007 0.014
+  }
+  // nori sheet leaning on the rim
+  at -0.058 0.092 -0.035 ry=-30 rz=68 {
+    box nori 0 0 0 0.075 0.002 0.06
+  }
+  // chashu + narutomaki + scallion
+  at -0.02 0.077 0.045 rx=6 { cyl pork 0 0 0 0.030 0.008 n=20 }
+  at 0.035 0.079 -0.04 rx=-10 { disc naruto 0 0 0 0.022 h=0.006 }
+  for k 7 {
+    at 0.05*cos(k*51+20) 0.080 0.05*sin(k*51+20) { ring scallion 0 0 0 0.006 0.002 n=10 }
+  }
+}
+
+def Bottle kind=0 {
+  if kind < 1 {
+    lathe glass_green 0.0,0 0.034,0 0.036,0.01 0.036,0.15 0.014,0.21 0.013,0.27 0.0,0.27 n=20
+  } else if kind < 2 {
+    lathe glass_amber 0.0,0 0.030,0 0.032,0.01 0.032,0.12 0.012,0.17 0.011,0.22 0.0,0.22 n=20
+  } else {
+    lathe glass_clear 0.0,0 0.040,0 0.042,0.01 0.042,0.20 0.016,0.26 0.015,0.31 0.0,0.31 n=20
+  }
+  if kind < 1 { cyl cap_red 0 0.277 0 0.015 0.014 }
+  else if kind < 2 { cyl cap_red 0 0.227 0 0.013 0.014 }
+  else { cyl steel 0 0.317 0 0.017 0.014 }
+}
+
+def Cart {
+  // --- chassis: v2 part templates + port attach for the centred stack
+  let body_p    = box cart_wood 2.00 0.60 0.80 bevel=0.012
+  let worktop_p = box steel 2.04 0.025 0.84 bevel=0.004
+  let roof_p    = box roof_tin 2.96 0.045 1.80 bevel=0.006
+  let post_p    = box cart_wood 0.06 1.12 0.06 bevel=0.006
+
+  let body    = place body_p 0 0.75 0
+  let worktop = attach worktop_p.bottom to body.top
+
+  // customer counter cantilevered off the front face, with brackets
+  box counter_wood 0 0.99 0.63 2.20 0.04 0.46 bevel=0.008
+  for sx -0.9, 0, 0.9 {
+    beam cart_wood sx 0.97 0.80 sx 0.72 0.40 0.035 0.035
+  }
+  // foot rail
+  rod chrome -1.0 0.52 0.52 1.0 0.52 0.52 0.014
+  for sx -0.95, 0.95 { rod chrome sx 0.52 0.52 sx 0.52 0.40 0.012 }
+
+  // posts + roof
+  let p_fl = attach post_p.bottom to worktop.top offset=(-0.96, -0.38, 0)
+  let p_fr = attach post_p.bottom to worktop.top offset=( 0.96, -0.38, 0)
+  let p_bl = attach post_p.bottom to worktop.top offset=(-0.96,  0.38, 0)
+  let p_br = attach post_p.bottom to worktop.top offset=( 0.96,  0.38, 0)
+  let roof = place roof_p 0 2.2175 0.28
+  // utensil rail spanning the two back posts, with hanging ladles
+  let rail = span rod steel from p_bl.right to p_br.left r=0.008 segs=8
+  for k 4 {
+    at (-0.5+k*0.3) 1.635 -0.38 {
+      rod steel 0 -0.008 0 0 -0.25 0 0.004
+      ball steel 0 -0.2735 0 0.024
+    }
+  }
+  // front outriggers carrying the roof overhang
+  for sx -0.96, 0.96 {
+    beam cart_wood sx 2.17 0.38 sx 2.17 1.14 0.05 0.05
+    beam cart_wood sx 1.70 0.40 sx 2.15 0.95 0.035 0.035
+  }
+  // noren rail
+  rod cart_wood -1.25 2.12 1.12 1.25 2.12 1.12 0.016
+  for sx -1.2, 1.2 { rod dark_iron sx 2.12 1.12 sx 2.195 1.12 0.006 }
+
+  // noren: five gently rippling cloth panels
+  for k 5 {
+    at -0.92+k*0.46 2.105 1.12 {
+      surface noren_cloth 10 12 (u-0.5)*0.44 (-v*0.50) (0.018*v*sin(u*400+k*80+t*60)+0.03*v*v*sin(t*45+k*50)) thickness=0.003
+    }
+  }
+
+  // fascia sign on the roof edge
+  at 0 2.39 1.14 {
+    box cart_wood 0 0 0 2.10 0.34 0.03 bevel=0.004
+    decal fascia_mat 0 0 0.019 2.00 0.30
+    for sx -0.9, 0.9 { rod dark_iron sx -0.17 0 sx -0.19 -0.03 0.008 }
+  }
+  for sx -0.9, 0.9 { box cart_wood sx 2.25 1.14 0.05 0.03 0.05 }
+
+  // wheels (axis along Z) + rear prop legs + pull handles
+  at -0.45 0.37 0.44 rx=90 { place Wheel }
+  at -0.45 0.37 -0.44 rx=90 { place Wheel }
+  rod dark_iron -0.45 0.37 -0.395 -0.45 0.37 0.395 0.025
+  for sz -0.3, 0.3 { box dark_iron -0.45 0.4225 sz 0.08 0.055 0.08 }
+  for sz -0.3, 0.3 {
+    box cart_wood 0.85 0.225 sz 0.07 0.45 0.07
+    rod cart_wood 1.0 0.80 sz 1.75 0.86 sz 0.022
+  }
+  rod cart_wood 1.72 0.858 -0.34 1.72 0.858 0.34 0.02
+  // tea towel draped over the pull bar (XPBD cloth)
+  drape towel 1.72 0.93 0.05 0.34 0.30 nx=14 nz=12 steps=60
+
+  // --- kitchen: stockpot, burner, ladle, steam
+  group kitchen {
+    cyl dark_iron -0.55 1.095 -0.10 0.20 0.04 n=24
+    let pot_p = cyl steel 0.19 0.30 bevel=0.006 n=36
+    let pot = place pot_p -0.55 1.265 -0.10
+    // enamel tag riveted onto the curved pot wall via surface projection
+    // (box faces carry no 0..1 UVs, so the artwork is a decal template attached to the plate;
+    //  the projected frame's tangent is vertical here, hence the spins)
+    let tag_p = box ceramic_white 0.11 0.08 0.004
+    let tag_art_p = decal tag_mat 0.10 0.07
+    let tag_f = project(pot.front.p + pot.front.n * 0.2, on=pot, dir=-pot.front.n)
+    let tag = attach tag_p.back to tag_f spin=90
+    let tag_art = attach tag_art_p.back to tag.front spin=180 offset=(0,0,0.002)
+    band steel -0.55 1.415 -0.10 0.195 0.012 thickness=0.012
+    disc broth -0.55 1.385 -0.10 0.178 h=0.004
+    for a 0, 180 { at -0.55 1.34 -0.10 ry=a { ring steel 0.205 0 0 0.03 0.006 n=14 } }
+    rod steel -0.50 1.38 -0.06 -0.22 1.60 0.10 0.006
+    // second pot with lid
+    cyl steel 0.05 1.175 -0.14 0.14 0.20 bevel=0.006 n=30
+    cyl steel 0.05 1.281 -0.14 0.145 0.012 n=30
+    ball dark_iron 0.05 1.300 -0.14 0.018
+    // steam wisps (bounds=0: intentionally free-floating, animated)
+    for k 5 {
+      let a0 = k * 72
+      let w = 20 * sin(t * 60 + k * 40)
+      at -0.55 1.40 -0.10 bounds=0 {
+        tube steam_mat 0.004 (0.09*cos(a0)),0,(0.09*sin(a0)):0.003 (0.05*cos(a0+60+w)),0.18,(0.05*sin(a0+60+w)):0.006 (0.10*cos(a0+150+w)),0.38,(0.10*sin(a0+150+w)):0.005 (0.06*cos(a0+250)),0.58,(0.06*sin(a0+250)):0.003 (0.12*cos(a0+330)),0.74,(0.12*sin(a0+330)):0.0015 n=8
+      }
+    }
+    // stacked spare bowls + bottle rack
+    for k 4 {
+      at 0.62 1.075+k*0.02 -0.18 { lathe ceramic_white 0.045,0 0.05,0.012 0.085,0.05 0.105,0.085 0.100,0.085 0.080,0.052 0.045,0.018 0.0,0.016 n=28 }
+    }
+    for k 5 {
+      at 0.42+k*0.10 1.075 0.24 { place Bottle kind=mod(k,3) }
+    }
+    // hanging work lamp under the roof
+    rod wire_black -0.2 2.195 0.1 -0.2 1.965 0.1 0.004
+    at -0.2 1.93 0.1 {
+      lathe dark_iron 0.02,0.05 0.05,0.04 0.12,-0.03 0.115,-0.03 0.045,0.03 0.0,0.04 n=20
+      ball bulb_warm 0 0.012 0 0.028
+    }
+    light #ffc27a -0.2 1.84 0.1 4.5 1.5 shadow=1
+  }
+
+  // --- service: three bowls on the counter, chopsticks, condiments
+  group service {
+    for k 3 {
+      at -0.70+k*0.70 1.01 0.66 ry=k*115 {
+        place Bowl kind=mod(k, 2)
+        at 0.14 0.006 0.02 ry=12 {
+          rod chopstick 0 -0.003 -0.11 0 -0.003 0.11 0.0035 0.002
+          rod chopstick 0.012 -0.003 -0.11 0.008 -0.003 0.11 0.0035 0.002
+        }
+      }
+    }
+    at -0.33 1.01 0.52 { place Bottle kind=1 }
+    at 0.38 1.01 0.50 { place Bottle kind=0 }
+    at 0.98 1.01 0.60 {
+      cyl ceramic_blue 0 0.045 0 0.04 0.09 n=20
+      for k 6 { rod chopstick 0.02*cos(k*60) 0.03 0.02*sin(k*60) 0.035*cos(k*60) 0.20 0.035*sin(k*60) 0.003 }
+    }
+  }
+
+  // --- lanterns (animated sway joints)
+  at -1.36 2.195 1.10 { place Lantern ph=0 big=1 }
+  at  1.36 2.195 1.10 { place Lantern ph=70 big=1 }
+  at  1.36 2.195 0.05 { place Lantern ph=140 big=1.25 }
+  // little white paper lamp on the counter
+  at -1.0 1.01 0.60 {
+    cyl dark_iron 0 0.008 0 0.045 0.016
+    cyl paper_white 0 0.085 0 0.04 0.14 n=16
+    cyl dark_iron 0 0.16 0 0.045 0.012
+    light #ffd09a 0 0.09 0.09 1.2 0.6 shadow=0
+  }
+}
+
+def Cat {
+  sdf cat_fur res=44 {
+    smin 0.03 {
+      capsule 0 0.09 0 0 0.20 0.02 0.085
+      ball 0 0.325 0.05 0.066
+      cone -0.036 0.375 0.05 0.024 0.003 0.06
+      cone 0.036 0.375 0.05 0.024 0.003 0.06
+      capsule -0.036 0.02 0.07 -0.036 0.15 0.06 0.021
+      capsule 0.036 0.02 0.07 0.036 0.15 0.06 0.021
+      capsule 0.06 0.022 -0.06 0.17 0.022 0.04 0.019
+    }
+  }
+  for sx -0.026, 0.026 { ball cat_eye sx 0.335 0.107 0.009 }
+}
+
+def MenuBoard {
+  // A-frame chalkboard
+  at 0 0 0.12 rx=-14 {
+    box cart_wood 0 0.50 0 0.56 1.0 0.03 bevel=0.004
+    decal menu_mat 0 0.52 0.018 0.48 0.72
+  }
+  at 0 0 -0.36 rx=14 {
+    box cart_wood 0 0.50 0 0.56 1.0 0.03 bevel=0.004
+  }
+}
+
+def Vending {
+  box vend_body 0 0.95 0 1.00 1.90 0.72 bevel=0.02
+  decal vend_face 0 1.00 0.365 0.90 1.72
+  box dark_iron 0 0.03 0 1.02 0.06 0.74
+  light #9fe4ff 0 1.35 0.75 5.5 3.0 shadow=1
+  // tube lamp on top
+  rod neon_cyan -0.45 1.911 0.34 0.45 1.911 0.34 0.012
+}
+
+def Street {
+  // ground + back wall (support surfaces, excluded from framing)
+  box asphalt 0 -0.05 0 22 0.10 16 bounds=0
+  box concrete_wall 0 3.0 -3.25 22 6.0 0.5 bounds=0
+  // kerb
+  box concrete_wall 0 0.06 -2.75 22 0.12 0.5 bounds=0
+  // roller shutter + lit window + posters
+  box shutter_mat 0.6 1.25 -2.98 2.4 2.5 0.06
+  box dark_iron 0.6 2.55 -2.96 2.6 0.14 0.12
+  box dark_iron 4.3 2.3 -2.98 1.5 1.3 0.06
+  decal window_glow 4.3 2.3 -2.945 1.34 1.14
+  light #ffb060 4.3 2.3 -2.4 4.0 1.5 shadow=0
+  for k 3 {
+    decal poster_mat (-1.45+k*0.42) (1.55+0.05*sin(k*140)) -2.995 0.36 0.54 rz=4*sin(k*200)
+  }
+
+  // vending machine
+  at -4.3 0.12 -2.55 ry=10 { place Vending }
+
+  // blade sign on a bracket
+  group blade {
+    box dark_iron 2.75 2.75 -2.93 0.56 1.80 0.14 bevel=0.01
+    decal blade_face 2.75 2.75 -2.856 0.50 1.72
+    rod neon_pink 2.49 1.87 -2.848 2.49 3.63 -2.848 0.012
+    rod neon_pink 3.01 1.87 -2.848 3.01 3.63 -2.848 0.012
+    light #ff3d9a 2.75 2.7 -2.3 6.5 1.4 shadow=1
+  }
+
+  // arcade sign + AC unit + downpipe on the dark left wall
+  group arcade {
+    box dark_iron -4.3 3.05 -2.94 1.90 0.52 0.12 bevel=0.01
+    decal arcade_face -4.3 3.05 -2.876 1.82 0.46
+    light #58e8ff -4.3 2.9 -2.2 5.0 1.0 shadow=0
+  }
+  box ac_white -2.2 3.5 -2.83 0.85 0.58 0.34 bevel=0.02
+  disc dark_iron -2.35 3.5 -2.657 0.22 inner_r=0.18 h=0.006 rx=90
+  box dark_iron -2.2 3.17 -2.9 0.7 0.08 0.2
+  tube wire_black 0.02 -1.85,3.3,-2.8 -1.7,3.0,-2.95 -1.7,1.5,-2.97 -1.7,0.2,-2.97 n=8
+  cyl gas_grey -6.9 3.0 -2.92 0.05 6.0 n=10
+
+  // crates, bucket, gas bottle around the cart
+  for k 2 { box crate_plastic -2.0 (0.15+k*0.30) -0.45 0.44 0.30 0.34 bevel=0.012 ry=k*9 }
+  box crate_plastic -2.05 0.15 0.05 0.44 0.30 0.34 bevel=0.012 ry=-14
+  at -1.55 0 0.75 {
+    lathe bucket_blue 0.0,0 0.11,0 0.14,0.26 0.13,0.26 0.10,0.012 0.0,0.012 n=20
+  }
+  at 1.45 0 -0.85 {
+    lathe gas_grey 0.0,0 0.14,0 0.15,0.03 0.15,0.42 0.11,0.52 0.04,0.55 0.04,0.60 0.0,0.60 n=22
+    band gas_grey 0 0.62 0 0.07 0.08 thickness=0.006
+    tube wire_black 0.008 0,0.60,0 -0.1,0.75,0.2 -0.3,0.6,0.42 -0.44,0.62,0.45 n=6
+  }
+
+  // utility poles + street lamp
+  cyl concrete_wall 4.6 3.4 -2.2 0.12 6.8 n=18
+  cyl concrete_wall -6.4 3.4 -2.3 0.12 6.8 n=18
+  box dark_iron 4.6 6.0 -2.2 1.5 0.08 0.08
+  box dark_iron -6.4 6.0 -2.3 1.5 0.08 0.08
+  box dark_iron 4.6 5.3 -2.2 0.08 0.08 1.1
+  cyl dark_iron 4.6 4.75 -1.95 0.16 0.34 n=14
+  rod dark_iron 4.6 4.55 -2.1 3.9 4.75 -1.3 0.03
+  at 3.85 4.72 -1.25 {
+    lathe dark_iron 0.03,0.08 0.14,0.02 0.20,-0.06 0.19,-0.06 0.12,0.0 0.0,0.05 n=18
+    ball bulb_warm 0 -0.005 0 0.06
+  }
+  light #ffa040 3.85 4.55 -1.25 12 1.7 shadow=1
+
+  // tangle of overhead wires
+  for k 3 {
+    catenary wire_black 0.008 4.6+(k-1)*0.6 6.04 -2.2 -6.4+(k-1)*0.6 6.04 -2.3 0.55+0.12*k segs=28
+  }
+  catenary wire_black 0.007 4.6 5.3 -1.7 -6.4 5.8 -2.3 0.9 segs=28
+  catenary wire_black 0.007 4.6 5.3 -2.7 -1.0 5.4 -3.0 0.35 segs=20
+  catenary wire_black 0.006 4.6 4.9 -2.2 2.75 3.655 -2.93 0.25 segs=16
+  catenary wire_black 0.006 -6.4 5.2 -2.3 -4.3 2.03 -2.6 0.5 segs=18
+  catenary wire_black 0.006 4.6 5.6 -2.2 0.6 2.62 -2.95 0.7 segs=20
+}
+
+// festoon bulbs from the pole to the cart roof and on to the left pole
+def Festoon ax=0 ay=0 az=0 bx=1 by=0 bz=0 sag=0.3 n=9 {
+  catenary wire_black 0.005 ax ay az bx by bz sag segs=24
+  for k n {
+    let f = (k + 1) / (n + 1)
+    let px = ax + (bx - ax) * f
+    let py = ay + (by - ay) * f - sag * 4 * f * (1 - f)
+    let pz = az + (bz - az) * f
+    at px py-0.035 pz bounds=0 {
+      if mod(k, 3) < 1 { ball bulb_warm 0 0 0 0.03 }
+      else if mod(k, 3) < 2 { ball neon_pink 0 0 0 0.03 }
+      else { ball neon_cyan 0 0 0 0.03 }
+    }
+  }
+}
+
+def World {
+  place Street
+  group cart { place Cart }
+  at 0.0 0 1.42 ry=10 { place Stool }
+  at -0.75 0 1.38 ry=40 { place Stool }
+  at 0.78 0 1.50 ry=-20 { place Stool }
+  at 2.15 0 1.55 ry=-32 { place MenuBoard }
+  at 1.35 0 2.25 ry=25 { place Cat }
+  place Festoon ax=4.513 ay=4.4 az=-2.113 bx=1.2 by=2.26 bz=1.0 sag=0.35 n=9
+  place Festoon ax=-1.2 ay=2.26 az=1.0 bx=-6.4 by=4.6 bz=-2.177 sag=0.45 n=11
+  // warm spill from an unseen neighbouring stall
+  light #ffb070 0.4 1.3 3.6 7 1.1 shadow=1
+  light #ffc070 3.0 3.1 -0.6 4 0.8 shadow=0
+  light #58e8ff 2.2 2.6 0.2 4 0.7 shadow=0
+  light #ff3d9a -2.6 2.6 0.0 4 0.7 shadow=0
+  light #ffc070 -3.9 3.4 -1.0 4 0.8 shadow=0
+}
+
+// ---------------------------------------------------------------- screens
+
+scene counter {
+  sky #05070d 0.008 0.012
+  sun #6f86c8 0.10 -0.3 0.8 -0.4
+  camera 0.62 1.52 1.72 -0.12 1.08 0.40 40
+  place World
+  rig night_street
+  response pbr
+}
+
+scene toon {
+  sky #0a0d1c 0.10
+  sun #6f86c8 0.10 -0.3 0.8 -0.4
+  camera 2.3 1.7 6.3 -0.5 1.42 -0.3 42
+  place World
+  rig night_street
+  response toon {
+    bands 4
+    softness 0.06
+    shadow_tint #1a1640
+    ink_width 1.2
+    ink_color #05050a
+    gi_weight 1.0
+  }
+}
+
+scene main {
+  sky #05070d 0.008 0.012
+  sun #6f86c8 0.10 -0.3 0.8 -0.4
+  camera 2.3 1.7 6.3 -0.5 1.42 -0.3 42
+  timeline duration=6 fps=24 loop=1
+  place World
+  rig night_street
+  response pbr
+}

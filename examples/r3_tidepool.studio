@@ -1,0 +1,681 @@
+// Round 3 scene: "Low Tide" - a macro view into a rocky tide pool.
+// A small octopus half-emerged from a crevice, anemones, purple urchins, two nudibranchs,
+// limpets, barnacles, mussels, a hermit crab, coralline crusts and kelp, under a thin
+// rippled sheet of clear water. Organic-modeling stress test: SDF smooth CSG, parametric
+// sweeps driven by closed-form curves (`fn`), scatter on curved SDF rock, sss/trans materials.
+// Animated: arms curl, anemone tentacles sway, kelp waves, water ripples (timeline 6 s loop).
+
+verify {
+  tol_mm = 1.0
+  gap_mm = 5.0
+  ignore_same_parent = 1
+  ignore_scatter_overlaps = 1
+}
+
+// ---------------------------------------------------------------- constants
+const PA = 0.27        // pool half-extent in X
+const PB = 0.20        // pool half-extent in Z
+const PD = 0.115       // pool depth below PY
+const PY = 0.012       // pool ellipsoid centre height
+const WL = -0.026      // water level
+const OX = -0.105      // octopus body position
+const OZ = -0.150
+
+// Analytic pool floor (the carved ellipsoid), used to lay creatures on the bottom.
+fn floor_y(x, z) = PY - PD * sqrt(max(0.03, 1 - (x / PA) ** 2 - (z / PB) ** 2))
+
+// Tentacle centreline in its own frame: heads straight for a point L away, then winds
+// into a tightening spiral around it. u in 0..1, c = total curl in degrees.
+fn rho(u) = (1 - u) ** 1.5
+fn psi(u, c) = c * u ** 2.5
+fn tl_x(u, L, c) = L * (1 - rho(u) * cos(psi(u, c)))
+fn tl_z(u, L, c, s) = s * L * rho(u) * sin(psi(u, c))
+fn arm_r(u, r0) = r0 * (1 - u) ** 0.85 + 0.0012
+// World-space arm centreline: root (bx,bz), heading ang, hugging the pool floor.
+fn arm_wx(u, bx, ang, L, c, s) = bx + cos(ang) * tl_x(u, L, c) - sin(ang) * tl_z(u, L, c, s)
+fn arm_wz(u, bz, ang, L, c, s) = bz + sin(ang) * tl_x(u, L, c) + cos(ang) * tl_z(u, L, c, s)
+fn arm_wy(u, bx, bz, ang, L, c, s, lift, r0) = floor_y(arm_wx(u, bx, ang, L, c, s), arm_wz(u, bz, ang, L, c, s)) + arm_r(u, r0) * 0.9 + 0.022 * (1 - u) ** 5 + lift * u ** 2
+const ROOT_U = 0.22    // arm fraction that is part of the body SDF (smooth-unioned root)
+const BODY_Y = 0.034   // octopus body centre above the floor
+
+// ---------------------------------------------------------------- materials
+mat rock {
+  base stone
+  let n = fbm(wx * 9.0, wy * 9.0, wz * 9.0)
+  let fine = fbm(wx * 70.0, wy * 70.0, wz * 70.0)
+  let wet = smooth(0.030, -0.005, wy - WL + n * 0.012)
+  let wp = fbm(wx * 11.0, wy * 11.0, wz * 11.0) * 2.4
+  let crack = smooth(0.05, 0.0, voronoi(wx * 13.0 + wp, wy * 13.0 - wp, wz * 13.0 + wp * 0.7).edge) * smooth(0.35, 0.6, n)
+  let dry = mix(mix(#3a3631, #6b6256, n), #24211e, crack * 0.45)
+  let speck = step(0.86, voronoi(wx * 1100.0, wy * 1100.0, wz * 1100.0).cell)
+  color = mix(mix(dry, #2c2e2d, wet * 0.72) * (0.55 + fine * 0.9), #aaa293, speck * 0.35 * (1 - wet))
+  let splash = wet * smooth(-0.012, 0.0, wy - WL)      // glossy only in the wet band above water
+  rough = mix(0.86, 0.30, splash)
+  coat = splash * 0.7
+  bump = fine * 0.6
+  // coralline algae crusts: pink-mauve lichen-like patches, mostly below the waterline
+  layer coralline {
+    mask smooth(0.56, 0.66, fbm(wx * 16.0 + 3.1, wy * 16.0, wz * 16.0 - 1.7)) * smooth(0.01, -0.02, wy - WL) * smooth(0.40, 0.34, abs(wx)) * smooth(0.32, 0.27, abs(wz))
+    color = mix(#c66a8c, #e7a3b4, voronoi(wx * 90.0, wy * 90.0, wz * 90.0).edge)
+    rough = 0.55
+  }
+  // shell grit and pebbles settled on the flat pool bottom
+  layer grit {
+    mask smooth(0.0, -0.02, wy - WL) * smooth(0.55, 0.85, ny) * smooth(0.35, 0.6, fbm(wx * 30.0, wy * 30.0, wz * 30.0))
+    color = mix(#4a4238, #a89c82, voronoi(wx * 420.0, wy * 420.0, wz * 420.0).cell)
+    rough = 0.8
+  }
+  // green algal film near the splash line
+  layer algae {
+    mask smooth(0.52, 0.70, fbm(wx * 22.0 - 5.0, wy * 30.0, wz * 22.0 + 2.0)) * smooth(0.028, 0.004, abs(wy - WL - 0.012))
+    color = #4f6a2a
+    rough = 0.5
+  }
+  grime 0.35 color=#1c1b18
+}
+
+mat sand {
+  let g = noise(wx * 900.0, wy * 900.0, wz * 900.0)
+  color = mix(#b9a888, #e2d6b8, g)
+  rough = 0.9
+  bump = g * 0.5
+}
+
+mat water {
+  color = #8fd0c8
+  rough = 0.03
+  trans = 0.96
+  ior = 1.33
+}
+
+mat octo_skin {
+  base skin
+  let cells = voronoi(wx * 120.0, wy * 120.0, wz * 120.0)
+  let blotch = fbm(wx * 38.0, wy * 38.0, wz * 38.0)
+  let spot = smooth(0.22, 0.06, cells.dist)
+  let retic = smooth(0.5, 0.75, fbm(wx * 150.0, wy * 150.0, wz * 150.0))
+  let top = mix(mix(#8a2c1c, #cf6038, blotch), #6e2418, retic * 0.5)
+  color = mix(mix(top, #f1c9a0, spot * 0.6), #efc4a6, smooth(-0.25, -0.85, ny))
+  rough = 0.30
+  sss = 0.65
+  coat = 0.7
+  coat_rough = 0.12
+  bump = spot * 0.8
+}
+mat octo_sucker #f3ddd0 rough=0.35 sss=0.7 coat=0.5
+mat eye_gold #d6b25a rough=0.18 coat=1.0
+mat eye_black #050505 rough=0.08 coat=1.0
+
+mat anemone_col {
+  base skin
+  color = mix(#7a2f3c, #c4525a, fbm(wx * 60.0, wy * 20.0, wz * 60.0))
+  rough = 0.3
+  sss = 0.6
+  coat = 0.6
+}
+mat anemone_tent {
+  base skin
+  color = mix(#e2567a, #ffd9e4, smooth(0.55, 1.0, v))
+  rough = 0.25
+  sss = 0.9
+  trans = 0.25
+  coat = 0.5
+  emit = 0.06
+}
+mat anemone_green {
+  base skin
+  color = mix(#3fa77a, #d8ffd0, smooth(0.5, 1.0, v))
+  rough = 0.25
+  sss = 0.9
+  trans = 0.25
+  coat = 0.5
+  emit = 0.08
+}
+mat anemone_mouth #f4b56a rough=0.3 sss=0.8 coat=0.5
+
+mat urchin_test {
+  color = mix(#3b1d5e, #6a3aa0, fbm(wx * 120.0, wy * 120.0, wz * 120.0))
+  rough = 0.45
+  bump = voronoi(wx * 300.0, wy * 300.0, wz * 300.0).dist
+}
+mat urchin_spine {
+  color = mix(#4a2478, #b48be0, smooth(0.6, 1.0, v))
+  rough = 0.35
+  coat = 0.4
+}
+
+mat nudi_blue {
+  base skin
+  // local-space pattern so both animals carry the same livery: electric blue with a
+  // black-bordered yellow dorsal stripe and spots
+  let stripe = smooth(0.0045, 0.0030, abs(z))
+  let rim = smooth(0.0065, 0.0045, abs(z)) - stripe
+  let dots = smooth(0.30, 0.18, voronoi(x * 260.0, y * 60.0, z * 260.0).dist) * (1 - stripe - rim)
+  color = mix(mix(mix(#1b49d8, #ffd21f, stripe), #05060c, clamp(rim, 0, 1)), #ff9a1a, clamp(dots, 0, 1))
+  rough = 0.22
+  sss = 0.7
+  coat = 0.9
+  coat_rough = 0.08
+}
+mat nudi_white {
+  base skin
+  let dots = smooth(0.34, 0.20, voronoi(x * 220.0, y * 220.0, z * 220.0).dist)
+  let skirt = smooth(0.004, 0.0005, y)
+  color = mix(mix(#f6f1e6, #ff6a1f, skirt), #c9143c, dots * (1 - skirt))
+  rough = 0.25
+  sss = 0.8
+  coat = 0.8
+  bump = dots
+}
+mat nudi_orange #ff7a1c rough=0.3 sss=0.8 emit=0.05
+mat nudi_gill {
+  base skin
+  color = mix(#ffffff, #ff5a2a, smooth(0.3, 1.0, v))
+  rough = 0.3
+  sss = 0.9
+  trans = 0.2
+}
+
+mat limpet_shell {
+  // radial ribs in local space
+  let ribs = sin(atan2(z, x) * 14.0) * 0.5 + 0.5
+  color = mix(#857a66, #ab9f84, ribs * 0.6) * (0.75 + 0.25 * fbm(wx * 150.0, wy * 150.0, wz * 150.0))
+  rough = 0.7
+  bump = ribs
+}
+mat barnacle_shell {
+  let ribs = sin(atan2(z, x) * 9.0) * 0.5 + 0.5
+  color = mix(#8d8778, #c2bcad, ribs)
+  rough = 0.85
+  bump = ribs
+}
+mat barnacle_dark #2b2620 rough=0.6
+mat mussel_shell {
+  let growth = sin(length(vec3(x, y * 0.5, z + 0.012)) * 9.0e4) * 0.5 + 0.5
+  color = mix(#0b101c, #1d2d52, growth * 0.35 + fbm(wx * 80.0, wy * 80.0, wz * 80.0) * 0.5)
+  rough = 0.28
+  coat = 0.7
+}
+mat hermit_shell {
+  let band = sin(v * 360.0 * 2.0 + u * 360.0 * 9.0) * 0.5 + 0.5
+  color = mix(#e9d3ac, #a2562a, smooth(0.35, 0.65, band))
+  rough = 0.35
+  coat = 0.6
+}
+mat crab_red {
+  base skin
+  color = mix(#c2391d, #f08a3a, fbm(wx * 200.0, wy * 200.0, wz * 200.0))
+  rough = 0.3
+  coat = 0.6
+  sss = 0.3
+}
+
+mat kelp {
+  let vein = smooth(0.06, 0.0, abs(v - 0.5))
+  color = mix(mix(#2c350a, #5a4a10, fbm(wx * 40.0, wy * 40.0, wz * 40.0)), #39410f, vein)
+  rough = 0.22
+  sss = 0.8
+  trans = 0.18
+  coat = 0.9
+  // GPU sway: more at the free end (u -> 1)
+  deform_y = 0.004 * u * sin(t * 120.0 + u * 400.0)
+  deform_x = 0.006 * u * u * sin(t * 60.0 + u * 200.0)
+}
+
+// ---------------------------------------------------------------- creatures
+
+// One octopus arm, authored directly in world space so it can hug the analytic pool floor.
+// (bx,bz) root, ang heading, len, curl degrees, side = +1/-1 curl handedness,
+// lift raises the tip off the floor, ph = animation phase.
+def tentacle bx=0 bz=0 ang=0 len=0.15 curl=420 side=1 lift=0 r0=0.011 ph=0 suckers=14 {
+  let c = curl + 45 * sin(t * 60 + ph)
+  let ca = cos(ang)
+  let sa = sin(ang)
+  // The first ROOT_U of the arm lives in the octopus body SDF; the sweep carries on from there.
+  sweep octo_skin 56 (arm_r(ROOT_U * 0.9 + (1 - ROOT_U * 0.9) * u, r0)) \
+    (arm_wx(ROOT_U * 0.9 + (1 - ROOT_U * 0.9) * u, bx, ang, len, c, side)) \
+    (arm_wy(ROOT_U * 0.9 + (1 - ROOT_U * 0.9) * u, bx, bz, ang, len, c, side, lift, r0)) \
+    (arm_wz(ROOT_U * 0.9 + (1 - ROOT_U * 0.9) * u, bz, ang, len, c, side)) n=10
+  // two rows of suckers on the inside of the curl
+  for i suckers {
+    let uu = (i + 0.6) / (suckers + 0.4)
+    let rr = arm_r(uu, r0)
+    let px = tl_x(uu, len, c)
+    let pz = tl_z(uu, len, c, side)
+    // unit vector pointing at the spiral centre, in the arm frame
+    let ix = cos(psi(uu, c))
+    let iz = -side * sin(psi(uu, c))
+    let qx = px + ix * rr * 0.80
+    let qz = pz + iz * rr * 0.80
+    let wxp = bx + ca * qx - sa * qz
+    let wzp = bz + sa * qx + ca * qz
+    let wyp = floor_y(bx + ca * px - sa * pz, bz + sa * px + ca * pz) + rr * 0.9 + 0.022 * (1 - uu) ** 5 + lift * uu ** 2
+    ball octo_sucker wxp (wyp+rr*0.42) wzp (rr*0.36)
+    ball octo_sucker wxp (wyp-rr*0.10) wzp (rr*0.36)
+  }
+}
+
+def octopus {
+  // mantle + head + eye turrets, smooth-unioned and lightly pebbled
+  let BY = floor_y(OX, OZ) + BODY_Y
+  sdf octo_skin res=110 OX BY OZ {
+    displace fbm 40.0 0.0008 {
+      smin 0.016 {
+        ball -0.022 0.012 -0.040 0.036 0.032 0.046     // mantle sack, back in the crevice
+        ball 0 0 0 0.030 0.026 0.030                   // head
+        ball 0.004 -0.016 0.016 0.042 0.017 0.040      // arm crown / web
+        mirror x {
+          ball 0.021 0.020 0.008 0.0105                // eye turrets
+        }
+        capsule 0.026 -0.004 -0.012 0.040 -0.002 -0.020 0.006   // siphon
+        // arm roots: the same centrelines as the six `tentacle` calls below, as capsule chains,
+        // so the arms grow out of the head through the smooth union instead of intersecting it
+        for k 6 {
+          let ua = ROOT_U * k / 6
+          let ub = ROOT_U * (k + 1) / 6
+          capsule (arm_wx(ua, OX+0.020, 22, 0.112, 430 + 45 * sin(t * 60 + 0), -1) - OX) (arm_wy(ua, OX+0.020, OZ+0.020, 22, 0.112, 430 + 45 * sin(t * 60 + 0), -1, 0.032, 0.011) - BY) (arm_wz(ua, OZ+0.020, 22, 0.112, 430 + 45 * sin(t * 60 + 0), -1) - OZ) \
+                  (arm_wx(ub, OX+0.020, 22, 0.112, 430 + 45 * sin(t * 60 + 0), -1) - OX) (arm_wy(ub, OX+0.020, OZ+0.020, 22, 0.112, 430 + 45 * sin(t * 60 + 0), -1, 0.032, 0.011) - BY) (arm_wz(ub, OZ+0.020, 22, 0.112, 430 + 45 * sin(t * 60 + 0), -1) - OZ) (arm_r(ub, 0.011) * 1.04)
+        }
+        for k 6 {
+          let ua = ROOT_U * k / 6
+          let ub = ROOT_U * (k + 1) / 6
+          capsule (arm_wx(ua, OX+0.014, 48, 0.150, 520 + 45 * sin(t * 60 + 70), -1) - OX) (arm_wy(ua, OX+0.014, OZ+0.026, 48, 0.150, 520 + 45 * sin(t * 60 + 70), -1, 0.018, 0.011) - BY) (arm_wz(ua, OZ+0.026, 48, 0.150, 520 + 45 * sin(t * 60 + 70), -1) - OZ) \
+                  (arm_wx(ub, OX+0.014, 48, 0.150, 520 + 45 * sin(t * 60 + 70), -1) - OX) (arm_wy(ub, OX+0.014, OZ+0.026, 48, 0.150, 520 + 45 * sin(t * 60 + 70), -1, 0.018, 0.011) - BY) (arm_wz(ub, OZ+0.026, 48, 0.150, 520 + 45 * sin(t * 60 + 70), -1) - OZ) (arm_r(ub, 0.011) * 1.04)
+        }
+        for k 6 {
+          let ua = ROOT_U * k / 6
+          let ub = ROOT_U * (k + 1) / 6
+          capsule (arm_wx(ua, OX+0.004, 78, 0.185, 400 + 45 * sin(t * 60 + 140), 1) - OX) (arm_wy(ua, OX+0.004, OZ+0.030, 78, 0.185, 400 + 45 * sin(t * 60 + 140), 1, 0, 0.011) - BY) (arm_wz(ua, OZ+0.030, 78, 0.185, 400 + 45 * sin(t * 60 + 140), 1) - OZ) \
+                  (arm_wx(ub, OX+0.004, 78, 0.185, 400 + 45 * sin(t * 60 + 140), 1) - OX) (arm_wy(ub, OX+0.004, OZ+0.030, 78, 0.185, 400 + 45 * sin(t * 60 + 140), 1, 0, 0.011) - BY) (arm_wz(ub, OZ+0.030, 78, 0.185, 400 + 45 * sin(t * 60 + 140), 1) - OZ) (arm_r(ub, 0.011) * 1.04)
+        }
+        for k 6 {
+          let ua = ROOT_U * k / 6
+          let ub = ROOT_U * (k + 1) / 6
+          capsule (arm_wx(ua, OX-0.006, 104, 0.095, 560 + 45 * sin(t * 60 + 200), 1) - OX) (arm_wy(ua, OX-0.006, OZ+0.030, 104, 0.095, 560 + 45 * sin(t * 60 + 200), 1, 0.046, 0.011) - BY) (arm_wz(ua, OZ+0.030, 104, 0.095, 560 + 45 * sin(t * 60 + 200), 1) - OZ) \
+                  (arm_wx(ub, OX-0.006, 104, 0.095, 560 + 45 * sin(t * 60 + 200), 1) - OX) (arm_wy(ub, OX-0.006, OZ+0.030, 104, 0.095, 560 + 45 * sin(t * 60 + 200), 1, 0.046, 0.011) - BY) (arm_wz(ub, OZ+0.030, 104, 0.095, 560 + 45 * sin(t * 60 + 200), 1) - OZ) (arm_r(ub, 0.011) * 1.04)
+        }
+        for k 6 {
+          let ua = ROOT_U * k / 6
+          let ub = ROOT_U * (k + 1) / 6
+          capsule (arm_wx(ua, OX-0.016, 128, 0.120, 380 + 45 * sin(t * 60 + 260), 1) - OX) (arm_wy(ua, OX-0.016, OZ+0.024, 128, 0.120, 380 + 45 * sin(t * 60 + 260), 1, 0, 0.011) - BY) (arm_wz(ua, OZ+0.024, 128, 0.120, 380 + 45 * sin(t * 60 + 260), 1) - OZ) \
+                  (arm_wx(ub, OX-0.016, 128, 0.120, 380 + 45 * sin(t * 60 + 260), 1) - OX) (arm_wy(ub, OX-0.016, OZ+0.024, 128, 0.120, 380 + 45 * sin(t * 60 + 260), 1, 0, 0.011) - BY) (arm_wz(ub, OZ+0.024, 128, 0.120, 380 + 45 * sin(t * 60 + 260), 1) - OZ) (arm_r(ub, 0.011) * 1.04)
+        }
+        for k 6 {
+          let ua = ROOT_U * k / 6
+          let ub = ROOT_U * (k + 1) / 6
+          capsule (arm_wx(ua, OX+0.026, -6, 0.085, 470 + 45 * sin(t * 60 + 320), -1) - OX) (arm_wy(ua, OX+0.026, OZ+0.008, -6, 0.085, 470 + 45 * sin(t * 60 + 320), -1, 0.012, 0.011) - BY) (arm_wz(ua, OZ+0.008, -6, 0.085, 470 + 45 * sin(t * 60 + 320), -1) - OZ) \
+                  (arm_wx(ub, OX+0.026, -6, 0.085, 470 + 45 * sin(t * 60 + 320), -1) - OX) (arm_wy(ub, OX+0.026, OZ+0.008, -6, 0.085, 470 + 45 * sin(t * 60 + 320), -1, 0.012, 0.011) - BY) (arm_wz(ub, OZ+0.008, -6, 0.085, 470 + 45 * sin(t * 60 + 320), -1) - OZ) (arm_r(ub, 0.011) * 1.04)
+        }
+      }
+    }
+  }
+  at OX BY OZ {
+    mirror x {
+      ball eye_gold 0.0235 0.0215 0.0115 0.0078
+      ball eye_black 0.0284 0.0232 0.0154 0.0032 0.0014 0.0042
+    }
+  }
+  tentacle bx=OX+0.020 bz=OZ+0.020 ang=22  len=0.112 curl=430 side=-1 ph=0 lift=0.032
+  tentacle bx=OX+0.014 bz=OZ+0.026 ang=48  len=0.150 curl=520 side=-1 ph=70 lift=0.018
+  tentacle bx=OX+0.004 bz=OZ+0.030 ang=78  len=0.185 curl=400 side=1  ph=140
+  tentacle bx=OX-0.006 bz=OZ+0.030 ang=104 len=0.095 curl=560 side=1  ph=200 lift=0.046
+  tentacle bx=OX-0.016 bz=OZ+0.024 ang=128 len=0.120 curl=380 side=1  ph=260
+  tentacle bx=OX+0.026 bz=OZ+0.008 ang=-6  len=0.085 curl=470 side=-1 ph=320 lift=0.012
+}
+
+// Sea anemone: n tentacles per whorl, open 0..1 (0 = closed bud, 1 = fully spread).
+def anemone n=18 open=1 h=0.030 r=0.020 tent=anemone_tent ph=0 {
+  lathe anemone_col 0,0 r*1.15,0 r*1.05,h*0.15 r*0.82,h*0.55 r*0.90,h*0.90 r*1.02,h r*0.6,h*1.04 0,h*0.98 n=28
+  disc anemone_mouth 0 (h*1.035) 0 (r*0.34) h=0.002
+  for k 3 {
+    let rr = r * (0.95 - k * 0.20)
+    let tl = r * (1.55 - k * 0.30)
+    let spread = (35 + 40 * open - k * 22 * open)
+    radial n start=k*7 {
+      let sw = 9 * sin(t * 60 + a * 2 + ph + k * 40)
+      sweep tent 9 (0.0022 * (1 - u * 0.65)) \
+        (rr + tl * u * sin(spread * (0.35 + 0.65 * u) + sw * u)) \
+        (h + tl * u * cos(spread * (0.35 + 0.65 * u) + sw * u)) \
+        (tl * 0.10 * u * u * sin(t * 60 + a + ph)) n=6
+    }
+  }
+}
+
+// Purple urchin: flattened test + Fibonacci-sphere spines.
+def urchin r=0.014 spines=90 sl=0.020 {
+  ball urchin_test 0 (r*0.8) 0 r (r*0.8) r
+  for i spines {
+    let yy = 1 - (i + 0.5) / spines * 1.55          // skip the underside
+    let rad = sqrt(max(0, 1 - yy * yy))
+    let th = i * 137.508
+    let dx = rad * cos(th)
+    let dz = rad * sin(th)
+    let L = sl * (0.8 + 0.4 * rand(i * 7.31))
+    rod urchin_spine (dx*r*0.9) (r*0.8+yy*r*0.72) (dz*r*0.9) (dx*(r+L)) (r*0.8+yy*(r*0.8+L)) (dz*(r+L)) 0.0011 0.00018
+  }
+}
+
+// Dorid nudibranch, head toward +X. len ~ body length.
+def nudibranch len=0.045 body=nudi_blue trim=nudi_orange {
+  sdf body res=52 {
+    smin 0.006 {
+      ball 0 0.0070 0 (len*0.50) 0.0068 0.0090            // notum
+      ball 0 0.0022 0 (len*0.56) 0.0024 0.0125            // mantle skirt / foot
+      ball (len*0.36) 0.0060 0 0.0090 0.0058 0.0088       // head bulge
+      capsule (-len*0.30) 0.0050 0 (-len*0.62) 0.0020 0 0.0034   // tail
+    }
+  }
+  // rhinophores
+  mirror z {
+    rod trim (len*0.36) 0.010 0.0040 (len*0.42) 0.0205 0.0062 0.0015 0.0006
+    for k 5 {
+      ring trim (len*(0.375+k*0.009)) (0.0125+k*0.0016) (0.0044+k*0.0004) (0.0017-k*0.0002) 0.00045 n=10
+    }
+  }
+  // branchial plume: frilly gill tuft toward the tail
+  at (-len*0.24) 0.0125 0 {
+    radial 9 {
+      sweep nudi_gill 8 (0.0011 * (1 - u * 0.6)) \
+        (0.0015 + 0.0075 * u * sin(30 + 55 * u)) \
+        (0.0090 * u * cos(20 + 50 * u) + 0.0008 * sin(t * 90 + a) * u) \
+        (0.0012 * sin(u * 540)) n=5
+    }
+  }
+}
+
+def limpet r=0.011 {
+  lathe limpet_shell 0,0 r,0 r*0.96,r*0.10 r*0.55,r*0.42 r*0.16,r*0.62 0,r*0.66 n=22
+}
+
+def barnacle r=0.0055 {
+  lathe barnacle_shell 0,0 r,0 r*0.92,r*0.25 r*0.55,r*1.05 r*0.42,r*1.10 r*0.34,r*0.95 r*0.30,r*0.55 0,r*0.50 n=9 sharp=20
+  disc barnacle_dark 0 (r*0.56) 0 (r*0.30) h=0.0006 n=9
+}
+
+def barnacle_cluster {
+  barnacle r=0.0060
+  at 0.010 0 0.003 { barnacle r=0.0048 }
+  at -0.004 0 0.010 { barnacle r=0.0052 }
+  at -0.009 0 -0.004 { barnacle r=0.0042 }
+  at 0.004 0 -0.010 { barnacle r=0.0050 }
+  at 0.013 0 -0.008 { barnacle r=0.0036 }
+}
+
+def mussel s=1 {
+  at 0 (0.006*s) 0 s=s {
+    sdf mussel_shell res=30 {
+      smin 0.003 {
+        ball 0 0 0 0.0085 0.0070 0.0170
+        ball 0 -0.001 0.010 0.0050 0.0045 0.0090
+      }
+    }
+  }
+}
+
+// Hermit crab in a turbinate spiral shell, aperture toward +X.
+def hermit_crab {
+  // Resting port. A literal `port rest = (x,y,z) n=... t=...` is documented but rejected, so the
+  // port is borrowed from a small sole plate under the animal.
+  let sole_p = disc crab_red 0.004 h=0.0006
+  let sole = place sole_p 0.008 0.0003 0
+  port rest = sole.bottom
+  // shell: conical helix whose tube radius grows with the whorl radius
+  at 0 0.014 0 rz=-28 {
+    sweep hermit_shell 120 (0.0012 + 0.0098 * u ** 1.3) \
+      (0.0105 * u ** 1.25 * cos(u * 1260)) \
+      (0.030 * (1 - u) ** 1.1 - 0.012) \
+      (0.0105 * u ** 1.25 * sin(u * 1260)) n=14
+  }
+  // body peeking out
+  ball crab_red 0.016 0.008 0.004 0.007 0.005 0.006
+  mirror z {
+    // eyestalks
+    rod crab_red 0.019 0.010 0.0020 0.024 0.0165 0.0034 0.0006
+    ball eye_black 0.0242 0.0170 0.0035 0.0011
+    // antennae
+    tube crab_red 0.0003 0.021,0.010,0.001 0.030,0.016,0.004 0.040,0.012,0.009 n=5
+  }
+  // walking legs
+  for k 2 {
+    for sg -1, 1 {
+      tube crab_red 0.0016 0.014,0.007,sg*0.006:0.0018 0.022+k*0.004,0.011,sg*(0.012+k*0.004):0.0015 0.027+k*0.006,0.004,sg*(0.017+k*0.005):0.0011 0.029+k*0.007,0.0004,sg*(0.019+k*0.006):0.0004 n=6
+    }
+  }
+  // claws
+  // big claw waves on a joint; the small one stays tucked
+  joint big_claw at (0.020, 0.0050, 0.0080) axis=(0, 0, 1) angle=14 + 14 * sin(t * 120) {
+    ball crab_red 0.026 0.0048 0.0085 0.0062 0.0042 0.0046
+    rod crab_red 0.030 0.0050 0.0085 0.0365 0.0030 0.0080 0.0022 0.0004
+  }
+  ball crab_red 0.025 0.0042 -0.0070 0.0046 0.0032 0.0036
+  rod crab_red 0.028 0.0044 -0.0070 0.0330 0.0026 -0.0066 0.0017 0.0004
+}
+
+def kelp_frond len=0.20 w=0.022 bend=40 {
+  // ribbon: u along the blade, v across; ruffled margins
+  surface kelp 40 7 \
+    (len * u * cos(bend * u * 0.5)) \
+    (0.0035 * sin(u * 1500 + v * 200) * abs(v - 0.5) * 2 + 0.0015 * sin(u * 420)) \
+    ((v - 0.5) * w * sin(u * 168 + 10) ** 0.6 + len * u * sin(bend * u) * 0.45) thickness=0.0010
+}
+
+// ---------------------------------------------------------------- lighting
+rig low_sun {
+  subject tide
+  frame world
+  key  az=-52 elev=27 dist=3.0 ev=0.9 color=#ffe9c8 kind=sun
+  fill az=70  elev=30 dist=3.0 ratio=0.22 color=#bcd8ff
+  rim  az=170 elev=24 dist=2.6 ratio=0.55 color=#fff1d8
+  ambient 0.05
+}
+
+// ---------------------------------------------------------------- scene
+// Everything physical lives in one def so several scenes (cameras) can share it.
+def tidepool {
+  group tide {
+    // The basin is a part template so later statements can raycast onto it with project().
+    let basin_p = sdf rock res=150 {
+      sdiff 0.03 {
+        displace fbm 24.0 0.005 seed=5 {
+          displace fbm 7.0 0.016 seed=11 {
+            smin 0.06 {
+              box 0 -0.12 0 0.86 0.25 0.70
+              ball -0.30 0.05 -0.24 0.17 0.15 0.14      // back-left shoulder (crevice roof)
+              ball 0.12 0.03 -0.30 0.24 0.11 0.10       // back ledge
+              ball -0.08 0.05 -0.33 0.16 0.14 0.09       // ridge behind the crevice
+              ball 0.37 0.03 -0.08 0.10 0.10 0.20       // right shoulder
+              ball -0.37 0.00 0.12 0.09 0.05 0.16
+              ball 0.20 -0.01 0.30 0.20 0.04 0.07       // low front lip
+            }
+          }
+        }
+        ball 0 PY 0 PA PD PB                           // the pool
+        ball 0.17 PY 0.10 0.12 (PD*0.9) 0.12           // lobe toward front-right
+        capsule OX -0.035 (OZ+0.01) (OX-0.05) -0.020 (OZ-0.13) 0.050   // octopus crevice
+      }
+    }
+    group rockwork {
+      let basin = place basin_p 0 0 0
+    }
+
+    // Barnacle clusters and mussels live above the waterline only. scatter has no height
+    // filter, so these are projected onto the rock one by one and kept when the hit is dry.
+    group barnacles {
+      for i 110 {
+        let px = (rand(i * 3.17 + 1) - 0.5) * 0.84
+        let pz = (rand(i * 5.71 + 2) - 0.5) * 0.66
+        let f = project((px, 0.4, pz), on=basin, dir=(0, -1, 0))
+        if f.p.y > WL + 0.012 {
+          let bc = attach barnacle_cluster.bottom to f spin=i*47
+        }
+      }
+    }
+    group mussels {
+      for i 46 {
+        let ang = rand(i * 2.3 + 9) * 360
+        let rr = 0.022 * sqrt(rand(i * 7.7 + 4))
+        let px = -0.285 + rr * cos(ang) * 1.3
+        let pz = -0.080 + rr * sin(ang)
+        let f = project((px, 0.4, pz), on=basin, dir=(0, -1, 0))
+        let ms = attach mussel.bottom to f spin=i*61 offset=(0,0,-0.002)
+      }
+    }
+    group limpets {
+      scatter rockwork count=60 min_dist=0.035 slope_max=75 align=normal smin=0.6 smax=1.25 seed=4 exclude=barnacles,mussels exclude_pad=0.01 {
+        limpet
+      }
+    }
+
+    octopus
+
+    // Floor dwellers are raycast onto the real rock and mated to its surface normal,
+    // so they tilt with the slope instead of sinking into it.
+    group anemones {
+      let a1 = project((0.105, 0.2, -0.085), on=basin, dir=(0, -1, 0))
+      let a2 = project((0.165, 0.2, -0.030), on=basin, dir=(0, -1, 0))
+      let a3 = project((0.060, 0.2, -0.140), on=basin, dir=(0, -1, 0))
+      let a4 = project((-0.205, 0.2, 0.035), on=basin, dir=(0, -1, 0))
+      let an1 = attach anemone(n=20, open=1.0, h=0.034, r=0.022).bottom to a1 offset=(0,0,-0.003)
+      let an2 = attach anemone(n=16, open=0.85, h=0.026, r=0.016, tent=anemone_green, ph=90).bottom to a2 offset=(0,0,-0.003)
+      let an3 = attach anemone(n=14, open=0.6, h=0.022, r=0.013, tent=anemone_green, ph=200).bottom to a3 offset=(0,0,-0.003)
+      let an4 = attach anemone(n=16, open=0.9, h=0.026, r=0.017, ph=140).bottom to a4 offset=(0,0,-0.003)
+    }
+
+    group urchins {
+      let u1 = project((0.060, 0.2, 0.035), on=basin, dir=(0, -1, 0))
+      let u2 = project((0.118, 0.2, 0.045), on=basin, dir=(0, -1, 0))
+      let u3 = project((-0.150, 0.2, 0.110), on=basin, dir=(0, -1, 0))
+      at u1.p { urchin r=0.016 sl=0.022 }
+      at u2.p { urchin r=0.012 sl=0.018 spines=70 }
+      at u3.p rz=-20 { urchin r=0.013 sl=0.017 spines=70 }
+    }
+
+    group nudibranchs {
+      let n1 = project((-0.030, 0.2, 0.118), on=basin, dir=(0, -1, 0))
+      let n2 = project((0.038, 0.2, 0.128), on=basin, dir=(0, -1, 0))
+      let nb1 = attach nudibranch(len=0.050).bottom to n1 spin=28
+      let nb2 = attach nudibranch(len=0.042, body=nudi_white, trim=nudi_orange).bottom to n2 spin=-150
+    }
+
+    group crab {
+      let cf = project((0.120, 0.2, 0.120), on=basin, dir=(0, -1, 0))
+      // hermit_crab exports its own resting port; the derived `bottom` port tipped it over
+      let hc = attach hermit_crab.rest to cf spin=150 offset=(0,0,0.004)
+    }
+  }
+
+  group kelp_bed bounds=0 {
+    at 0.275 (WL+0.004) -0.030 {
+      ball kelp 0 -0.004 0 0.010 0.008 0.010
+      at 0 0 0 ry=212 { kelp_frond len=0.19 w=0.026 bend=38 }
+      at 0 0 0 ry=238 { kelp_frond len=0.15 w=0.022 bend=-30 }
+      at 0 0 0 ry=262 { kelp_frond len=0.17 w=0.020 bend=24 }
+      at 0 0 0 ry=188 { kelp_frond len=0.11 w=0.018 bend=-42 }
+    }
+  }
+
+  // thin water sheet with animated cross-ripples (geometry is re-evaluated per frame)
+  group water_sheet bounds=0 {
+    surface water 90 70 \
+      ((u - 0.5) * 0.66) \
+      (WL + 0.0020 * sin(hypot(u - 0.30, v - 0.25) * 360 * 18 - t * 240) * (1 - smooth(0.0, 0.40, hypot(u - 0.30, v - 0.25))) + 0.0014 * sin(hypot(u - 0.72, v - 0.62) * 360 * 20 - t * 240) * (1 - smooth(0.0, 0.30, hypot(u - 0.72, v - 0.62))) + 0.0006 * sin(u * 360 * 9 + v * 360 * 5 + t * 120)) \
+      ((v - 0.5) * 0.52)
+  }
+}
+
+scene main {
+  timeline duration=6 fps=24 loop=1
+  sky #7d99b0 0.09 0.0
+  rig low_sun
+  camera 0.14 0.21 0.50 0.0 -0.06 -0.03 36
+  // The path tracer does not carry sun/rig light through the transmissive water sheet,
+  // so the pool is lit from just under the surface as well.
+  light #fff0d8 -0.10 -0.034 0.03 0.6 0.45 shadow=1
+  light #e8fff8 0.12 -0.034 0.02 0.6 0.45 shadow=1
+  light #e8fff8 0.02 -0.034 0.10 0.6 0.35 shadow=0
+  light #fff0d8 0.18 -0.034 0.10 0.6 0.30 shadow=0
+  light #fff0d8 0.02 -0.034 -0.10 0.6 0.35 shadow=0
+
+  tidepool
+}
+
+scene overview {
+  timeline duration=6 fps=24 loop=1
+  sky #7d99b0 0.09 0.0
+  rig low_sun
+  camera 0.06 0.36 0.47 -0.01 -0.045 -0.02 38
+  // The path tracer does not carry sun/rig light through the transmissive water sheet,
+  // so the pool is lit from just under the surface as well.
+  light #fff0d8 -0.10 -0.034 0.03 0.6 0.45 shadow=1
+  light #e8fff8 0.12 -0.034 0.02 0.6 0.45 shadow=1
+  light #e8fff8 0.02 -0.034 0.10 0.6 0.35 shadow=0
+  light #fff0d8 0.18 -0.034 0.10 0.6 0.30 shadow=0
+  light #fff0d8 0.02 -0.034 -0.10 0.6 0.35 shadow=0
+
+  tidepool
+}
+
+scene octopus_closeup {
+  timeline duration=6 fps=24 loop=1
+  sky #7d99b0 0.09 0.0
+  rig low_sun
+  camera 0.01 0.135 0.175 -0.08 -0.045 -0.10 34
+  // The path tracer does not carry sun/rig light through the transmissive water sheet,
+  // so the pool is lit from just under the surface as well.
+  light #fff0d8 -0.10 -0.034 0.03 0.6 0.45 shadow=1
+  light #e8fff8 0.12 -0.034 0.02 0.6 0.45 shadow=1
+  light #e8fff8 0.02 -0.034 0.10 0.6 0.35 shadow=0
+  light #fff0d8 0.18 -0.034 0.10 0.6 0.30 shadow=0
+  light #fff0d8 0.02 -0.034 -0.10 0.6 0.35 shadow=0
+
+  tidepool
+}
+
+scene nudibranch_macro {
+  timeline duration=6 fps=24 loop=1
+  sky #7d99b0 0.09 0.0
+  rig low_sun
+  camera 0.045 0.080 0.225 0.004 -0.088 0.122 30
+  // The path tracer does not carry sun/rig light through the transmissive water sheet,
+  // so the pool is lit from just under the surface as well.
+  light #fff0d8 -0.10 -0.034 0.03 0.6 0.45 shadow=1
+  light #e8fff8 0.12 -0.034 0.02 0.6 0.45 shadow=1
+  light #e8fff8 0.02 -0.034 0.10 0.6 0.35 shadow=0
+  light #fff0d8 0.18 -0.034 0.10 0.6 0.30 shadow=0
+  light #fff0d8 0.02 -0.034 -0.10 0.6 0.35 shadow=0
+
+  tidepool
+}
+
+scene anemone_garden {
+  timeline duration=6 fps=24 loop=1
+  sky #7d99b0 0.09 0.0
+  rig low_sun
+  camera 0.30 0.10 0.16 0.11 -0.075 -0.04 32
+  // The path tracer does not carry sun/rig light through the transmissive water sheet,
+  // so the pool is lit from just under the surface as well.
+  light #fff0d8 -0.10 -0.034 0.03 0.6 0.45 shadow=1
+  light #e8fff8 0.12 -0.034 0.02 0.6 0.45 shadow=1
+  light #e8fff8 0.02 -0.034 0.10 0.6 0.35 shadow=0
+  light #fff0d8 0.18 -0.034 0.10 0.6 0.30 shadow=0
+  light #fff0d8 0.02 -0.034 -0.10 0.6 0.35 shadow=0
+
+  tidepool
+}
+
+// Field-guide plate: the same pool through the stylised response (toon bands + ink outlines).
+scene field_guide {
+  sky #e9e2d0 0.35 0.0
+  rig low_sun
+  response toon {
+    bands 4
+    softness 0.05
+    shadow_tint #3a4a66
+    ink_width 1.3
+    ink_color #1b1a22
+    ink_depth_tol 0.02
+    ink_normal_tol 40
+  }
+  camera 0.06 0.36 0.47 -0.01 -0.045 -0.02 38
+  tidepool
+}

@@ -1,0 +1,573 @@
+// Round 3 scene: a 19th-century Jacquard hand loom in a weaver's attic.
+// One timeline loop is two picks of the weaving cycle:
+//   treadle down -> griffe lifts the hooks selected by the current card ->
+//   shuttle crosses the shed -> batten beats -> card chain advances one card.
+// The same `lifted(i, k)` function drives which warp threads rise, which holes
+// are punched in card k, and the brocade pattern in the woven cloth.
+// Screens: `main` (attic), `exploded` (ink technical view), `detail` (head close-up).
+
+verify {
+  tol_mm = 1.5
+  gap_mm = 6.0
+  ignore_same_parent = 1
+}
+
+// ---------- shared dimensions ----------
+const NT = 160            // warp threads = Jacquard hooks (8 rows x 20 columns)
+const WPITCH = 0.00625    // warp spacing (1 m wide warp)
+const YW = 0.90           // warp line height
+const ZB = -0.85          // back (warp) beam
+const ZH = -0.15          // harness / heddle eyes / head centre
+const ZF = 0.38           // fell of the cloth
+const LIFT = 0.086        // griffe stroke
+const CYCLE = 2.5         // seconds per pick
+
+// card chain: a stadium loop, top arc wrapped over the card cylinder
+const NC = 20
+const CPITCH = 0.075
+const CR = 0.0477465     // one card pitch = a quarter turn: CPITCH = pi*CR/2
+const CA = 0.15          // pi * CR
+const CL = 0.60          // (NC*CPITCH - 2*pi*CR) / 2
+const CYC = 2.30          // cylinder axis height
+const CZC = -0.40         // cylinder axis z
+
+// pattern: 1 = hook lifted on pick k (hole punched in card k)
+fn lifted(i, k) = step(mod(abs(mod(i, 20) - 10) + abs(mod(k, 20) - 10), 10), 4.5)
+
+// weaving-cycle phases, u = fraction of the pick
+fn shed_of(u) = smooth(0.0, 0.18, u) * (1 - smooth(0.72, 0.88, u))
+fn pass_of(u) = smoother(0.22, 0.46, u)
+fn beat_of(u) = smooth(0.50, 0.60, u) * (1 - smooth(0.62, 0.74, u))
+fn adv_of(u) = smooth(0.80, 0.98, u)
+
+// stadium chain path: s = arc length from the reading face, going over the top
+fn ch_phi(s) = choose(s < CA, s / CR * 57.29578, choose(s < CA + CL, 180, choose(s < 2 * CA + CL, 180 + (s - CA - CL) / CR * 57.29578, 360)))
+fn ch_cy(s) = choose(s < CA, 0, choose(s < CA + CL, CA - s, choose(s < 2 * CA + CL, 0 - CL, s - 2 * CA - 2 * CL)))
+
+// ---------- materials ----------
+mat oak_raw {
+  base wood
+  let g = sin(wy * 90 + fbm(wx * 5, wy * 2, wz * 5) * 9) * 0.5 + 0.5
+  color = mix(#4b3220, #7a5433, g)
+  rough = 0.62
+  bump = g * 0.15
+}
+mat oak_frame extends oak_raw {
+  grime 0.45 color=#1d140c
+  wear 0.40 color=#a37a4c
+  dust 0.22 color=#b3a894
+}
+mat beech #b08a58 #8f6a3e fbm(wx*8,wy*30,wz*8) rough=0.5
+mat boxwood #d3b06a rough=0.32 coat=0.3
+mat iron_raw {
+  base metal
+  color = mix(#23262b, #3a3f47, fbm(wx * 30, wy * 30, wz * 30))
+  rough = 0.42
+  metal = 0.85
+}
+mat iron extends iron_raw {
+  wear 0.35 color=#8d939c
+  grime 0.3 color=#2a1c12
+}
+mat brass #c99a44 rough=0.3 metal=0.92
+mat lead #5f6468 rough=0.6 metal=0.6
+mat hook_wire #9aa0a6 rough=0.35 metal=0.9
+mat silk_warp #b3202c rough=0.42
+mat warp_roll {
+  color = mix(#8e1722, #c12a37, step(0.5, fract(wx * 160)))
+  rough = 0.5
+}
+mat linen_cord #d9cda9 rough=0.8
+mat gold_weft #e0b548 rough=0.35 metal=0.35
+mat card_paper #d8c79a #c2ae7c fbm(wx*40,wy*40,wz*40) rough=0.8
+mat card_hole #0d0b09 rough=0.95
+mat brocade {
+  base cloth
+  let i = floor((wx + 0.5) * 160)
+  // take-up: the web creeps forward one pick per cycle, newest pick at the fell (z = 0.38)
+  let adv = floor(t / 2.5) + smooth(0.60, 0.74, fract(t / 2.5))
+  let k = floor(adv + (1.28 - wz - wy) * 250)
+  let up = lifted(i, k)
+  let thr = 0.75 + 0.25 * sin(wx * 160 * 360)
+  color = mix(#dcae3e, #a81c2a, up) * thr
+  rough = mix(0.32, 0.6, up)
+  metal = mix(0.45, 0.0, up)
+}
+mat plank {
+  base wood
+  let b = floor(wx * 5)
+  let g = fbm(wx * 14, wy * 3, wz * 1.2 + b * 7)
+  let seam = smooth(0.0, 0.03, abs(fract(wx * 5) - 0.5) * 2 - 0.94)
+  color = mix(#5b4430, #7d6044, g) * (1 - 0.6 * seam)
+  rough = 0.75
+  dust 0.25 color=#a89c88
+}
+mat plaster {
+  base matte
+  color = mix(#c9bfa8, #ded6c2, fbm(wx * 2, wy * 2, wz * 2))
+  rough = 0.92
+  grime 0.3 color=#6b5d49
+}
+tex draft 256 {
+  clear #e9dfc3
+  for c 20 {
+    for r 20 {
+      if lifted(c, r) > 0.5 {
+        rect #a3202a 0.1+c*0.04 0.1+r*0.04 0.036 0.036
+      }
+    }
+  }
+  for g 0..20..5 {
+    line #3a2f22 0.1+g*0.04 0.1 0.1+g*0.04 0.9 0.004
+    line #3a2f22 0.1 0.1+g*0.04 0.9 0.1+g*0.04 0.004
+  }
+}
+mat draft_mat {
+  color = sample(draft, u, v)
+  rough = 0.85
+}
+mat bob_blue #27457f rough=0.45
+mat bob_green #3f6a3a rough=0.45
+mat bob_ivory #e6dcc0 rough=0.45
+mat wicker #9a7442 #6e4f2a weave(u*18,v*10) rough=0.8
+
+// ---------- small props ----------
+def Bobbin {
+  let core_p = cyl beech 0.006 0.09 n=10
+  let fl_p = cyl beech 0.022 0.006 n=16
+  let core = place core_p 0 0.045 0
+  let f0 = attach fl_p.bottom to core.bottom align=coalign
+  let f1 = attach fl_p.top to core.top align=coalign
+  port bottom = f0.bottom
+  port center = core.center
+}
+
+def Stool {
+  let seat_p = cyl beech 0.17 0.035 bevel=0.008 n=28
+  let top = place seat_p 0 0.50 0
+  radial 3 r=0.13 {
+    rod oak_raw 0 0.49 0 0.07 0 0 0.018 0.014
+  }
+  ring iron 0 0.22 0 0.165 0.006
+}
+
+// ---------- the loom ----------
+// ex = exploded-view amount (0 = assembled)
+def Loom ex=0 {
+  let pk = floor(t / CYCLE)
+  let u = fract(t / CYCLE)
+  let shed = shed_of(u)
+  let lever_a = 13 * shed
+  let gl = 0.38 * sin(lever_a)          // griffe (and selected hook) lift
+  let beat = beat_of(u)
+  let prog = pk + adv_of(u)             // card chain progress, in cards
+  let hy = 0.45 * ex                    // head raised in exploded view
+  let cz = -0.55 * ex                   // card chain pulled back
+  let bz = 1.20 * ex                    // batten pulled forward
+  let tx = 0.45 * ex                    // treadle + lever pulled sideways
+
+  group frame {
+    for sx -1, 1 {
+      for sz -1, 1 {
+        box oak_frame sx*0.80 1.0 sz*0.95 0.09 2.0 0.09 bevel=0.006
+      }
+      box oak_frame sx*0.80 2.0 0 0.09 0.09 1.99 bevel=0.006      // top side rail
+      box oak_frame sx*0.80 1.48 0 0.07 0.07 1.81 bevel=0.005     // harness rail
+      box oak_frame sx*0.80 0.80 0 0.07 0.10 1.81 bevel=0.005     // side rail
+      box oak_frame sx*0.80 0.25 0 0.07 0.08 1.81 bevel=0.005     // lower rail
+      box oak_frame sx*0.37 2.0 0 0.07 0.09 1.81 bevel=0.005      // head bearers
+      // diagonal braces with iron bolts
+      beam oak_frame sx*0.80 0.30 -0.90 sx*0.80 0.76 -0.50 0.05 0.05
+      cyl iron sx*0.848 0.80 0.95 0.012 0.008 rz=90 n=10
+      cyl iron sx*0.848 0.80 -0.95 0.012 0.008 rz=90 n=10
+    }
+    for sz -1, 1 {
+      box oak_frame 0 2.0 sz*0.95 1.51 0.09 0.09 bevel=0.006
+      box oak_frame 0 0.25 sz*0.95 1.51 0.08 0.07 bevel=0.005
+    }
+    // breast beam (cloth passes over it)
+    cyl beech 0 0.857 0.80 0.042 1.51 rz=90 n=20
+  }
+
+  group beams {
+    // warp beam with wound silk, ratchet wheel and pawl
+    cyl beech 0 0.80 ZB 0.035 1.51 rz=90 n=16
+    cyl warp_roll 0 0.80 ZB 0.099 1.04 rz=90 n=40
+    for sx -1, 1 {
+      cyl beech sx*0.535 0.80 ZB 0.125 0.02 rz=90 n=32
+    }
+    at 0.70 0.80 ZB rz=90 {
+      cyl iron 0 0 0 0.085 0.012 n=24
+      radial 16 r=0.088 {
+        box iron 0 0 0 0.018 0.012 0.010 ry=25
+      }
+    }
+    beam iron 0.70 0.90 -0.80 0.70 0.84 -0.93 0.012 0.008
+    // cloth beam with the wound brocade
+    cyl beech 0 0.60 0.70 0.03 1.51 rz=90 n=16
+    cyl brocade 0 0.60 0.70 0.072 1.0 rz=90 n=40
+    at -0.70 0.60 0.70 rz=90 {
+      cyl iron 0 0 0 0.07 0.012 n=24
+      radial 12 r=0.073 {
+        box iron 0 0 0 0.018 0.012 0.010 ry=25
+      }
+    }
+  }
+
+  group cloth {
+    // woven web from the fell to the breast beam, then down to the cloth beam
+    box brocade 0 YW+0.0005 0.59 1.0 0.003 0.42
+    beam brocade 0 0.875 0.836 0 0.645 0.762 1.0 0.003
+  }
+
+  // ----- warp, heddles, harness, hooks: one of everything per thread -----
+  // bounds=0: with these 1120 hair-thin rods included, the verifier's contact-graph budget runs
+  // out and ~1600 unrelated parts (card holes) are reported as floating. See docs/feedback/r3/loom.md.
+  group warp bounds=0 {
+    for i NT {
+      let x = (i - 79.5) * WPITCH
+      let r = mod(i, 8)
+      let c = floor(i / 8)
+      let up = lifted(i, pk) * gl
+      let ze = ZH + (r - 3.5) * 0.012          // heddle eye, staggered in 8 rows
+      let ye = YW + up
+      let hx = (c - 9.5) * 0.022                // hook position in the head
+      let hz = ZH + (r - 3.5) * 0.022
+      rod silk_warp x YW ZB x ye ze 0.0011
+      rod silk_warp x ye ze x YW ZF 0.0011
+      // mail eye + heddle cord up to the comber board
+      ball brass x ye ze 0.0026
+      rod linen_cord x ye ze x 1.515 ze 0.0008
+      // neck cord fanning in to the hook
+      rod linen_cord x 1.533 ze hx 2.045+hy+up hz 0.0008
+      // lingo cord and lead weight
+      rod linen_cord x ye ze x ye-0.30 ze 0.0007
+      rod lead x ye-0.30 ze x ye-0.42 ze 0.0028
+    }
+  }
+
+  group harness {
+    // comber board resting on the harness rails
+    box beech 0 1.524 ZH 1.67 0.018 0.14 bevel=0.002
+  }
+
+  group head {
+    at 0 hy 0 {
+      box oak_frame 0 2.06 ZH 0.84 0.03 0.30 bevel=0.004           // bottom board
+      box oak_frame 0 2.53 ZH 0.62 0.03 0.30 bevel=0.004           // top board
+      for sx -1, 1 {
+        for sz -1, 1 {
+          box oak_frame sx*0.285 2.295 ZH+sz*0.125 0.045 0.44 0.045 bevel=0.004
+        }
+      }
+      // needle board + spring box facing the card cylinder
+      box beech 0 2.30 ZH-0.135 0.50 0.075 0.02
+      box beech 0 2.30 ZH+0.135 0.50 0.085 0.03
+      for i NT {
+        let r = mod(i, 8)
+        let c = floor(i / 8)
+        let up = lifted(i, pk) * gl
+        let hx = (c - 9.5) * 0.022
+        let hz = ZH + (r - 3.5) * 0.022
+        rod hook_wire hx 2.075+up hz hx 2.36+up hz 0.0011
+        rod hook_wire hx 2.36+up hz hx+0.006 2.35+up hz 0.0011       // hook bend over the knife
+      }
+      // needles: one horizontal wire per hook row/column, poking toward the cards
+      for c 20 {
+        for r 8 {
+          let nx = (c - 9.5) * 0.022 + 0.004
+          let ny = 2.268 + r * 0.009
+          rod hook_wire nx ny ZH-0.150 nx ny ZH+0.12 0.0007
+        }
+      }
+      // griffe: 8 lifting knives in a frame, raised by the lever link
+      at 0 gl 0 {
+        for r 8 {
+          box iron 0 2.335 ZH+(r-3.5)*0.022+0.004 0.47 0.022 0.003
+        }
+        for sx -1, 1 {
+          box iron sx*0.24 2.335 ZH+0.004 0.012 0.026 0.19
+        }
+        box iron 0.47 2.335 ZH 0.47 0.02 0.02                         // lug out to the link
+      }
+    }
+  }
+
+  // ----- griffe lever, link and treadle -----
+  group drive {
+    at tx 0 0 {
+      box oak_frame 0.79 2.36 0.23 0.05 0.63 0.07 bevel=0.004           // lever stand
+      rod iron 0.66 2.62 0.23 0.82 2.62 0.23 0.01
+      // treadle angle solved so the cord keeps its length as the lever's front end drops
+      let ta = asin(sin(9) - 0.45 * sin(lever_a) / 1.09)
+      let lever_p = box oak_frame 0.035 0.05 0.86 bevel=0.004
+      let treadle_p = box oak_frame 0.09 0.035 1.20 bevel=0.006
+      let eye_p = box iron 0.07 0.008 0.05
+      joint lever at (0.70, 2.62, 0.23) axis=(1, 0, 0) angle=lever_a {
+        let lv = place lever_p 0.70 2.62 0.25
+        port front = lv.front
+        port back = lv.back
+      }
+      joint treadle at (0.70, 0.10, -0.45) axis=(1, 0, 0) angle=0-ta {
+        let tb = place treadle_p 0.70 0.10 0.13
+        let eye = attach eye_p.bottom to tb.top offset=(0, -0.51, 0)
+        port tip = eye.top
+      }
+      // treadle cord and griffe link follow the joint ports at every t
+      let cord = span rod linen_cord from lever.front to treadle.tip r=0.004
+      port lug_end at 0.70 2.335+hy+gl ZH n 0 1 0 t 1 0 0
+      let link = span rod iron from lever.back to lug_end r=0.006
+      for sx -1, 1 {
+        box oak_frame 0.70+sx*0.062 0.07 -0.45 0.03 0.14 0.10 bevel=0.004
+      }            // treadle pivot block
+    }
+  }
+
+  // ----- hanging batten with reed, shuttle race and fly shuttle -----
+  group batten {
+    at 0 0 bz {
+      rod iron -0.86 2.075 0.10 0.86 2.075 0.10 0.014                     // rocking shaft on the top rails
+      joint swing at (0, 2.075, 0.10) axis=(1, 0, 0) angle=0-15.5*beat {
+        for sx -1, 1 {
+          box beech sx*0.72 1.43 0.10 0.035 1.30 0.05 bevel=0.004         // swords
+          box beech sx*0.64 0.915 0.142 0.19 0.045 0.008                   // shuttle box front
+        }
+        box beech 0 0.870 0.10 1.50 0.056 0.075 bevel=0.004               // race (lay)
+        box beech 0 1.035 0.085 1.50 0.04 0.045 bevel=0.006               // hand rail / reed cap
+        for j 81 {
+          rod hook_wire (j-40)*0.0125 0.898 0.085 (j-40)*0.0125 1.016 0.085 0.0009
+        }
+        // shuttle: slides along the race through the open shed
+        let dir = 1 - 2 * mod(pk, 2)
+        let sxp = 0 - dir * 0.62 * (1 - 2 * pass_of(u))
+        at sxp 0.9135 0.118 {
+          sdf boxwood res=28 {
+            sdiff 0.004 {
+              smin 0.01 {
+                box 0 0 0 0.10 0.024 0.030
+                cone 0.05 0 0 0.013 0.001 0.001
+                capsule 0.05 0 0 0.085 0 0 0.006
+                capsule -0.05 0 0 -0.085 0 0 0.006
+              }
+              box 0 0.012 0 0.07 0.02 0.016
+            }
+          }
+          cyl gold_weft 0 0.002 0 0.006 0.06 rz=90 n=10                   // pirn of gold weft
+          rod brass 0.083 0 0 0.092 0 0 0.004 0.0005
+          rod brass -0.083 0 0 -0.092 0 0 0.004 0.0005
+        }
+        // weft trailing from the selvedge to the shuttle while it crosses
+        if u > 0.22 {
+          if u < 0.5 {
+            rod gold_weft 0-dir*0.5 0.902 ZF sxp 0.915 0.118 0.0012
+          }
+        }
+      }
+    }
+  }
+
+  // ----- card cylinder and the laced chain of punched cards -----
+  group cards {
+    at 0 hy cz {
+      joint cylinder at (0, CYC, CZC) axis=(1, 0, 0) angle=0-90*prog {
+        box beech 0 CYC CZC 0.44 0.0977 0.0977
+        cyl iron 0 CYC CZC 0.008 0.615 rz=90 n=10
+        for sx -1, 1 {
+          cyl brass sx*0.26 CYC CZC 0.05 0.01 rz=90 n=4                   // lantern
+        }
+      }
+      for sx -1, 1 {
+        // swinging cylinder frame hung from the head
+        box iron sx*0.3135 2.42 ZH-0.20 0.012 0.03 0.14
+        box iron sx*0.3135 2.36 CZC 0.012 0.15 0.03
+      }
+      for j NC {
+        let s = mod((prog - j) * CPITCH + 30 * CPITCH, NC * CPITCH)
+        let phi = ch_phi(s)
+        let cy = CYC + ch_cy(s) + (CR + 0.002) * sin(phi)
+        // while the square cylinder turns, its corners push the hanging runs outward
+        let bul = 0.0691 * cos(45 - 90 * adv_of(u)) - 0.0488
+        let side = choose(phi > 359, 1, choose(abs(phi - 180) < 0.01, -1, 0))
+        let czz = CZC + (CR + 0.002) * cos(phi) + side * bul * exp(ch_cy(s) / 0.12)
+        at 0 cy czz rx=90-phi {
+          box card_paper 0 0 0 0.42 0.0018 0.069
+          for i NT {
+            if lifted(i, j) > 0.5 {
+              cyl card_hole (floor(i/8)-9.5)*0.0185 0.0006 (mod(i,8)-3.5)*0.0068 0.0026 0.0010 n=6
+            }
+          }
+          // peg holes and lacing knots
+          for sx -1, 1 {
+            cyl card_hole sx*0.197 0.0006 0 0.005 0.0010 n=8
+            rod linen_cord sx*0.185 0.0019 0.026 sx*0.185 0.0019 0.0455 0.0011      // lacing to the next card
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------- attic ----------
+const WZ = 0.40           // window centre along the left wall
+def Attic {
+  group room {
+    box plank -0.1 -0.03 0.7 6.8 0.06 6.0
+    box plaster -0.1 3.5 -2.2 6.8 7.0 0.12                                   // back wall
+    box plaster -0.1 3.5 3.7 6.8 7.0 0.12                                    // front wall (behind the camera)
+    box plaster 3.2 3.5 0.7 0.12 7.0 6.0                                  // right wall
+    // left wall with a window opening (y 0.8..2.4, z WZ-1.0..WZ+1.0)
+    box plaster -3.4 0.40 0.7 0.12 0.8 6.0
+    box plaster -3.4 4.7 0.7 0.12 4.6 6.0
+    box plaster -3.4 1.6 WZ-1.95 0.12 1.6 1.9
+    box plaster -3.4 1.6 WZ+2.15 0.12 1.6 2.3
+    // window frame and glazing bars
+    for k 5 {
+      box oak_raw -3.4 1.6 WZ-1.0+k*0.5 0.13 1.6 0.03
+    }
+    for k 4 {
+      box oak_raw -3.4 0.8+k*0.4 WZ 0.13 0.03 2.0
+    }
+    box oak_raw -3.4 1.6 WZ-1.0 0.16 1.64 0.06
+    box oak_raw -3.4 1.6 WZ+1.0 0.16 1.64 0.06
+    box oak_raw -3.4 0.78 WZ 0.26 0.05 2.12
+    box oak_raw -3.4 2.42 WZ 0.16 0.06 2.12
+    // sloping roof boards and rafters
+    at 0 4.6 0 rz=-28 {
+      box plaster 0 0.06 0.7 9.0 0.05 6.0
+      for k 6 {
+        box oak_raw 0 -0.03 -1.9+k*1.0 9.0 0.14 0.10
+      }
+    }
+    // tie beams across the room, above the loom
+    for z -2.08, 1.9 {
+      box oak_raw -0.35 3.05 z 6.1 0.16 0.14
+    }
+    // point-paper design draft pinned to the back wall
+    decal draft_mat -1.5 1.75 -2.136 0.62 0.62
+    box oak_raw -1.5 2.075 -2.13 0.66 0.03 0.02
+    box oak_raw -1.5 1.425 -2.13 0.66 0.03 0.02
+  }
+}
+
+rig attic_fill {
+  subject loom
+  frame world
+  auto_clear 1 margin=0.05
+  key  az=-70 elev=22 dist=2.0 ev=-1.3 color=#ffdcae shadow=1
+  fill az=35 elev=15 dist=2.2 ratio=0.45 color=#b7c6e4
+  rim  az=150 elev=35 dist=2.2 ratio=0.5 color=#ffd9a8
+  ambient 0.09
+}
+
+def Props {
+  group stool {
+    at -0.05 0 1.45 {
+      Stool
+    }
+  }
+  // bobbin rack against the back-right
+  group rack {
+    at -1.75 0 -1.75 ry=35 {
+      box oak_raw 0 0.02 0 0.60 0.04 0.22 bevel=0.004
+      for sx -1, 1 {
+        box oak_raw sx*0.28 0.55 0 0.035 1.06 0.05 bevel=0.004
+      }
+      for row 4 {
+        rod iron -0.27 0.30+row*0.22 0 0.27 0.30+row*0.22 0 0.004
+        for b 5 {
+          at -0.20+b*0.10 0.30+row*0.22 0 rz=90 {
+            cyl beech 0 0 0 0.021 0.085 n=14
+            if mod(b + row, 3) < 0.5 {
+              cyl silk_warp 0 0 0 0.030 0.06 n=16
+            } else if mod(b + row, 3) < 1.5 {
+              cyl gold_weft 0 0 0 0.027 0.06 n=16
+            } else {
+              cyl bob_blue 0 0 0 0.032 0.06 n=16
+            }
+          }
+        }
+      }
+    }
+  }
+  // basket of spare bobbins beside the stool
+  group basket {
+    at 1.05 0 1.25 {
+      band wicker 0 0.11 0 0.17 0.22 thickness=0.012 n=28
+      disc wicker 0 0.004 0 0.17 h=0.008
+      let bb = Bobbin
+      let b0 = place bb 0.03 0.03 0.02 rz=62 ry=20
+      let b1 = place bb -0.06 0.05 -0.03 rz=70 ry=110
+      let b2 = place bb 0.02 0.10 -0.05 rz=80 ry=200
+      paint silk_warp {
+        cyl silk_warp 0.03 0.035 0.05 0.03 0.07 rx=80 n=14
+      }
+      cyl bob_green -0.04 0.14 0.04 0.028 0.07 rz=75 ry=40 n=14
+      cyl bob_ivory 0.06 0.15 -0.02 0.028 0.07 rz=85 ry=150 n=14
+    }
+  }
+}
+
+scene main {
+  timeline duration=5.0 fps=24 loop=1
+  sky #cdd8e6 0.10
+  sun #ffc680 5.4 -0.92 0.27 0.10
+  camera -2.9 1.6 3.5 -0.05 1.42 -0.1 52
+  Attic
+  group loom {
+    Loom
+  }
+  Props
+  light #ffd6a0 -1.6 2.7 1.4 5.0 1.6
+  rig attic_fill
+}
+
+scene detail {
+  timeline duration=5.0 fps=24 loop=1
+  sky #cdd8e6 0.30
+  sun #ffc680 4.0 -0.92 0.27 0.10
+  light #ffe6c0 -0.9 2.9 -1.3 4.0 1.6
+  camera -0.85 2.75 -1.15 0.0 2.24 -0.25 40
+  Attic
+  group loom {
+    Loom
+  }
+}
+
+scene shed {
+  timeline duration=5.0 fps=24 loop=1
+  sky #cdd8e6 0.22
+  sun #ffc680 5.0 -0.92 0.27 0.10
+  camera -0.62 1.38 1.15 0.0 0.93 0.12 42
+  Attic
+  group loom {
+    Loom
+  }
+}
+
+scene exploded {
+  timeline duration=5.0 fps=24 loop=1
+  response ink {
+    ink_width 0.6
+    ink_color #1b1a18
+    ink_depth_tol 0.09
+    ink_normal_tol 70
+  }
+  sky #efe9da 0.9 studio=1
+  sun #ffffff 1.6 0.5 0.8 0.6
+  camera 3.6 2.6 3.6 0.1 1.35 0.1 38
+  group loom {
+    Loom ex=1
+  }
+}
+
+// loom alone under studio light: used for the turnaround contact sheet
+scene studio {
+  timeline duration=5.0 fps=24 loop=1
+  sky #d9dde3 0.5 studio=1
+  sun #fff2dc 2.6 -0.5 0.8 0.6
+  camera -2.6 2.0 3.4 0 1.35 0 42
+  group loom {
+    Loom
+  }
+  rig attic_fill
+}

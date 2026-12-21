@@ -1,0 +1,1083 @@
+// Round 3 / LARGE: "Via ad Templum" — a slice of a Roman city at golden hour, c. 100 AD.
+// A basalt-paved street (kerbs, stepping stones, wheel ruts) runs past an insula with a
+// thermopolium (dolia counter, painted lararium), timber balconies and shuttered windows,
+// a precinct wall with a public fountain, toward a prostyle Ionic temple on a podium,
+// with an aqueduct arcade crossing the background.
+//
+// Organised as a library of parametric defs (file sections stand in for modules):
+//   [A] constants & helpers   [B] textures   [C] materials
+//   [D] kit: column_ionic, column_tuscan, arch_bay, roof_run, window, amphora, dolium
+//   [E] assemblies: balcony, awning, insula, thermopolium, fountain, handcart, temple, aqueduct
+//   [F] scene
+
+verify {
+  tol_mm = 2.0
+  gap_mm = 8.0
+  ignore_same_parent = 1
+}
+
+// ───────────────────────── [A] constants & helpers ─────────────────────────
+const BAY = 4.0            // insula structural bay
+const GF_H = 3.6           // ground floor (taberna) height
+const FL_H = 3.0           // upper storey height
+const KERB_H = 0.28
+const STREET_HW = 2.0      // carriageway half width
+const WALK_W = 1.6
+const TILE_PITCH = 0.42    // tegula module across the slope
+
+fn entasis(v) = 1 - 0.13 * v * v
+fn flute(u, n) = 1 - 0.045 * abs(sin(u * 180 * n))
+
+// ───────────────────────── [B] textures ─────────────────────────
+tex sign_thermo 512x128 {
+  clear #7d241b
+  rect #e7d3a4 0.02 0.08 0.96 0.84
+  rect #7d241b 0.03 0.12 0.94 0.76
+  text #f1dfae 0.50 0.50 0.42 "THERMOPOLIVM" align=center weight=0.16 max_w=0.86
+}
+
+tex sign_wine 256x128 {
+  clear #e3cfa2
+  rect #7d241b 0.03 0.06 0.94 0.88
+  rect #e3cfa2 0.05 0.11 0.90 0.78
+  text #5a1a14 0.50 0.36 0.30 "VINVM" align=center weight=0.17
+  text #5a1a14 0.50 0.72 0.20 "GARVM  PANIS" align=center weight=0.15 max_w=0.80
+}
+
+tex graffiti 512x256 {
+  clear #ecdcb8
+  text #6e1d15 0.48 0.22 0.20 "CAVE CANEM" align=center weight=0.11 rot=-3
+  text #2d251d 0.40 0.52 0.12 "LVCIVS HIC FVIT" align=center weight=0.09 rot=2
+  text #6e1d15 0.60 0.78 0.13 "VOTA  IIII  VIR" align=center weight=0.10 rot=-1
+  line #2d251d 0.12 0.64 0.66 0.61 0.006
+  for i 6 {
+    line #2d251d (0.80 + i * 0.022) 0.42 (0.80 + i * 0.022) 0.56 0.007
+  }
+  line #2d251d 0.78 0.52 0.94 0.45 0.007
+}
+
+// Painted election notice (programma), red rustic capitals straight on the wall.
+tex dipinti 1024x256 {
+  clear #efe2c4
+  rect #e6d6b2 0.0 0.0 1.0 0.03
+  rect #e6d6b2 0.0 0.97 1.0 0.03
+  text #8b1f17 0.50 0.30 0.34 "C IVLIVM POLYBIVM" align=center weight=0.13 max_w=0.96
+  text #8b1f17 0.50 0.74 0.26 "AED  O V F  VICINI ROG" align=center weight=0.12 max_w=0.90
+}
+
+tex frieze_tex 1024x64 {
+  clear #e6dccb
+  text #8a6a2a 0.50 0.52 0.62 "DIVO AVGVSTO SACRVM S P Q R" align=center weight=0.15 max_w=0.94
+}
+
+// Painted lararium: aedicula, two Lares flanking a Genius, serpent below.
+tex lararium_tex 256 {
+  clear #e9d7a8
+  rect #7d241b 0.00 0.00 1.00 0.05
+  rect #7d241b 0.00 0.95 1.00 0.05
+  rect #7d241b 0.00 0.00 0.05 1.00
+  rect #7d241b 0.95 0.00 0.05 1.00
+  poly #c7953c 0.12,0.26 0.50,0.10 0.88,0.26
+  rect #c7953c 0.14 0.26 0.05 0.40
+  rect #c7953c 0.81 0.26 0.05 0.40
+  for fx 0.30, 0.50, 0.70 {
+    circle #b9774d fx 0.36 0.045
+    poly #f4efe2 (fx - 0.06),0.62 (fx - 0.035),0.41 (fx + 0.035),0.41 (fx + 0.06),0.62
+  }
+  poly #9b2c22 0.44,0.62 0.465,0.41 0.535,0.41 0.56,0.62
+  line #b9774d 0.27 0.46 0.20 0.36 0.014
+  line #b9774d 0.73 0.46 0.80 0.36 0.014
+  rect #6e4a2a 0.10 0.66 0.80 0.02
+  for i 7 {
+    arc #3c5a2a (0.17 + i * 0.11) 0.80 0.055 (i * 180) (i * 180 + 180) 0.022
+  }
+  circle #3c5a2a 0.86 0.775 0.022
+  circle #a3301f 0.50 0.83 0.02
+}
+
+// Counter front fresco: marble-imitation panels with a garland.
+tex counter_fresco 512x256 {
+  clear #7d241b
+  for i 3 {
+    rect #d9b25a (0.03 + i * 0.325) 0.10 0.295 0.80
+    rect #2f5a4a (0.05 + i * 0.325) 0.15 0.255 0.70
+    ellipse #d9b25a (0.177 + i * 0.325) 0.50 0.075 0.20
+    ellipse #8a2a55 (0.177 + i * 0.325) 0.50 0.050 0.14
+  }
+}
+
+// Lion-mask fountain spout, carved in low relief (used as relief_mesh height + colour).
+tex lion_tex 128 {
+  clear #6a655c
+  circle #a9a294 0.50 0.50 0.46
+  for a 0..330..30 {
+    circle #c4bdae (0.50 + 0.36 * cos(a)) (0.50 + 0.36 * sin(a)) 0.10
+  }
+  circle #d8d2c4 0.50 0.50 0.30
+  circle #3a362f 0.38 0.40 0.045
+  circle #3a362f 0.62 0.40 0.045
+  poly #8f887a 0.44,0.50 0.56,0.50 0.50,0.62
+  ellipse #1d1a16 0.50 0.72 0.09 0.07
+}
+
+tex awning_tex 256 {
+  clear #d8c8a4
+  stripes #9b3a26 0.0 0.0 1.0 1.0 6 0.085
+}
+
+// ───────────────────────── [C] materials ─────────────────────────
+// Street: polygonal basalt pavers (voronoi cells), worn smooth, with twin wheel ruts.
+mat basalt {
+  base stone
+  let cell = voronoi(wx * 1.25, 0.0, wz * 1.25)
+  let joint = smooth(0.0, 0.07, cell.edge)
+  let tone = fbm(wx * 0.6 + cell.cell * 9.0, 3.0, wz * 0.6)
+  let rut = max(1 - smooth(0.06, 0.22, abs(abs(wx) - 0.72)), 0.0) * step(abs(wz - 6.0), 16.0)
+  color = mix(#15130f, mix(#3b3a3c, #5a5650, tone), joint) * (1 - 0.35 * rut)
+  rough = mix(0.9, 0.42, joint) - 0.12 * rut
+  bump = joint * 0.03 - rut * 0.02
+}
+
+mat travertine_paving {
+  base stone
+  let b = brick(wx * 0.55, wz * 0.9, 0.035)
+  let n = fbm(wx * 2.0, 1.0, wz * 2.0)
+  color = mix(#6f6452, mix(#cdbf9f, #b5a583, n), b)
+  rough = 0.78
+  bump = b * 0.015
+}
+
+mat kerb_stone {
+  base stone
+  let n = fbm(wx * 3.0, wy * 3.0, wz * 3.0)
+  color = mix(#5b5750, #8a8478, n)
+  rough = 0.8
+  wear 0.5 color=#a9a294
+  grime 0.5 color=#25211b
+}
+
+mat packed_earth #9c8462 #7d6a4e fbm(wx*1.5,wy*1.5,wz*1.5) rough=0.95
+mat hill_mat #7f7a4c #a08a55 fbm(wx*0.05,wy*0.05,wz*0.05) rough=1.0
+
+// Stucco: fresh lime render as the base; the weathered child adds a Pompeian-red dado,
+// fallen patches exposing brick-faced concrete, rain streaks, grime and dust.
+mat stucco_fresh {
+  base painted
+  let n = fbm(wx * 1.4, wy * 1.4, wz * 1.4)
+  color = mix(#ead7b0, #d7b987, n)
+  rough = 0.86
+  bump = fbm(wx * 9.0, wy * 9.0, wz * 9.0) * 0.004
+}
+
+mat stucco_weathered extends stucco_fresh {
+  layer dado {
+    mask (1 - smooth(1.55, 1.60, wy)) * 0.94
+    color = mix(#8b2a1f, #73231b, fbm(wx * 2.0, wy * 5.0, wz * 2.0))
+    rough = 0.78
+  }
+  layer dado_line {
+    mask smooth(1.60, 1.62, wy) * (1 - smooth(1.68, 1.70, wy))
+    color = #2b2622
+  }
+  layer streaks {
+    mask saturate(fbm(wx * 5.0 + wz * 5.0, wy * 0.35, 4.0) * 1.6 - 0.75) * 0.55
+    color = #6b5a44
+    rough = 0.95
+  }
+  layer fallen_render {
+    mask smooth(0.60, 0.66, fbm(wx * 0.7, wy * 0.7, wz * 0.7) + 0.10 * fbm(wx * 6.0, wy * 6.0, wz * 6.0))
+    color = mix(#6d6253, mix(#a8623f, #c07a4c, noise(wx * 3.0, wy * 14.0, wz * 3.0)), brick((wx + wz) * 3.4, wy * 12.0, 0.12))
+    rough = 0.95
+  }
+  grime 0.45 color=#3a2c1e
+  dust 0.25 color=#c9b08a
+}
+
+mat interior_plaster #4a3a2c #3a2d22 fbm(wx*2,wy*2,wz*2) rough=0.95
+mat dark_void #0d0b09 rough=1.0
+
+mat marble {
+  base stone
+  let vein = ridged(wx * 1.1 + 0.4 * fbm(wx * 3.0, wy * 3.0, wz * 3.0), wy * 0.7, wz * 1.1)
+  color = mix(#f1eadb, #b7aa95, smooth(0.62, 0.92, vein))
+  rough = 0.42
+  coat = 0.15
+}
+
+mat marble_aged extends marble {
+  layer rain_soot {
+    mask saturate(fbm(wx * 4.0 + wz * 4.0, wy * 0.5, 2.0) * 1.5 - 0.72) * 0.6
+    color = #6f6657
+    rough = 0.85
+  }
+  layer honey_patina {
+    mask 0.35 * fbm(wx * 0.5, wy * 0.5, wz * 0.5)
+    color = #d9b983
+  }
+  grime 0.6 color=#4a3f30
+  wear 0.3 color=#fbf6ea
+  dust 0.15 color=#cdb98f
+}
+
+mat frieze_mat {
+  color = sample(frieze_tex, u, v)
+  rough = 0.5
+}
+
+// Tufa / travertine ashlar for the aqueduct, podium core and precinct wall.
+mat ashlar {
+  base stone
+  let b = brick((wx + wz) * 0.8, wy * 1.6, 0.03)
+  let n = fbm(wx * 1.2, wy * 1.2, wz * 1.2)
+  color = mix(#5a4c3a, mix(#c2a878, #a58c62, n), b)
+  rough = 0.9
+  bump = b * 0.02
+}
+
+mat ashlar_aged extends ashlar {
+  layer lime_scale {
+    mask saturate(fbm(wx * 0.9 + wz * 0.9, wy * 0.12, 7.0) * 1.7 - 0.85) * 0.7
+    color = #e6e1d2
+  }
+  grime 0.55 color=#3b3122
+  dust 0.2 color=#bca77c
+}
+
+mat terracotta {
+  base ceramic
+  let n = fbm(wx * 2.5, wy * 2.5, wz * 2.5)
+  let row = noise(floor(wx * 2.4) * 7.0, floor(wy * 3.0), floor(wz * 2.4) * 3.0)
+  color = mix(#a8502c, #cf7a48, n * 0.6 + row * 0.4)
+  rough = 0.82
+  coat = 0.0
+}
+
+mat terracotta_mossy extends terracotta {
+  layer lichen {
+    mask smooth(0.58, 0.72, fbm(wx * 1.8, wy * 1.8, wz * 1.8)) * 0.7
+    color = mix(#8d8a52, #c9b66a, noise(wx * 20.0, wy * 20.0, wz * 20.0))
+  }
+  grime 0.5 color=#4a2d1c
+  dust 0.2 color=#b79a78
+}
+
+mat jar_clay extends terracotta {
+  color = mix(#b9683a, #d98b55, fbm(wx * 6.0, wy * 6.0, wz * 6.0))
+  rough = 0.7
+}
+
+mat timber {
+  base wood
+  let g = sin((wx + wz) * 90.0 + wy * 30.0 + fbm(wx * 5.0, wy * 5.0, wz * 5.0) * 500.0) * 0.5 + 0.5
+  color = mix(#4b2f1b, #73502f, g)
+  rough = 0.75
+  wear 0.4 color=#9a7650
+  grime 0.4 color=#1f140c
+}
+
+mat shutter_paint extends timber {
+  layer paint {
+    mask 0.92 - 0.6 * smooth(0.55, 0.75, fbm(wx * 7.0, wy * 7.0, wz * 7.0))
+    color = #2f5d57
+    rough = 0.65
+  }
+}
+
+mat bronze {
+  base metal
+  color = mix(#7a5a2a, #b08a45, fbm(wx * 8.0, wy * 8.0, wz * 8.0))
+  rough = 0.38
+  metal = 0.9
+}
+
+mat bronze_patina extends bronze {
+  layer verdigris {
+    mask saturate(fbm(wx * 5.0, wy * 5.0, wz * 5.0) * 1.5 - 0.45 + cavity)
+    color = #4f8f7c
+    rough = 0.8
+    metal = 0.2
+  }
+  wear 0.5 color=#d6ac5c
+}
+
+mat lead #6b6d70 rough=0.55 metal=0.7
+mat water {
+  color = #2f5f66
+  rough = 0.06
+  metal = 0.0
+  coat = 1.0
+  bump = fbm(wx * 14.0 + t * 0.4, 0.0, wz * 14.0) * 0.006
+}
+mat water_stream #cfe6ea rough=0.1 trans=0.6 ior=1.33
+
+mat sign_thermo_mat {
+  color = sample(sign_thermo, u, v)
+  rough = 0.8
+}
+mat sign_wine_mat {
+  color = sample(sign_wine, u, v)
+  rough = 0.8
+}
+mat lararium_mat {
+  color = sample(lararium_tex, u, v)
+  rough = 0.8
+}
+mat counter_fresco_mat {
+  color = sample(counter_fresco, u, v)
+  rough = 0.75
+}
+mat lion_mat {
+  color = mix(#8a8375, #d9d2c2, sample(lion_tex, u, v).r)
+  rough = 0.7
+}
+mat graffiti_mat {
+  color = sample(graffiti, u, v) * (0.9 + 0.1 * fbm(wx * 3.0, wy * 3.0, wz * 3.0))
+  rough = 0.9
+}
+mat awning_cloth {
+  base cloth
+  color = sample(awning_tex, u * 1.0, v) * (0.85 + 0.15 * weave(u * 60.0, v * 60.0))
+  rough = 0.95
+}
+mat linen #e9e1cc #d3c7a8 weave(u*40,v*40) rough=0.95
+mat linen_red #9c3a2a #7d2c20 weave(u*40,v*40) rough=0.95
+mat dipinti_mat {
+  color = sample(dipinti, u, v) * (0.9 + 0.1 * fbm(wx * 3.0, wy * 3.0, wz * 3.0))
+  rough = 0.9
+}
+mat sky_grad {
+  color = #000000
+  rough = 1.0
+  emit_color = ramp(saturate((wy + 4.0) / 80.0), #ffcf94, #f7c9a0, #e0c6b4, #bdbfc6, #a9b8cc) * 0.9
+}
+mat sackcloth #b59b6a #8f7748 weave(u*30,v*30) rough=0.98
+mat cypress_leaf {
+  color = mix(#0b1f10, #1f3d22, fbm(wx * 9.0, wy * 3.0, wz * 9.0))
+  rough = 0.95
+  bump = fbm(wx * 14.0, wy * 5.0, wz * 14.0) * 0.03
+}
+mat fruit #9a2b22 #c2452f noise(wx*40,wy*40,wz*40) rough=0.5
+mat olives #3c4a22 #59682f noise(wx*40,wy*40,wz*40) rough=0.4
+mat bread #c99a55 #a8743a fbm(wx*30,wy*30,wz*30) rough=0.85
+mat wicker #a8834a #7d5d30 weave(u*24,v*24) rough=0.9
+mat opus_sectile {
+  base stone
+  let c = voronoi(wx * 9.0, 2.0, wz * 9.0)
+  color = mix(#2a2a28, ramp(fract(c.cell * 7.0), #e9e2d2, #9c3b2c, #3f6b55, #d2b15c, #c7c0b2), smooth(0.0, 0.05, c.edge))
+  rough = 0.3
+  coat = 0.3
+}
+mat ember {
+  color = #ff7a2a
+  emit = 3.0
+  rough = 1.0
+}
+
+// ───────────────────────── [D] kit of parts ─────────────────────────
+
+// Ionic column: Attic base, fluted shaft with entasis (one parametric surface), volute capital.
+// Origin at the foot; exports `top` (abacus) for stacking an entablature with attach.
+def column_ionic h=6.0 r=0.36 flutes=20 {
+  let plinth_p = box marble_aged (r * 2.9) (r * 0.36) (r * 2.9) bevel=0.012
+  let plinth = place plinth_p 0 (r * 0.18) 0
+  lathe marble_aged 0,(r*0.36) (r*1.36),(r*0.36) (r*1.42),(r*0.50) (r*1.30),(r*0.62) (r*1.16),(r*0.70) (r*1.30),(r*0.82) (r*1.22),(r*0.94) (r*1.04),(r*1.00) 0,(r*1.00) n=40
+  let sh = h - r * 1.0 - r * 1.3
+  at 0 (r * 1.0) 0 {
+    surface marble_aged (flutes * 8) 10 \
+      (r * entasis(v) * flute(u, flutes) * cos(u * 360)) \
+      (v * sh) \
+      (r * entasis(v) * flute(u, flutes) * sin(u * 360)) flip=1
+  }
+  let cy = h - r * 1.3
+  // necking + echinus
+  lathe marble_aged 0,cy (r*0.90),cy (r*0.96),(cy + r*0.25) (r*1.18),(cy + r*0.55) (r*1.20),(cy + r*0.70) 0,(cy + r*0.70) n=40
+  // volute scroll cushions (front and back pairs)
+  for sx -1, 1 {
+    at (sx * r * 1.12) (cy + r * 0.62) 0 rx=90 {
+      cyl marble_aged 0 0 0 (r * 0.42) (r * 2.25) n=28
+      cyl bronze 0 0 0 (r * 0.10) (r * 2.32) n=12
+    }
+  }
+  box marble_aged 0 (cy + r * 0.88) 0 (r * 2.5) (r * 0.30) (r * 2.3) bevel=0.01
+  let abacus_p = box marble_aged (r * 2.7) (r * 0.26) (r * 2.7) bevel=0.012
+  let abacus = place abacus_p 0 (h - r * 0.13) 0
+  port top = abacus.top
+  port bottom = plinth.bottom
+}
+
+// Tuscan column: plain shaft, simple torus base and echinus. Used for porticoes and aediculae.
+def column_tuscan h=3.0 r=0.2 {
+  lathe marble_aged 0,0 (r*1.45),0 (r*1.45),(r*0.3) (r*1.30),(r*0.5) (r*1.0),(r*0.6) (r*0.86),(h - r*0.9) (r*0.9),(h - r*0.8) (r*1.25),(h - r*0.4) (r*1.25),(h - r*0.3) 0,(h - r*0.3) n=28
+  let abacus_p = box marble_aged (r * 2.8) (r * 0.3) (r * 2.8) bevel=0.006
+  let abacus = place abacus_p 0 (h - r * 0.15) 0
+  port top = abacus.top
+}
+
+// Arch bay: a pier-arch-pier masonry module with imposts, keystone and a cap course.
+// `top`/`bottom` ports let tiers stack with attach; `m` selects the masonry material.
+def arch_bay m=ashlar_aged w=4.0 h=8.0 span=2.8 d=2.0 {
+  let spring = h - 0.55 - span * 0.5
+  diff {
+    box m 0 ((h - 0.3) * 0.5) 0 w (h - 0.3) d
+    at 0 spring 0 rx=90 { cyl m 0 0 0 (span * 0.5) (d + 0.4) n=40 }
+    box m 0 (spring * 0.5 - 0.1) 0 span (spring + 0.2) (d + 0.4)
+  }
+  // impost blocks at the springing line
+  for sx -1, 1 {
+    box m (sx * (span * 0.5 + (w - span) * 0.25 - 0.04)) spring 0 ((w - span) * 0.5 + 0.06) 0.22 (d + 0.14) bevel=0.02
+  }
+  // projecting keystone
+  box m 0 (spring + span * 0.5 + 0.2) 0 0.42 0.5 (d + 0.12) bevel=0.02
+  let cap_p = box m w 0.3 (d + 0.24)
+  let cap = place cap_p 0 (h - 0.15) 0
+  port top = cap.top
+}
+
+// Roof tile run: tegulae (flat pans, modelled as a slab with lapped course lips) and one
+// imbrex (half-round cover) per column, plus an antefix closing each imbrex at the eave.
+// Origin at the eave centre; the run climbs toward -Z at `pitch` degrees.
+def roof_run w=8.0 len=4.0 pitch=22 {
+  let n = floor(w / TILE_PITCH)
+  let x0 = -(n - 1) * TILE_PITCH * 0.5
+  let rows = floor(len / 0.55)
+  at 0 0 0 rx=pitch {
+    box terracotta_mossy 0 0.02 (-len * 0.5) w 0.05 len
+    for j rows {
+      box terracotta_mossy 0 0.052 (-(j + 0.5) * (len / rows)) (w - 0.02) 0.022 0.05
+    }
+    for i n {
+      rod terracotta_mossy (x0 + i * TILE_PITCH) 0.055 0.04 (x0 + i * TILE_PITCH) 0.055 (-len + 0.14) 0.075
+      at (x0 + i * TILE_PITCH) 0.06 0.05 rx=90 {
+        cyl terracotta 0 0 0 0.095 0.03 n=14
+      }
+    }
+  }
+}
+
+// Shuttered window: travertine surround and sill, dark reveal, two louvred timber shutters
+// swung open by `open` degrees. Origin at the sill centre on the wall plane (wall faces +Z).
+def window w=0.9 h=1.3 open=70 {
+  box dark_void 0 (h * 0.5) 0.01 w h 0.02
+  box marble_aged 0 -0.05 0.11 (w + 0.30) 0.10 0.22 bevel=0.01
+  box marble_aged 0 (h + 0.06) 0.07 (w + 0.24) 0.12 0.14 bevel=0.01
+  for sx -1, 1 {
+    box marble_aged (sx * (w * 0.5 + 0.05)) (h * 0.5) 0.06 0.10 h 0.12
+    at (sx * w * 0.5) 0 0.14 ry=(sx * open) {
+      box shutter_paint (-sx * w * 0.25) (h * 0.5) 0 (w * 0.5 - 0.01) h 0.035
+      for k 5 {
+        box timber (-sx * w * 0.25) (h * (0.14 + k * 0.18)) 0.02 (w * 0.5 - 0.09) 0.035 0.012
+      }
+    }
+  }
+}
+
+// Transport amphora (Dressel 2-4-ish): spike toe, ovoid body, carinated shoulder, long neck.
+def amphora h=1.0 {
+  let s = h
+  lathe jar_clay 0,0 (0.035*s),0.0 (0.045*s),(0.06*s) (0.10*s),(0.16*s) (0.155*s),(0.32*s) (0.165*s),(0.50*s) (0.150*s),(0.64*s) (0.075*s),(0.72*s) (0.055*s),(0.78*s) (0.052*s),(0.94*s) (0.070*s),(0.96*s) (0.070*s),(1.0*s) 0,(1.0*s) n=28
+  for sx -1, 1 {
+    tube jar_clay (0.016 * s) (sx*0.050*s),(0.91*s),0 (sx*0.120*s),(0.92*s),0 (sx*0.135*s),(0.82*s),0 (sx*0.130*s),(0.68*s),0 n=8
+  }
+}
+
+// Dolium set into a masonry counter: only the rolled rim and dark mouth show.
+def dolium r=0.22 {
+  ring jar_clay 0 0.031 0 r (r * 0.14) n=28
+  disc dark_void 0 0.004 0 (r * 0.98) h=0.006
+  disc timber 0.05 0.03 0.03 (r * 0.80) h=0.025 n=20
+}
+
+// ───────────────────────── [E] assemblies ─────────────────────────
+
+// Timber maenianum (balcony): cantilever joists, deck, posts, rails and saltire braces.
+// Posts are attached to the deck's top port; rails and braces are spans between post ports.
+// Origin: wall plane at deck underside, centred.
+def balcony len=4.0 proj=1.15 {
+  let nj = floor(len / 0.55)
+  for i nj + 1 {
+    beam timber (-len * 0.5 + 0.06 + i * ((len - 0.12) / nj)) -0.09 -0.12 (-len * 0.5 + 0.06 + i * ((len - 0.12) / nj)) -0.09 (proj + 0.08) 0.10 0.16
+  }
+  let deck_p = box timber len 0.05 proj
+  let deck = place deck_p 0 0.025 (proj * 0.5)
+  let post_p = box timber 0.09 1.0 0.09
+  let dx = (len - 0.12) / 3
+  let p0 = attach post_p.bottom to deck.top offset=(-len * 0.5 + 0.06, -(proj * 0.5 - 0.06), 0)
+  let p1 = attach post_p.bottom to deck.top offset=(-len * 0.5 + 0.06 + dx, -(proj * 0.5 - 0.06), 0)
+  let p2 = attach post_p.bottom to deck.top offset=(-len * 0.5 + 0.06 + dx * 2, -(proj * 0.5 - 0.06), 0)
+  let p3 = attach post_p.bottom to deck.top offset=(-len * 0.5 + 0.06 + dx * 3, -(proj * 0.5 - 0.06), 0)
+  let r01 = span beam timber from p0.top to p1.top w=0.10 h=0.06
+  let r12 = span beam timber from p1.top to p2.top w=0.10 h=0.06
+  let r23 = span beam timber from p2.top to p3.top w=0.10 h=0.06
+  let x01 = span beam timber from p0.bottom to p1.top w=0.04 h=0.04
+  let y01 = span beam timber from p1.bottom to p0.top w=0.04 h=0.04
+  let x12 = span beam timber from p1.bottom to p2.top w=0.04 h=0.04
+  let y12 = span beam timber from p2.bottom to p1.top w=0.04 h=0.04
+  let x23 = span beam timber from p2.bottom to p3.top w=0.04 h=0.04
+  let y23 = span beam timber from p3.bottom to p2.top w=0.04 h=0.04
+  // end returns back to the wall
+  for sx -1, 1 {
+    beam timber (sx * (len * 0.5 - 0.06)) 1.02 -0.12 (sx * (len * 0.5 - 0.06)) 1.02 (proj - 0.105) 0.10 0.06
+    beam timber (sx * (len * 0.5 - 0.06)) 0.55 -0.12 (sx * (len * 0.5 - 0.06)) 0.55 (proj - 0.105) 0.05 0.05
+  }
+}
+
+// Striped cloth awning on two raking poles. Origin: wall plane at the head, centred.
+def awning w=3.2 proj=1.7 drop=0.75 head=3.15 {
+  surface awning_cloth 24 10 \
+    ((u - 0.5) * w) \
+    (-v * drop - 0.10 * sin(u * 180) * sin(v * 180) - 0.03 * v * sin(u * 360 * 5)) \
+    (v * proj) thickness=0.012
+  beam timber (-w * 0.5) (-drop) proj (w * 0.5) (-drop) proj 0.05 0.05
+  for sx -1, 1 {
+    rod timber (sx * w * 0.5) (-drop) proj (sx * w * 0.5) (-head) proj 0.03
+  }
+}
+
+// Insula: brick-and-concrete apartment block. Ground floor of open tabernae between piers,
+// `floors` upper storeys of shuttered windows, an optional first-floor balcony per bay,
+// string courses and a pitched tile roof. Facade on the z=0 plane facing +Z, centred in X.
+def insula bays=4 floors=2 depth=8.0 balc=1 seed=1 {
+  let len = bays * BAY
+  let top = GF_H + floors * FL_H
+  // upper mass
+  box stucco_weathered 0 (GF_H + floors * FL_H * 0.5) (-depth * 0.5) len (floors * FL_H) depth
+  // ground floor: back wall, end walls, floor slab, piers, timber lintels
+  box stucco_weathered 0 (GF_H * 0.5) (-depth * 0.5 - 1.7) len GF_H (depth - 3.4)
+  box interior_plaster 0 (GF_H * 0.5) -3.39 (len - 0.6) GF_H 0.04
+  box packed_earth 0 -0.03 -1.7 len 0.06 3.4
+  for i bays + 1 {
+    box stucco_weathered (-len * 0.5 + i * BAY) (GF_H * 0.5) -1.7 0.6 GF_H 3.4
+    box stucco_weathered (-len * 0.5 + i * BAY) ((GF_H - 0.5) * 0.5) -0.33 0.86 (GF_H - 0.5) 0.66 bevel=0.02
+    box marble_aged (-len * 0.5 + i * BAY) 0.12 -0.33 0.94 0.24 0.74 bevel=0.02
+  }
+  for i bays {
+    let cx = -len * 0.5 + (i + 0.5) * BAY
+    box timber cx (GF_H - 0.39) -0.15 (BAY - 0.6) 0.50 0.30
+    box stucco_weathered cx (GF_H - 0.07) -0.33 BAY 0.14 0.66
+    // stone threshold
+    box kerb_stone cx 0.03 -0.20 (BAY - 0.86) 0.06 0.40
+  }
+  // storeys: string course, windows, balcony
+  for f floors {
+    let fy = GF_H + f * FL_H
+    box marble_aged 0 (fy + 0.07) 0.04 (len + 0.12) 0.14 0.16 bevel=0.015
+    for i bays {
+      let cx = -len * 0.5 + (i + 0.5) * BAY
+      let has_balc = choose(f == 0 && balc > 0 && mod(i + seed, 3) != 0, 1, 0)
+      for wxo -0.95, 0.95 {
+        at (cx + wxo) (fy + 1.05) 0 {
+          window w=0.85 h=1.25 open=(30 + 55 * rand(i * 7 + f * 13 + wxo + seed))
+        }
+      }
+      if has_balc > 0 {
+        at cx (fy + 0.31) 0.12 { balcony len=3.7 proj=1.10 }
+      }
+    }
+  }
+  // cornice + roof
+  box marble_aged 0 (top + 0.10) 0.05 (len + 0.3) 0.20 0.30 bevel=0.02
+  at 0 (top + 0.22) 0.55 { roof_run w=(len + 0.5) len=((depth * 0.5 + 0.55) / cos(20)) pitch=20 }
+  at 0 (top + 0.22) (-depth - 0.55) ry=180 { roof_run w=(len + 0.5) len=((depth * 0.5 + 0.55) / cos(20)) pitch=20 }
+  // gable infill
+  at 0 top 0 ry=90 { extrude stucco_weathered (len - 0.04) 0.3,0 (depth - 0.3),0 (depth * 0.5),((depth * 0.5 - 0.3) * tan(20) + 0.2) }
+}
+
+// Thermopolium fit-out for one insula bay: L-shaped masonry counter with inset dolia,
+// frescoed front, sectile top, stepped display shelves, a painted lararium aedicula on the
+// back wall, a brazier and stored amphorae. Origin: bay centre on the facade plane.
+def thermopolium {
+  // counter: street run + return leg
+  let run_p = box stucco_fresh 2.50 0.92 0.66 bevel=0.01
+  let run = place run_p -0.20 0.46 -0.05
+  let leg_p = box stucco_fresh 0.66 0.92 1.70 bevel=0.01
+  let leg = place leg_p -1.12 0.46 -1.23
+  let top_run_p = box opus_sectile 2.58 0.05 0.74 bevel=0.008
+  let top_run = attach top_run_p.bottom to run.top
+  let top_leg_p = box opus_sectile 0.74 0.05 1.70 bevel=0.008
+  let top_leg = attach top_leg_p.bottom to leg.top
+  // dolia: four along the street, two on the return
+  for k 3 {
+    at (-1.10 + k * 0.60) 0.97 -0.05 { dolium r=0.21 }
+  }
+  for k 2 {
+    at -1.12 0.97 (-0.95 - k * 0.62) { dolium r=0.21 }
+  }
+  // fresco on the street face of the counter
+  let fresco_p = box counter_fresco_mat 2.30 0.72 0.012
+  let fresco = attach fresco_p.back to run.front
+  // stepped display shelves at the open end of the counter, with cups
+  for k 3 {
+    box marble (0.72 - k * 0.0) (1.02 + k * 0.10) (-0.26 + k * 0.14) 0.46 0.10 (0.14)
+    for c 3 {
+      at (0.58 + c * 0.14) (1.07 + k * 0.10) (-0.26 + k * 0.14) {
+        lathe jar_clay 0,0 0.025,0 0.04,0.05 0.036,0.07 0,0.07 n=12
+      }
+    }
+  }
+  // lararium aedicula on the back wall
+  group lararium {
+    at 0.55 1.45 -3.37 {
+      box marble 0 -0.06 0.125 1.10 0.12 0.24 bevel=0.01
+      decal lararium_mat 0 0.50 0.004 0.80 0.90
+      for sx -1, 1 {
+        at (sx * 0.47) 0 0.10 { column_tuscan h=1.0 r=0.055 }
+      }
+      box marble 0 1.05 0.115 1.12 0.10 0.22 bevel=0.008
+      at 0 1.10 0.11 { extrude marble 0.20 -0.60,0 0.60,0 0,0.30 }
+    }
+  }
+  // brazier with embers
+  at 0.9 0 -1.9 {
+    for a 0..240..120 {
+      rod bronze_patina (0.17 * cos(a)) 0 (0.17 * sin(a)) (0.13 * cos(a)) 0.42 (0.13 * sin(a)) 0.012
+    }
+    lathe bronze_patina 0,0.40 0.10,0.40 0.22,0.50 0.23,0.53 0.20,0.53 0.09,0.44 0,0.44 n=24
+    ball ember 0 0.50 0 0.16 0.035 0.16
+  }
+  // stored amphorae leaning in the corner
+  for k 4 {
+    at (1.22 - k * 0.02) 0.008 (-2.1 - k * 0.37) rz=-11 { amphora h=1.0 }
+  }
+  light #ffb060 0.3 2.2 -1.6 5.0 1.6
+  // shop sign over the opening
+  decal sign_thermo_mat 0 (GF_H - 0.37) 0.004 3.0 0.42
+  // hanging bronze lamps
+  for lx -1.2, 0.2 {
+    rod bronze lx GF_H -0.9 lx 2.44 -0.9 0.006
+    at lx 0 -0.9 { lathe bronze 0,2.30 0.06,2.32 0.09,2.38 0.05,2.44 0,2.45 n=16 }
+  }
+}
+
+// Street fountain: four cramped travertine slabs, lion-mask relief pillar, lead pipe, water.
+def fountain {
+  let front_p = box kerb_stone 1.70 0.85 0.18 bevel=0.02
+  let side_p  = box kerb_stone 0.18 0.85 1.00 bevel=0.02
+  let floor_p = box kerb_stone 1.70 0.10 1.30
+  let fl = place floor_p 0 0.05 0
+  let f = place front_p 0 0.425 0.56
+  let b = place front_p 0 0.425 -0.56
+  let l = place side_p -0.76 0.425 0
+  let r = place side_p 0.76 0.425 0
+  // lead cramps across the slab joints
+  for sx -1, 1 {
+    for sz -1, 1 {
+      box lead (sx * 0.76) 0.855 (sz * 0.50) 0.07 0.012 0.22
+    }
+  }
+  box water 0 0.70 0 1.36 0.04 0.96
+  let pillar_p = box marble_aged 0.46 1.45 0.30 bevel=0.02
+  let pillar = place pillar_p 0 0.725 -0.80
+  let cap_p = box marble_aged 0.56 0.10 0.30 bevel=0.02
+  let cap = attach cap_p.bottom to pillar.top
+  relief_mesh lion_mat lion_tex 0 1.12 -0.648 0.38 0.38 0.035 res=64 circle=1 base=0.004
+  rod lead 0 1.045 -0.63 0 1.035 -0.44 0.022
+  tube water_stream 0.016 0,1.035,-0.44 0,1.00,-0.36 0,0.88,-0.29 0,0.72,-0.25 n=8
+  // worn rim where jars are rested
+  box marble 0.45 0.856 0.56 0.5 0.012 0.16 bevel=0.004
+}
+
+// Two-wheeled handcart with spoked wheels, loaded with amphorae and sacks.
+def handcart {
+  let bed_p = box timber 1.70 0.07 0.95
+  let bed = place bed_p 0 0.72 0
+  let stake_p = box timber 0.06 0.42 0.06
+  let s0 = attach stake_p.bottom to bed.top offset=(-0.80, -0.43, 0)
+  let s1 = attach stake_p.bottom to bed.top offset=( 0.80, -0.43, 0)
+  let s2 = attach stake_p.bottom to bed.top offset=(-0.80,  0.43, 0)
+  let s3 = attach stake_p.bottom to bed.top offset=( 0.80,  0.43, 0)
+  let rail_a = span beam timber from s0.top to s1.top w=0.05 h=0.05
+  let rail_b = span beam timber from s2.top to s3.top w=0.05 h=0.05
+  let rail_c = span beam timber from s0.top to s2.top w=0.05 h=0.05
+  let slat_a = span beam timber from s0.center to s1.center w=0.02 h=0.08
+  let slat_b = span beam timber from s2.center to s3.center w=0.02 h=0.08
+  let slat_c = span beam timber from s0.center to s2.center w=0.02 h=0.08
+  rod timber 0 0.60 -0.62 0 0.60 0.62 0.045
+  box timber 0 0.655 0 0.16 0.07 0.95
+  for sz -1, 1 {
+    at 0 0.60 (sz * 0.56) rx=90 {
+      ring timber 0 0 0 0.56 0.035 n=40
+      band lead 0 0 0 0.598 0.06 thickness=0.008 n=40
+      cyl timber 0 0 0 0.09 0.14 n=16
+      radial 8 {
+        rod timber 0.07 0 0 0.54 0 0 0.024
+      }
+    }
+    // shafts
+    beam timber 0.85 0.72 (sz * 0.40) 2.05 0.95 (sz * 0.34) 0.05 0.05
+  }
+  beam timber 2.0 0.94 -0.38 2.0 0.94 0.38 0.04 0.04
+  // prop leg
+  rod timber 0.80 0.68 0 0.95 0.02 0 0.03
+  // cargo
+  for k 3 {
+    at (-0.55 + k * 0.30) 0.76 (-0.20 + 0.05 * k) rz=(8 - k * 7) rx=6 { amphora h=0.92 }
+  }
+  ball sackcloth 0.52 0.90 0.14 0.26 0.16 0.24
+  ball sackcloth 0.40 0.89 -0.25 0.26 0.15 0.22
+  ball sackcloth 0.50 1.13 -0.05 0.27 0.14 0.22
+}
+
+// Prostyle tetrastyle Ionic temple on a podium. Columns are placed, then the architrave is
+// attached to a column's `top` port so the entablature height follows the column parameter.
+// Origin: centre of the podium front face at ground level; the temple faces +Z.
+def temple col_h=6.4 col_r=0.38 {
+  let W = 9.0
+  let L = 15.0
+  let HP = 1.9
+  let ax = 3.45             // outer column axis offset
+  // podium: plinth moulding, die, cap moulding
+  box marble_aged 0 0.15 (-L * 0.5) (W + 0.36) 0.30 (L + 0.36) bevel=0.04
+  box ashlar_aged 0 (HP * 0.5) (-L * 0.5) W HP L
+  let cap_p = box marble_aged (W + 0.30) 0.22 (L + 0.30) bevel=0.03
+  let stylobate = place cap_p 0 (HP - 0.11) (-L * 0.5)
+  // stair between cheek walls
+  let ns = 9
+  for i ns {
+    box marble_aged 0 ((i + 1) * (HP / ns) * 0.5) ((ns - 1 - i) * 0.34 + 0.17) 5.9 ((i + 1) * (HP / ns)) 0.34 bevel=0.008
+  }
+  for sx -1, 1 {
+    box ashlar_aged (sx * 3.72) (HP * 0.5) (ns * 0.17) 1.55 HP (ns * 0.34)
+    box marble_aged (sx * 3.72) (HP - 0.11) (ns * 0.17) 1.70 0.22 (ns * 0.34 + 0.15) bevel=0.03
+  }
+  // columns: four across the front, one more each side behind the corners
+  let c0 = place column_ionic (-ax) HP -1.0 h=col_h r=col_r
+  let c1 = place column_ionic (-ax / 3) HP -1.0 h=col_h r=col_r
+  let c2 = place column_ionic (ax / 3) HP -1.0 h=col_h r=col_r
+  let c3 = place column_ionic ax HP -1.0 h=col_h r=col_r
+  let c4 = place column_ionic (-ax) HP -3.7 h=col_h r=col_r
+  let c5 = place column_ionic ax HP -3.7 h=col_h r=col_r
+  // cella with corner pilasters, bronze doors in a marble frame
+  let cella_z0 = -5.6
+  let cella_len = L - 5.6 - 0.5
+  box marble_aged 0 (HP + col_h * 0.5) (cella_z0 - cella_len * 0.5) (ax * 2 + 0.5) col_h cella_len
+  for sx -1, 1 {
+    box marble_aged (sx * ax) (HP + col_h * 0.5) (cella_z0 + 0.02) 0.80 col_h 0.30 bevel=0.02
+    for k 4 {
+      box marble_aged (sx * (ax + 0.27)) (HP + col_h * 0.5) (cella_z0 - 1.2 - k * 2.3) 0.12 col_h 0.70 bevel=0.02
+    }
+  }
+  group door {
+    at 0 HP cella_z0 {
+      box marble 0 2.15 0.08 2.9 4.3 0.16 bevel=0.02
+      box marble 0 4.43 0.17 3.3 0.26 0.34 bevel=0.03
+      for sx -1, 1 {
+        box bronze_patina (sx * 0.56) 1.95 0.20 1.08 3.86 0.08 bevel=0.01
+        for k 3 {
+          box bronze (sx * 0.56) (0.75 + k * 1.2) 0.25 0.78 0.86 0.03 bevel=0.012
+          ball bronze (sx * 0.56) (0.75 + k * 1.2) 0.27 0.06
+        }
+      }
+    }
+  }
+  // entablature: architrave attached to a column top, then frieze and cornice stacked
+  let ent_len = L - 0.5
+  let arch_p = box marble_aged (ax * 2 + 1.0) 0.52 ent_len bevel=0.012
+  let architrave = attach arch_p.bottom to c1.top offset=(ax / 3, ent_len * 0.5 - 0.5, 0)
+  let frieze_p = box marble_aged (ax * 2 + 0.9) 0.50 (ent_len - 0.1)
+  let frieze = attach frieze_p.bottom to architrave.top
+  let corn_p = box marble_aged (ax * 2 + 1.7) 0.26 (ent_len + 0.7) bevel=0.02
+  let cornice = attach corn_p.bottom to frieze.top
+  let ey = HP + col_h
+  decal frieze_mat 0 (ey + 0.77) (-1.0 + 0.5 - 0.05 + 0.003) (ax * 2 + 0.6) 0.40
+  // dentils under the cornice: front and both flanks
+  for k 34 {
+    box marble (-ax - 0.33 + k * ((ax * 2 + 0.66) / 33)) (ey + 0.97) -0.47 0.11 0.10 0.12
+  }
+  for sx -1, 1 {
+    for k 56 {
+      box marble (sx * (ax + 0.50)) (ey + 0.97) (-0.75 - k * 0.25) 0.12 0.10 0.11
+    }
+  }
+  // pediment: tympanum, raking cornices, bronze shield
+  let ph = 1.75
+  let hw = ax + 0.85
+  at 0 (ey + 1.28) -0.75 { extrude marble_aged 0.30 (-hw),0 hw,0 0,ph }
+  at 0 (ey + 1.28) (-ent_len - 0.1) { extrude marble_aged 0.30 (-hw),0 hw,0 0,ph }
+  for sx -1, 1 {
+    beam marble (sx * (hw + 0.12)) (ey + 1.30) -0.50 0 (ey + 1.30 + ph + 0.05) -0.50 0.20 0.50
+  }
+  at 0 (ey + 1.28 + ph * 0.38) -0.585 rx=90 {
+    disc bronze_patina 0 0 0 0.46 h=0.04
+    ring bronze 0 0.01 0 0.46 0.035
+    ball bronze 0 0.03 0 0.12 0.05 0.12
+  }
+  // tiled roof, two runs meeting at the ridge, and ridge imbrices
+  let pitch = atan2(ph, hw)
+  let run_len = (hw + 0.2) / cos(pitch)
+  at (hw + 0.2) (ey + 1.22) (-ent_len * 0.5 - 0.65) ry=90 { roof_run w=(ent_len - 0.2) len=run_len pitch=pitch }
+  at (-hw - 0.2) (ey + 1.22) (-ent_len * 0.5 - 0.65) ry=-90 { roof_run w=(ent_len - 0.2) len=run_len pitch=pitch }
+  rod terracotta 0 (ey + 1.33 + ph) -0.75 0 (ey + 1.33 + ph) (-ent_len - 0.55) 0.11
+  // acroteria
+  at 0 0 -0.62 { lathe bronze_patina 0,(ey + 1.3 + ph) 0.16,(ey + 1.3 + ph) 0.10,(ey + 1.5 + ph) 0.20,(ey + 1.8 + ph) 0.05,(ey + 2.15 + ph) 0,(ey + 2.2 + ph) n=16 }
+  for sx -1, 1 {
+    ball bronze_patina (sx * (hw + 0.1)) (ey + 1.55) -0.5 0.16 0.24 0.16
+  }
+  // altar on the stair axis
+  at 0 0 (ns * 0.34 + 1.6) {
+    box marble_aged 0 0.10 0 1.5 0.20 1.1 bevel=0.02
+    box marble_aged 0 0.62 0 1.2 0.85 0.8 bevel=0.01
+    box marble_aged 0 1.10 0 1.45 0.14 1.0 bevel=0.03
+    for sx -1, 1 {
+      at (sx * 0.62) 1.25 0 rx=90 { cyl marble_aged 0 0 0 0.11 1.0 n=16 }
+    }
+    ball ember 0 1.19 0 0.22 0.04 0.18
+  }
+}
+
+// Aqueduct arcade: `bays` two-tier bays. The upper tier is attached to the lower tier's
+// `top` port, the channel (specus) to the upper tier's.
+def aqueduct bays=9 w=5.2 {
+  for i bays {
+    at ((i - (bays - 1) * 0.5) * w) 0 0 {
+      let lower = place arch_bay 0 0 0 w=w h=9.5 span=(w - 1.9) d=2.4
+      let upper = attach arch_bay.bottom to lower.top
+      let specus_p = box ashlar_aged w 1.3 1.5
+      let specus = attach specus_p.bottom to upper.top
+      let lid_p = box ashlar (w + 0.0) 0.16 1.9 bevel=0.03
+      let lid = attach lid_p.bottom to specus.top
+    }
+  }
+}
+
+// Wicker basket heaped with produce; repaint `fruit` from outside for variety.
+def basket {
+  lathe wicker 0,0 0.15,0 0.21,0.17 0.215,0.20 0.19,0.20 0.14,0.03 0,0.03 n=18
+  disc wicker 0 0.14 0 0.185 h=0.02 n=18
+  radial 6 r=0.105 {
+    ball fruit 0 0.20 0 0.062
+  }
+  ball fruit 0 0.235 0 0.066
+}
+
+// Market stall against a wall: awning, trestle table, baskets, bread, a jar of oil.
+// Origin: wall plane at pavement level, centred; faces +Z.
+def market_stall {
+  at 0 2.75 0.012 { awning w=2.6 proj=1.5 drop=0.6 head=2.75 }
+  for sx -1, 1 {
+    box timber (sx * 0.9) 0.38 0.75 0.08 0.76 0.70
+  }
+  let board_p = box timber 2.3 0.06 0.84
+  let board = place board_p 0 0.79 0.75
+  at -0.75 0.82 0.80 { basket }
+  at -0.20 0.82 0.72 { paint fruit -> olives { basket } }
+  for k 4 {
+    at (0.35 + mod(k, 2) * 0.26) 0.82 (0.55 + floor(k / 2) * 0.26) {
+      lathe bread 0,0 0.10,0 0.115,0.03 0.08,0.07 0,0.08 n=14
+    }
+  }
+  at 0.92 0.82 0.80 { amphora h=0.55 }
+  at -1.45 0.005 0.45 rz=6 { amphora h=1.0 }
+}
+
+def cloth_piece w=0.6 h=0.8 {
+  surface linen 10 8 ((u - 0.5) * w) (-v * h) (0.035 * sin(u * 400 + v * 90) * v) thickness=0.006
+}
+
+def cypress h=7.0 {
+  cyl timber 0 0.5 0 0.11 1.0
+  lathe cypress_leaf 0,0.7 (h*0.075),1.0 (h*0.095),(h*0.35) (h*0.07),(h*0.7) (h*0.02),(h*0.96) 0,h n=14
+}
+
+// ───────────────────────── [F] scene ─────────────────────────
+def city {
+  // terrain, distant hills
+  box packed_earth 0 -0.25 -12 160 0.5 110 bounds=0
+  ball hill_mat -55 -6 -95 60 22 30 bounds=0
+  ball hill_mat 40 -8 -110 70 26 30 bounds=0
+
+  group street {
+    box basalt 0 -0.10 6 (STREET_HW * 2) 0.24 32
+    // kerbs: individual stones, lengths varied
+    for sx -1, 1 {
+      for k 27 {
+        box kerb_stone (sx * (STREET_HW + 0.16)) (KERB_H * 0.5) (-9.4 + k * 1.2) 0.32 KERB_H (1.17 - 0.0) bevel=0.025
+      }
+      // footway
+      box travertine_paving (sx * (STREET_HW + 0.32 + (WALK_W - 0.32) * 0.5)) (KERB_H * 0.5) 6 (WALK_W - 0.32) KERB_H 32
+    }
+    // stepping stones (pondera) with gaps for cart wheels
+    for sx -1.02, 0, 1.02 {
+      box kerb_stone sx (KERB_H * 0.5) 4.6 0.74 KERB_H 0.95 bevel=0.07
+    }
+    // drain slab
+    box kerb_stone 1.5 0.012 8.2 0.6 0.024 0.6 bevel=0.004
+    for k 4 {
+      box dark_void 1.5 0.026 (8.02 + k * 0.12) 0.42 0.004 0.05
+    }
+  }
+
+  // forum plaza beyond the street
+  box travertine_paving 0 0.02 -24 60 0.04 28 bounds=0
+
+  // WEST side: four-bay, three-storey insula, facade facing the street (+X)
+  group west_insula {
+    at (-STREET_HW - WALK_W) KERB_H 2 ry=90 {
+      insula bays=4 floors=2 depth=9 balc=1 seed=1
+      // bay 0 is nearest the camera (+Z end maps to local -X ... see feedback): fit-outs
+      at (-BAY * 1.5) 0 0 { thermopolium }
+      at (BAY * 0.5) (GF_H - 0.45) 0.02 { awning w=3.2 proj=1.6 drop=0.7 }
+      decal sign_wine_mat (BAY * 0.5) (GF_H + 0.75) 0.004 1.5 0.75
+      decal graffiti_mat (-BAY * 1.0) 1.25 0.004 0.80 0.40
+      decal graffiti_mat (BAY * 1.0) 1.05 0.004 0.70 0.35
+      // swinging signboard on a timber bracket (animated joint; see `timeline` in the scenes)
+      group hanging_sign {
+        beam timber 4 (GF_H + 0.62) 0 4 (GF_H + 0.62) 1.05 0.07 0.07
+        joint sign_swing 4 (GF_H + 0.585) 0.55 0 0 1 (6 * sin(t * 180)) {
+          rod bronze 4 (GF_H + 0.585) 0.25 4 (GF_H + 0.40) 0.25 0.006
+          rod bronze 4 (GF_H + 0.585) 0.85 4 (GF_H + 0.40) 0.85 0.006
+          box timber 4 (GF_H + 0.17) 0.55 0.04 0.46 0.84
+          decal sign_wine_mat 3.976 (GF_H + 0.17) 0.55 0.78 0.39 ry=-90
+          decal sign_wine_mat 4.024 (GF_H + 0.17) 0.55 0.78 0.39 ry=90
+        }
+      }
+      // amphorae stacked in the wine shop bay
+      for k 5 {
+        at (BAY * 0.5 - 1.0 + k * 0.42) 0.005 (-1.2 - 0.1 * mod(k, 2)) rx=-9 { amphora h=1.05 }
+      }
+      for k 3 {
+        at (-BAY * 0.5 - 0.9 + k * 0.5) 0.005 -0.9 rx=-8 { amphora h=0.95 }
+      }
+    }
+  }
+
+  // a lower two-bay neighbour closing the street behind the camera
+  group south_insula {
+    at (-STREET_HW - WALK_W) KERB_H 14.3 ry=90 {
+      insula bays=2 floors=1 depth=9 balc=0 seed=2
+    }
+  }
+
+  // EAST side: precinct wall with tile coping and an arched gate, cypresses behind
+  group east_wall {
+    at (STREET_HW + WALK_W) KERB_H 2 ry=-90 {
+      for sgn -1, 1 {
+        box stucco_weathered (sgn * 6.7) 1.7 -0.25 10.6 3.4 0.5
+        at (sgn * 6.7) 3.4 0.12 { roof_run w=10.6 len=0.45 pitch=24 }
+      }
+      at 0 0 -0.25 { arch_bay m=marble_aged w=2.8 h=4.3 span=1.7 d=0.7 }
+      group gate_leaf {
+        box kerb_stone 0 -0.125 -0.46 1.7 0.31 0.9
+        box timber -0.42 1.28 -0.35 0.84 2.5 0.07
+        box timber 0.42 1.28 -0.35 0.84 2.5 0.07
+        for gy 0.5, 1.3, 2.1 {
+          box bronze_patina 0 gy -0.31 1.6 0.07 0.02
+        }
+      }
+      at -3.4 0 0 { market_stall }
+      decal dipinti_mat 6.2 2.45 0.004 5.2 1.3
+      decal graffiti_mat 3.4 1.15 0.004 0.9 0.45
+      // stone bench against the wall
+      for bx 8.2, 9.6 {
+        box kerb_stone bx 0.20 0.22 0.22 0.40 0.40
+      }
+      box marble_aged 8.9 0.45 0.22 1.9 0.10 0.46 bevel=0.015
+      at 8.5 0.50 0.2 { amphora h=0.6 }
+      // laundry pole
+      rod timber 4.0 -0.28 -0.56 4.0 5.9 -0.56 0.04
+    }
+    for k 4 {
+      at (8.2 + mod(k, 2) * 2.2) 0 (-6.5 + k * 4.6) { cypress h=(8.5 + 1.5 * mod(k * 3, 2)) }
+    }
+  }
+
+  // laundry line from the insula to a pole on the precinct wall
+  group laundry {
+    let la = 6.25
+    let lb = 5.80
+    let sag = 0.45
+    catenary timber 0.008 -3.62 la 6.0 4.16 lb 6.0 sag segs=24
+    for k 5 {
+      let uu = 0.16 + k * 0.16
+      at (-3.62 + 7.78 * uu) (la + (lb - la) * uu - 4 * sag * uu * (1 - uu) - 0.012) 6.0 {
+        if mod(k, 2) == 0 {
+          cloth_piece w=(0.55 + 0.1 * k) h=(0.9 - 0.08 * k)
+        } else {
+          paint linen -> linen_red { cloth_piece w=0.7 h=0.6 }
+        }
+      }
+    }
+  }
+
+  group fountain_g {
+    at (STREET_HW + 0.64) KERB_H -5.1 ry=-90 { fountain }
+  }
+
+  group cart {
+    at 0.75 0.02 9.3 ry=62 { handcart }
+  }
+
+  // loose amphorae by the kerb
+  at -1.25 0.176 10.3 rx=90 { amphora h=0.95 }
+
+  group temple_g {
+    at 0.6 0.04 -14.5 { temple col_h=6.4 col_r=0.38 }
+  }
+
+  group aqueduct_g {
+    at 4 0 -38 ry=8 { aqueduct bays=11 w=5.2 }
+  }
+}
+
+// Emissive horizon band: four far walls carrying a warm-to-cool gradient that fades into
+// the flat `sky` colour (the sky statement has no gradient or sun disc of its own).
+def sky_walls {
+  box sky_grad 0 38 -250 500 100 1 bounds=0
+  box sky_grad 0 38 250 500 100 1 bounds=0
+  box sky_grad -250 38 0 1 100 500 bounds=0
+  box sky_grad 250 38 0 1 100 500 bounds=0
+}
+
+// ───────────────────────── [F] scenes (screens share the `city` def) ─────────────────────────
+scene thermopolium_close {
+  sky #a9b8cc 0.10 0.0004
+  sun #ffb46a 2.2 0.62 0.34 0.50
+  camera -0.9 1.75 8.9 -4.9 1.25 7.9 62
+  timeline duration=2 fps=24 loop=1
+  sky_walls
+  city
+}
+
+scene forum {
+  sky #a9b8cc 0.10 0.0004
+  sun #ffb46a 2.2 0.62 0.34 0.50
+  camera 16.5 1.7 -9.0 1.0 5.4 -22 50
+  timeline duration=2 fps=24 loop=1
+  sky_walls
+  city
+}
+
+scene overview {
+  sky #a9b8cc 0.26 0.0002
+  sun #ffbf7a 4.6 0.62 0.34 0.50
+  camera 26 21 30 -1 4 -12 42
+  timeline duration=2 fps=24 loop=1
+  sky_walls
+  city
+}
+
+// Architectural-sketch variant of the hero view (per-scene `response`).
+scene sketch {
+  response hatch {
+    bands 3
+    softness 0.05
+    shadow_tint #5a4a3c
+    ink_width 1.3
+    ink_color #2a2018
+    ink_depth_tol 0.03
+    ink_normal_tol 40
+    hatch_scale 56
+  }
+  sky #efe6d2 0.35
+  sun #fff0d8 4.0 0.62 0.34 0.50
+  camera 1.7 1.75 15.2 -1.3 4.0 -10 56
+  city
+}
+
+scene via {
+  sky #a9b8cc 0.10 0.0004
+  sun #ffb46a 2.2 0.62 0.34 0.50
+  camera 1.7 1.75 15.2 -1.3 4.0 -10 56
+  timeline duration=2 fps=24 loop=1
+  sky_walls
+  city
+}

@@ -1,0 +1,297 @@
+// Round 3 "synth": a wall of invented modular synthesizer in a dim studio.
+// Three rows of parametric modules in a walnut cabinet, patch cables as
+// `span catenary` runs between plug ports chosen by a deterministic hash,
+// a keyboard and a reel-to-reel tape machine on the desk in front.
+
+const MW = 0.16          // module width
+const RH = 0.145         // row pitch
+const CX0 = -0.56        // centre x of column 0
+const RY0 = 0.90         // centre y of row 0
+const FZ = 0.20          // faceplate front plane z
+const JDX = 0.036
+
+fn h(n) = fract(sin(n * 127.1 + 31.7) * 43758.5453)
+fn jrow(id) = floor(id / 32)
+fn jcol(id) = floor(mod(id, 32) / 4)
+fn jx(id) = CX0 + jcol(id) * MW + (mod(id, 4) - 1.5) * JDX
+fn jy(id) = RY0 + jrow(id) * RH - 0.048
+
+tex scope 128x64 {
+  clear #06140c
+  for i 0..30 {
+    let x0 = 0.05 + i * 0.03
+    line #5dffa0 x0 (0.5 + 0.3 * sin(i * 47)) (x0 + 0.03) (0.5 + 0.3 * sin((i + 1) * 47)) 0.03
+  }
+}
+
+mat walnut {
+  base wood
+  let g = fbm(wx * 4, wy * 30, wz * 4)
+  color = mix(#5a3520, #331c10, g)
+  rough = 0.48
+  grime 0.35 color=#1a100a
+  wear 0.45 color=#a87850
+  dust 0.12 color=#b0a698
+}
+mat desk_m #2a2422 rough=0.6
+mat wall_m #1a1817 rough=0.9
+mat floor_m #1c1a1a rough=0.7
+mat face_a {
+  base metal
+  color = mix(#c9c6bd, #b4b0a4, fbm(wx * 40, wy * 40, wz * 40))
+  rough = 0.45
+  metal = 0.6
+  grime 0.30 color=#2a2420
+  wear 0.40 color=#f0eee8
+}
+mat face_b {
+  base painted
+  color = #1d1f24
+  rough = 0.5
+  metal = 0.3
+  wear 0.55 color=#9a9ca2
+  dust 0.15 color=#8a857c
+}
+mat face_c {
+  base metal
+  color = mix(#b9a06a, #9c8450, fbm(wx * 30, wy * 30, wz * 30))
+  rough = 0.4
+  metal = 0.7
+  grime 0.35 color=#2c2114
+  wear 0.35 color=#e6d29a
+}
+mat shade_m #7a2f1c rough=0.5
+mat bulb_m {
+  color = #ffd9a0
+  emit = 6.0
+}
+mat knob_m #111214 rough=0.35
+mat knob_cap #d8d4c8 rough=0.4
+mat nut_m #c8c8cc rough=0.25 metal=0.95
+mat hole_m #050505 rough=0.9
+mat plug_m #9a9aa0 rough=0.3 metal=0.9
+mat led_r {
+  color = #ff3020
+  emit = 4.0
+}
+mat led_g {
+  color = #40ff70
+  emit = 3.0
+}
+mat led_a {
+  color = #ffb040
+  emit = 4.0
+}
+mat screen_m {
+  color = sample(scope, u / 0.092, v / 0.038)   // box UVs are in metres
+  emit = 1.6
+  rough = 0.2
+}
+mat cab_red #d02a2a rough=0.55
+mat cab_yel #e8c020 rough=0.55
+mat cab_blu #2a6ad8 rough=0.55
+mat cab_grn #2fae5a rough=0.55
+mat cab_org #f07a1a rough=0.55
+mat cab_wht #e4e0d8 rough=0.55
+mat key_w #ece8dc rough=0.3
+mat key_b #121212 rough=0.3
+mat tape_body #3b3d42 rough=0.4 metal=0.7
+mat reel_m #c9ccd2 rough=0.2 metal=0.95
+mat tape_m #3a2418 rough=0.3
+
+def Knob ang=0 r=0.010 {
+  at 0 0 0 rz=ang {
+    at 0 0 0.008 rx=90 {
+      cyl knob_m 0 0 0 r 0.016 (r * 0.8)
+    }
+    box knob_cap 0 (r * 0.5) 0.0165 0.0016 (r * 0.9) 0.001
+  }
+}
+
+def Jack {
+  at 0 0 0.0015 rx=90 {
+    cyl nut_m 0 0 0 0.0055 0.003 n=6
+    cyl hole_m 0 0 0 0.003 0.0034
+  }
+}
+
+// seed: per-module hash seed; kc: knob columns; scr: 1 = scope screen
+def Module seed=0 kc=2 scr=0 {
+  let face_p = box face_a (MW - 0.003) 0.1335 0.003
+  let face = place face_p 0 0 -0.0015
+  // corner screws
+  for sx -1, 1 {
+    for sy -1, 1 {
+      at (sx * (MW / 2 - 0.009)) (sy * 0.061) 0.0005 rx=90 { cyl nut_m 0 0 0 0.0025 0.001 n=8 }
+    }
+  }
+  let ktop = 0.048 - scr * 0.040
+  let krows = 2 - scr
+  for kx kc {
+    for ky krows {
+      at ((kx - (kc - 1) / 2) * (0.13 / kc)) (ktop - 0.012 - ky * 0.034) 0 {
+        place Knob ang=(-140 + 280 * h(seed * 13 + kx * 3 + ky)) r=(0.007 + 0.004 * h(seed + kx + ky * 5))
+      }
+    }
+  }
+  if scr > 0 {
+    box hole_m 0 0.034 0.001 0.10 0.046 0.002
+    box screen_m 0 0.034 0.0022 0.092 0.038 0.001
+  }
+  // switch + LEDs
+  at -0.055 -0.022 0 { rod nut_m 0 0 0 0 (0.006 * (h(seed) - 0.5)) 0.012 0.0016 }
+  for l 3 {
+    at (0.02 + l * 0.016) -0.022 0.001 {
+      if h(seed * 7 + l) > 0.6 { ball led_r 0 0 0 0.003 }
+      else if h(seed * 7 + l) > 0.3 { ball led_a 0 0 0 0.003 }
+      else { ball led_g 0 0 0 0.003 }
+    }
+  }
+  // four jacks, each exposed as a port
+  let j0 = place Jack (-1.5 * JDX) -0.048 0
+  let j1 = place Jack (-0.5 * JDX) -0.048 0
+  let j2 = place Jack (0.5 * JDX) -0.048 0
+  let j3 = place Jack (1.5 * JDX) -0.048 0
+  port out0 = j0.front
+  port out3 = j3.front
+}
+
+def Cabinet {
+  // aux socket on the right cheek, exported for patching from outside the case
+  let auxj = place Jack 0.66 0.86 0.21
+  port aux = auxj.front
+  // walnut carcass around three rows
+  box walnut -0.66 1.045 0.10 0.02 0.47 0.22
+  box walnut 0.66 1.045 0.10 0.02 0.47 0.22
+  box walnut 0 1.27 0.10 1.34 0.02 0.22
+  box walnut 0 0.82 0.10 1.34 0.02 0.22
+  box hole_m 0 1.045 0.02 1.30 0.43 0.02
+  for r 3 {
+    // rails
+    box nut_m 0 (RY0 + r * RH + 0.0695) (FZ - 0.006) 1.30 0.006 0.008
+    for c 8 {
+      let id = r * 8 + c
+      at (CX0 + c * MW) (RY0 + r * RH) FZ {
+        if mod(id, 3) < 0.5 { place Module seed=id kc=(2 + mod(id, 3)) scr=(step(0.8, h(id + 9))) }
+        else if mod(id, 3) < 1.5 { paint face_a -> face_b { place Module seed=id kc=3 scr=(step(0.8, h(id + 9))) } }
+        else { paint face_a -> face_c { place Module seed=id kc=4 scr=(step(0.8, h(id + 9))) } }
+      }
+    }
+  }
+}
+
+def Cables n=30 {
+  let plug_p = cyl plug_m 0.0042 0.022
+  for i n {
+    let ia = 2 * mod(i * 7, 48)
+    let ib = 2 * mod(i * 11 + 5, 48) + 1
+    let pa = place plug_p (jx(ia)) (jy(ia)) (FZ + 0.011) rx=90
+    let pb = place plug_p (jx(ib)) (jy(ib)) (FZ + 0.011) rx=90
+    // sag grows with the height of the lower end so bottom-row cables clear the desk
+    let sg = (0.02 + 0.06 * h(i + 3)) * (1 + 1.5 * min(jrow(ia), jrow(ib)))
+    let c = mod(i, 6)
+    if c < 0.5 { span catenary cab_red from pa.top to pb.top r=0.0028 sag=sg segs=28 }
+    else if c < 1.5 { span catenary cab_yel from pa.top to pb.top r=0.0028 sag=sg segs=28 }
+    else if c < 2.5 { span catenary cab_blu from pa.top to pb.top r=0.0028 sag=sg segs=28 }
+    else if c < 3.5 { span catenary cab_grn from pa.top to pb.top r=0.0028 sag=sg segs=28 }
+    else if c < 4.5 { span catenary cab_org from pa.top to pb.top r=0.0028 sag=sg segs=28 }
+    else { span catenary cab_wht from pa.top to pb.top r=0.0028 sag=sg segs=28 }
+  }
+}
+
+def Keyboard {
+  box tape_body 0 0.035 0 0.86 0.07 0.26 bevel=0.006
+  box walnut -0.44 0.04 0 0.02 0.08 0.27
+  box walnut 0.44 0.04 0 0.02 0.08 0.27
+  for k 29 {
+    box key_w (-0.406 + k * 0.029) 0.076 0.04 0.027 0.012 0.15 bevel=0.001
+    let m = mod(k, 7)
+    if (m < 5.5) * (abs(m - 2) > 0.5) * (k < 28) {
+      box key_b (-0.406 + k * 0.029 + 0.0145) 0.086 0.01 0.014 0.014 0.09 bevel=0.001
+    }
+  }
+  for k 6 { at (-0.3 + k * 0.05) 0.07 -0.095 rx=-90 { place Knob ang=(k * 50 - 120) r=0.009 } }
+  ball led_r 0.2 0.072 -0.095 0.004
+}
+
+def Reel spin=0 {
+  at 0 0 0 rz=spin {
+    at 0 0 0.004 rx=90 { cyl tape_m 0 0 0 0.075 0.010 }
+    at 0 0 0.011 rx=90 { disc reel_m 0 0 0 0.10 inner_r=0.012 h=0.002 }
+    for a 0..240..120 { at 0 0 0.0125 rz=a { box hole_m 0 0.055 0 0.035 0.045 0.001 } }
+    at 0 0 0.012 rx=90 { cyl nut_m 0 0 0 0.014 0.012 }
+  }
+}
+
+def TapeDeck {
+  let body_p = box tape_body 0.50 0.56 0.22 bevel=0.008
+  let body = place body_p 0 0.28 0
+  at -0.12 0.40 0.11 { place Reel spin=(t * 90) }
+  at 0.12 0.40 0.11 { place Reel spin=(t * 90 + 40) }
+  // head block and transport
+  box nut_m 0 0.25 0.118 0.12 0.05 0.016 bevel=0.003
+  tube tape_m 0.002 -0.19,0.36,0.118 -0.07,0.268,0.118 0.07,0.268,0.118 0.19,0.36,0.118
+  for k 5 { box key_w (-0.16 + k * 0.045) 0.07 0.115 0.035 0.03 0.012 bevel=0.002 }
+  at 0.17 0.16 0.111 { box hole_m 0 0 0 0.10 0.06 0.002 }
+  box led_a 0.17 0.16 0.1125 0.09 0.05 0.001
+  at 0.12 0.07 0.11 { place Knob ang=30 r=0.012 }
+  ball led_r 0.19 0.07 0.113 0.004
+  let lj = place Jack -0.21 0.07 0.11
+  port line_in = lj.front
+}
+
+def Studio {
+  box floor_m 0 -0.01 0.6 5 0.02 4 bounds=0
+  box wall_m 0 1.4 -0.12 5 2.8 0.04 bounds=0
+  // desk
+  box desk_m 0 0.73 0.42 2.5 0.04 0.9 bevel=0.004
+  for sx -1, 1 { box desk_m (sx * 1.2) 0.355 0.42 0.04 0.71 0.86 }
+  let cab = place Cabinet -0.35 0 0
+  let deckh = place TapeDeck 0.82 0.75 0.14 ry=-14
+  place Cables -0.35 0 0 n=34
+  // desktop skiff: two named modules, patched through their exported def ports
+  at 0.40 0.80 0.62 rx=-80 { box walnut 0 0 -0.017 0.34 0.15 0.03 bevel=0.003 }
+  let s1 = place Module 0.32 0.80 0.62 rx=-80 seed=71 kc=3
+  let s2 = place Module 0.48 0.80 0.62 rx=-80 seed=83 kc=2 scr=1
+  // plugs mated onto the exported jack ports; cables leave from the plug tips
+  let plug_p = cyl plug_m 0.0042 0.022
+  let q1 = attach plug_p.bottom to s1.out3
+  let q2 = attach plug_p.bottom to s2.out0
+  let long_p = cyl plug_m 0.0042 0.040
+  let q3 = attach long_p.bottom to s1.out0
+  let q4 = attach plug_p.bottom to cab.aux
+  let q5 = attach plug_p.bottom to s2.out3
+  let q6 = attach plug_p.bottom to deckh.line_in
+  span catenary cab_org from q1.top to q2.top r=0.0028 sag=0.003 segs=20
+  span catenary cab_wht from q3.top to q4.top r=0.0028 sag=0.004 segs=28
+  span catenary cab_red from q5.top to q6.top r=0.0028 sag=0.004 segs=28
+  place Keyboard -0.35 0.75 0.60
+  // practical desk lamp, left of the rack
+  at -1.08 0.75 0.42 {
+    cyl tape_body 0 0.008 0 0.07 0.016
+    rod tape_body 0 0.016 0 0 0.42 0 0.006
+    cyl tape_body 0 0.49 0 0.029 0.06
+    lathe shade_m 0.03,0.52 0.11,0.40 0.105,0.40 0.026,0.515
+    ball bulb_m 0 0.44 0 0.022
+    light #ffb060 0 0.36 0.02 2.8 1.3 shadow=1
+  }
+  light #ffa868 0.2 1.9 1.6 4.0 0.22 shadow=0
+  light #4058e0 2.4 1.7 1.6 5.0 0.45 shadow=0
+  // raster stand-ins for the emissive VU window, scope screens and LEDs
+  light #ffa050 0.95 0.95 0.50 1.6 0.6 shadow=0
+  light #60ff90 -0.10 1.05 0.45 1.2 0.3 shadow=0
+  light #ff4030 -0.70 0.95 0.45 1.2 0.3 shadow=0
+}
+
+scene closeup {
+  sky #040508 0.02
+  camera -0.05 1.10 0.95 -0.42 1.02 0.2 34
+  place Studio
+}
+
+scene main {
+  sky #040508 0.02
+  timeline duration=4 fps=24 loop=1
+  camera 0.78 1.36 2.12 0.10 0.98 0.25 38
+  place Studio
+}

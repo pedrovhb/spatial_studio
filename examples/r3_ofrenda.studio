@@ -1,0 +1,1156 @@
+// Round 3 challenge: "Ofrenda" — a Dia de Muertos home altar at night.
+// Three cloth-draped tiers under a marigold (cempasuchil) arch and strings of papel picado,
+// lit almost entirely by candles: sugar skulls, pan de muerto, fruit, copal incense, framed
+// silhouette portraits, painted clay catrinas, and a petal path across a tiled floor.
+// Screens: `main` (PBR night), `cel` (toon + ink), `print` (posterize linocut).
+
+verify {
+  tol_mm = 2.0
+  gap_mm = 6.0
+  ignore_same_parent = 1
+  ignore_scatter_overlaps = 1
+}
+
+const T1H = 0.50
+const T2H = 0.95
+const T3H = 1.37
+const WALL_Z = -0.70
+const MARI_A = #ff8a00
+const MARI_B = #ffc21a
+const PINK = #e8207a
+const TURQ = #12b5b0
+const PURP = #7a2bb8
+
+fn jit(i, k) = rand(i * 7.31 + k * 3.17) - 0.5
+fn flick(time, ph) = 0.82 + 0.12 * sin(time * 1400 + ph * 97) + 0.06 * sin(time * 3100 + ph * 41)
+
+// ============================================================================
+// 2D CANVASES
+// ============================================================================
+
+// Papel picado cut mask: white = paper, black = cut away. Sampled as alpha.
+tex picado_mask 256 {
+  clear #ffffff
+  // scalloped bottom edge
+  rect #000000 0 0.90 1 0.10
+  for i 6 {
+    circle #ffffff 0.0833+i*0.1667 0.895 0.083
+    circle #000000 0.0833+i*0.1667 0.915 0.026
+  }
+  // border row of small diamonds
+  for i 9 {
+    let cx = 0.10 + i * 0.10
+    poly #000000 cx,0.085 cx+0.028,0.12 cx,0.155 cx-0.028,0.12
+    poly #000000 cx,0.735 cx+0.028,0.77 cx,0.805 cx-0.028,0.77
+  }
+  for i 5 {
+    let cy = 0.22 + i * 0.115
+    poly #000000 0.065,cy-0.035 0.095,cy 0.065,cy+0.035 0.035,cy
+    poly #000000 0.935,cy-0.035 0.965,cy 0.935,cy+0.035 0.905,cy
+  }
+  // central sunburst flower: ring of teardrop cuts
+  for a 0..345..15 {
+    let x0 = 0.50 + 0.245 * cos(a)
+    let y0 = 0.445 + 0.245 * sin(a)
+    circle #000000 x0 y0 0.021
+  }
+  for a 0..330..30 {
+    let x0 = 0.50 + 0.10 * cos(a)
+    let y0 = 0.445 + 0.10 * sin(a)
+    let x1 = 0.50 + 0.195 * cos(a)
+    let y1 = 0.445 + 0.195 * sin(a)
+    line #000000 x0 y0 x1 y1 0.030
+  }
+  ring #000000 0.50 0.445 0.060 0.022
+  circle #000000 0.50 0.445 0.018
+  // corner fans
+  for sx 0.19, 0.81 {
+    for sy 0.215, 0.675 {
+      circle #000000 sx sy 0.038
+      circle #ffffff sx sy 0.016
+    }
+  }
+}
+
+// Second mask: skull motif
+tex picado_skull 256 {
+  clear #ffffff
+  rect #000000 0 0.91 1 0.09
+  for i 8 {
+    poly #ffffff i*0.125,0.90 i*0.125+0.0625,0.985 i*0.125+0.125,0.90
+  }
+  for i 11 {
+    circle #000000 0.085+i*0.083 0.075 0.022
+    circle #000000 0.085+i*0.083 0.815 0.022
+  }
+  for i 7 {
+    circle #000000 0.07 0.17+i*0.092 0.020
+    circle #000000 0.93 0.17+i*0.092 0.020
+  }
+  // skull outline as cut slots around a paper skull
+  ring #000000 0.50 0.40 0.235 0.030
+  rect #ffffff 0.44 0.15 0.12 0.06
+  rect #ffffff 0.24 0.38 0.06 0.05
+  rect #ffffff 0.70 0.38 0.06 0.05
+  // eyes, nose, teeth
+  circle #000000 0.415 0.385 0.058
+  circle #000000 0.585 0.385 0.058
+  poly #000000 0.50,0.455 0.535,0.525 0.465,0.525
+  for i 5 {
+    rect #000000 0.385+i*0.05 0.565 0.028 0.07
+  }
+  // crossed rays
+  for a 20, 55, 125, 160, 200, 235, 305, 340 {
+    line #000000 0.50+0.29*cos(a) 0.40+0.29*sin(a) 0.50+0.37*cos(a) 0.40+0.37*sin(a) 0.026
+  }
+}
+
+// Sugar-skull face decoration, planar-projected onto the SDF skull front.
+tex skull_face 256 {
+  clear #f6f1e6
+  // eye-socket flowers
+  for ex 0.335, 0.665 {
+    for a 0..324..36 {
+      circle #e8207a ex+0.118*cos(a) 0.47+0.118*sin(a) 0.036
+    }
+    ring #12b5b0 ex 0.47 0.088 0.016
+    circle #1a1014 ex 0.47 0.074
+    circle #ffc21a ex 0.47 0.020
+  }
+  // nose
+  poly #1a1014 0.50,0.575 0.545,0.675 0.50,0.655 0.455,0.675
+  // forehead marigold + vines
+  for a 0..315..45 {
+    circle #ff8a00 0.50+0.062*cos(a) 0.215+0.062*sin(a) 0.030
+  }
+  circle #7a2bb8 0.50 0.215 0.034
+  arc #2a9a48 0.33 0.20 0.10 200 340 0.014
+  arc #2a9a48 0.67 0.20 0.10 200 340 0.014
+  for i 4 {
+    circle #12b5b0 0.22+i*0.045 0.30-i*0.02 0.012
+    circle #12b5b0 0.78-i*0.045 0.30-i*0.02 0.012
+  }
+  // cheek swirls and dots
+  ring #7a2bb8 0.20 0.66 0.040 0.012
+  ring #7a2bb8 0.80 0.66 0.040 0.012
+  circle #ff8a00 0.20 0.66 0.014
+  circle #ff8a00 0.80 0.66 0.014
+  // stitched teeth
+  line #1a1014 0.33 0.80 0.67 0.80 0.012
+  for i 7 {
+    line #1a1014 0.345+i*0.052 0.755 0.345+i*0.052 0.845 0.011
+  }
+  // chin dots
+  for i 5 {
+    circle #e8207a 0.40+i*0.05 0.915 0.013
+  }
+}
+
+// Embroidered cloth border (tiles horizontally): flowers, leaves, zigzag bands.
+tex embroidery 512x256 {
+  clear #f4ecdc
+  rect #c8102e 0 0.00 1 0.05
+  rect #c8102e 0 0.90 1 0.035
+  for i 16 {
+    let x = i * 0.0625
+    poly #12b5b0 x,0.065 x+0.03125,0.125 x+0.0625,0.065
+    poly #ffc21a x,0.885 x+0.03125,0.825 x+0.0625,0.885
+  }
+  for i 4 {
+    let cx = 0.125 + i * 0.25
+    // stems & leaves
+    line #1f8a3e cx-0.12 0.50 cx+0.12 0.50 0.016
+    ellipse #1f8a3e cx-0.075 0.43 0.030 0.050
+    ellipse #1f8a3e cx+0.075 0.57 0.030 0.050
+    ellipse #2fae52 cx-0.075 0.585 0.022 0.040
+    ellipse #2fae52 cx+0.075 0.415 0.022 0.040
+    // big flower
+    for a 0..315..45 {
+      ellipse #e8207a cx+0.052*cos(a) 0.50+0.104*sin(a) 0.026 0.052
+    }
+    for a 22..337..45 {
+      ellipse #ff5a1a cx+0.030*cos(a) 0.50+0.060*sin(a) 0.016 0.032
+    }
+    circle #ffc21a cx 0.50 0.050
+    circle #7a2bb8 cx 0.50 0.024
+    // small buds between
+    circle #7a2bb8 cx+0.125 0.30 0.034
+    circle #ffc21a cx+0.125 0.30 0.014
+    circle #12b5b0 cx+0.125 0.70 0.034
+    circle #ffc21a cx+0.125 0.70 0.014
+  }
+}
+
+// Framed portraits: abstract silhouettes on sepia.
+tex portrait_a 256 {
+  rgrad #c9a878 #5c4028 0.5 0.42 0.75
+  ellipse #2a1c14 0.50 0.98 0.36 0.34
+  rect #2a1c14 0.44 0.52 0.12 0.16
+  ellipse #2a1c14 0.50 0.40 0.15 0.19
+  // wide hat
+  ellipse #1c120c 0.50 0.265 0.30 0.045
+  ellipse #1c120c 0.50 0.215 0.14 0.085
+}
+tex portrait_b 256 {
+  rgrad #b9a58c #4a3a30 0.5 0.42 0.75
+  ellipse #241a18 0.50 0.99 0.33 0.33
+  rect #241a18 0.45 0.54 0.10 0.14
+  ellipse #241a18 0.50 0.42 0.14 0.18
+  // hair bun and braids
+  circle #1a1210 0.50 0.225 0.075
+  ellipse #1a1210 0.345 0.55 0.045 0.17
+  ellipse #1a1210 0.655 0.55 0.045 0.17
+}
+tex portrait_c 256 {
+  rgrad #d2b48a #644830 0.5 0.45 0.75
+  ellipse #2c2018 0.50 1.00 0.30 0.30
+  rect #2c2018 0.455 0.56 0.09 0.12
+  ellipse #2c2018 0.50 0.45 0.125 0.16
+  ellipse #2c2018 0.50 0.33 0.14 0.07
+}
+
+// Punched-tin (hojalata) sacred-heart sunburst. Transparent canvas + opaque shapes: the
+// alpha channel drives `cutout_mesh`, the colours become lacquer on the tin.
+tex tin_sun 512 {
+  clear #000000 alpha=0
+  for a 0..345..15 {
+    let r1 = choose(mod(a, 30) < 1, 0.47, 0.37)
+    poly #d9b24a 0.5+0.20*cos(a-5),0.5+0.20*sin(a-5) 0.5+r1*cos(a),0.5+r1*sin(a) 0.5+0.20*cos(a+5),0.5+0.20*sin(a+5)
+  }
+  ring #d9b24a 0.5 0.5 0.225 0.050
+  ring #c8102e 0.5 0.5 0.225 0.014
+  for a 0..340..20 {
+    circle #12b5b0 0.5+0.225*cos(a) 0.5+0.225*sin(a) 0.011
+  }
+  // heart
+  circle #c8102e 0.455 0.455 0.062
+  circle #c8102e 0.545 0.455 0.062
+  poly #c8102e 0.397,0.480 0.603,0.480 0.50,0.615
+  circle #ffc21a 0.50 0.485 0.022
+  // struts joining heart to ring so the cutout is one connected piece
+  line #d9b24a 0.5 0.28 0.5 0.41 0.022
+  line #d9b24a 0.5 0.60 0.5 0.72 0.022
+  line #d9b24a 0.28 0.5 0.40 0.48 0.022
+  line #d9b24a 0.60 0.48 0.72 0.5 0.022
+}
+
+// ============================================================================
+// MATERIALS
+// ============================================================================
+
+mat plaster_wall {
+  base matte
+  let n = fbm(wx * 2.2, wy * 2.2, wz * 2.2)
+  let blot = fbm(wx * 0.7 + 4, wy * 0.7, 2.0)
+  color = mix(#1c2f7c, #2c4cb4, n * 0.6 + blot * 0.5) * (0.85 + 0.15 * smooth(0.0, 0.5, wy))
+  rough = 0.92
+  bump = 0.004
+}
+
+mat wall_dado {
+  base painted
+  color = mix(#a01840, #c82458, fbm(wx * 3, wy * 3, wz * 3))
+  rough = 0.85
+}
+
+// Saltillo terracotta tiles with dark grout and small blue-and-white talavera insets.
+mat floor_tile {
+  base stone
+  let s = 0.30
+  let fu = fract(wx / s + 0.5)
+  let fv = fract(wz / s + 0.5)
+  let cell = floor(wx / s + 0.5) * 13.0 + floor(wz / s + 0.5) * 7.0
+  let du = min(fu, 1.0 - fu)
+  let dv = min(fv, 1.0 - fv)
+  let grout = 1.0 - smooth(0.018, 0.035, min(du, dv))
+  let inset = step(max(du, dv), 0.085)
+  let tone = 0.80 + 0.35 * fract(sin(cell * 91.7) * 43.3)
+  let clay = mix(#8a3a1e, #b85a2c, fbm(wx * 7, 0.0, wz * 7)) * tone
+  let star = step(fract((fu + fv) * 6.0), 0.5)
+  let tal = mix(#f1eee4, #1d3f9c, star)
+  color = mix(mix(clay, tal, inset), #2a2320, grout)
+  rough = mix(0.55, 0.9, grout) - inset * 0.3
+  bump = 0.003
+}
+
+mat altar_wood {
+  base wood
+  color = mix(#4a2c18, #6e4424, fbm(wx * 3, wy * 24, wz * 3))
+  rough = 0.6
+}
+
+// White cotton with embroidered band; u tiles along the cloth, v runs top (0) to hem (1).
+mat cloth_embroidered {
+  base cloth
+  let band = smooth(0.30, 0.34, v)
+  let e = sample(embroidery, u * 2.0, (v - 0.32) / 0.68)
+  let wv = weave(u * 260.0, v * 60.0)
+  color = mix(#e9dcc2, e * 0.92, band) * (0.90 + 0.10 * wv)
+  rough = 0.92
+  sss = 0.25
+}
+
+mat cloth_plain {
+  base cloth
+  color = #f0e6d2 * (0.90 + 0.10 * weave(wx * 220.0, wz * 220.0))
+  rough = 0.93
+  sss = 0.2
+}
+
+// Serape runner: saturated woven stripes.
+mat serape {
+  base cloth
+  let k = fract(wx / 0.52 * 3.0 + 0.5)
+  let stripe = ramp(k, #c8102e, #ff8a00, #ffc21a, #12b5b0, #7a2bb8, #e8207a, #1f8a3e, #c8102e)
+  let hard = floor(k * 14.0) / 14.0
+  let stripe2 = ramp(hard, #c8102e, #ff8a00, #ffc21a, #12b5b0, #7a2bb8, #e8207a, #1f8a3e, #c8102e)
+  color = mix(stripe, stripe2, 0.9) * 0.85 * (0.82 + 0.18 * weave(wx * 340.0, (wy + wz) * 340.0))
+  rough = 0.95
+  sss = 0.15
+}
+
+// --- Papel picado: alpha-cut tissue paper, emissive-ish translucency so backlit flags glow.
+mat picado_base {
+  alpha = sample(picado_mask, u, v).r
+  alpha_cut = 0.5
+  color = #e8207a
+  rough = 0.85
+  sss = 0.6
+  emit = 0.10
+  deform_z = 0.018 * sin(t * 140 + wx * 260) * smooth(2.9, 2.2, wy)
+}
+mat picado_pink extends picado_base {
+  color = #f0227f
+}
+mat picado_orange extends picado_base {
+  color = #ff7a0a
+}
+mat picado_turq extends picado_base {
+  color = #10bdb6
+}
+mat picado_purple extends picado_base {
+  color = #8a34cc
+}
+mat picado_yellow extends picado_base {
+  color = #ffd21e
+}
+mat picado_green extends picado_base {
+  color = #2fb84e
+}
+mat picado_skull_pink extends picado_base {
+  alpha = sample(picado_skull, u, v).r
+  color = #f0227f
+}
+mat picado_skull_turq extends picado_base {
+  alpha = sample(picado_skull, u, v).r
+  color = #10bdb6
+}
+mat picado_skull_yellow extends picado_base {
+  alpha = sample(picado_skull, u, v).r
+  color = #ffd21e
+}
+mat twine #7a6a4c rough=0.9
+
+// --- Marigolds
+mat marigold {
+  let ang = atan2(z, x)
+  let rr = hypot(x, z)
+  // ruffled petal rows: concentric rings broken by angular notches
+  let rows = 0.5 + 0.5 * sin(rr * 9000.0 + sin(ang * 9.0) * 60.0)
+  let crease = smooth(0.15, 0.6, rows)
+  // one voronoi cell is roughly one flower head, so neighbours differ in hue
+  let head = voronoi_cell(wx * 13.0, wy * 13.0, wz * 13.0)
+  let hue = mix(#e04e00, #ffae10, saturate(head * 0.9 + y * 7.0))
+  color = hue * (0.58 + 0.42 * crease) * (0.75 + 0.25 * ao)
+  rough = 0.8
+  sss = 0.35
+  bump = 0.004
+}
+mat marigold_gold extends marigold {
+  let hue = mix(#ff9200, #ffd428, saturate(head * 0.8 + y * 7.0))
+  color = hue * (0.50 + 0.50 * crease) * (0.70 + 0.30 * ao)
+}
+mat petal_a #ff8a00 rough=0.75 sss=0.4
+mat petal_b #ffb81a rough=0.75 sss=0.4
+mat petal_c #f06a00 rough=0.75 sss=0.4
+mat petal_carpet {
+  let n = voronoi(wx * 70, 0.0, wz * 70)
+  let c = voronoi_cell(wx * 70, 0.0, wz * 70)
+  color = mix(#d85400, #f59a00, c) * (0.5 + 0.5 * saturate(n * 2.0))
+  rough = 0.8
+  bump = 0.006
+}
+mat leaf_green #1f6a2c #2f8a3a fbm(wx*30,wy*30,wz*30) rough=0.6
+
+// --- Candles
+mat wax_ivory {
+  base skin
+  color = mix(#f6e8c4, #ffd9a0, smooth(0.6, 1.0, v))
+  rough = 0.45
+  sss = 0.85
+  emit_color = #ff9a40 * 0.10 * smooth(-0.10, 0.0, y)
+}
+mat wax_red extends wax_ivory {
+  color = #c41830
+}
+mat wax_purple extends wax_ivory {
+  color = #6c2aa0
+}
+mat wax_orange extends wax_ivory {
+  color = #f08018
+}
+mat wick #18120e rough=0.9
+mat flame {
+  let h = saturate(y / 0.034)
+  color = mix(#ffe9a8, #ff7a14, h)
+  emit_color = mix(#fff2c0, #ff8a1e, h) * (2.4 * flick(t, wx * 31.0 + wz * 17.0))
+  rough = 1.0
+}
+mat glass_votive {
+  base glass
+  color = #ff5a3a
+  trans = 0.75
+  rough = 0.12
+  emit_color = #ff6a2a * 0.9
+}
+mat glass_votive_blue extends glass_votive {
+  color = #3a7aff
+  emit_color = #5a8aff * 0.7
+}
+
+// --- Sugar skull: planar-projected canvas decal on the front hemisphere, sugar sparkle elsewhere.
+mat sugar_skull {
+  base ceramic
+  let uu = x / 0.20 + 0.5
+  let vv = 0.47 - y / 0.215
+  let front = smooth(0.005, 0.03, z)
+  let deco = sample_clamp(skull_face, uu, vv)
+  let grain = noise(x * 900, y * 900, z * 900)
+  let dots = step(0.86, noise(x * 140, y * 140, z * 140)) * (1.0 - front)
+  let side = mix(#f6f1e6, hsv(fract(floor(atan2(z, x) / 30.0) * 0.21), 0.85, 0.95), dots)
+  color = mix(side, deco, front) * (0.93 + 0.07 * grain)
+  rough = 0.55
+  sss = 0.5
+  coat = 0.15
+}
+
+mat bread_crust {
+  let n = fbm(x * 40, y * 40, z * 40)
+  let sugar = step(0.78, noise(x * 700, y * 700, z * 700)) * smooth(0.0, 0.4, ny)
+  color = mix(mix(#a85a1c, #d8923c, n + y * 4.0), #fff6e6, sugar)
+  rough = 0.6 - 0.3 * sugar
+  sss = 0.3
+  bump = 0.006
+}
+
+mat clay_raw {
+  base ceramic
+  color = mix(#8a3c1c, #b0562a, fbm(wx * 16, wy * 16, wz * 16))
+  rough = 0.82
+  coat = 0.0
+  grime 0.45 color=#2a1810
+  dust 0.25 color=#b09880
+}
+mat clay_black extends clay_raw {
+  color = mix(#16130f, #2a2420, fbm(wx * 16, wy * 16, wz * 16))
+  rough = 0.35
+}
+// Talavera-glazed clay: banded hand-painted pattern around the lathe axis.
+mat talavera {
+  base ceramic
+  let ang = atan2(z, x)
+  let bandv = fract(y * 22.0)
+  let petal = step(0.25, abs(sin(ang * 4.0)) * (1.0 - abs(bandv - 0.5) * 2.0))
+  let line = step(0.92, bandv) + step(bandv, 0.08)
+  color = mix(mix(#f4f0e6, #1d3f9c, petal), #ffc21a, saturate(line))
+  rough = 0.18
+  coat = 0.7
+  wear 0.3 color=#b0562a
+}
+mat gilt_frame {
+  base metal
+  color = mix(#a8782a, #e8c060, fbm(wx * 40, wy * 40, wz * 40))
+  rough = 0.34
+  metal = 0.9
+  grime 0.5 color=#2a1c10
+  wear 0.4 color=#ffe6a0
+}
+mat tin_lacquer {
+  base metal
+  color = sample_clamp(tin_sun, u, v)
+  rough = 0.32
+  metal = 0.85
+  grime 0.35 color=#2a1c10
+  wear 0.3 color=#fff0c0
+}
+mat frame_wood #3a2014 rough=0.5
+mat photo_a {
+  color = sample(portrait_a, u, v)
+  rough = 0.4
+  coat = 0.3
+}
+mat photo_b {
+  color = sample(portrait_b, u, v)
+  rough = 0.4
+  coat = 0.3
+}
+mat photo_c {
+  color = sample(portrait_c, u, v)
+  rough = 0.4
+  coat = 0.3
+}
+
+mat fruit_orange {
+  color = mix(#ff7a00, #ffa41a, fbm(wx * 40, wy * 40, wz * 40))
+  rough = 0.45
+  bump = 0.004
+  sss = 0.3
+}
+mat fruit_lime #7ab81e rough=0.4 sss=0.3
+mat fruit_guava #e8c838 rough=0.5 sss=0.3
+mat fruit_apple #c0141e rough=0.25 coat=0.5
+mat cane_green #a8b860 rough=0.5
+mat mezcal_glass {
+  base glass
+  color = #d8c890
+  trans = 0.82
+  ior = 1.5
+  rough = 0.05
+}
+mat cork #a8804c rough=0.9
+
+// Catrina figurines: painted bands by height.
+mat catrina_dress {
+  base painted
+  let ang = atan2(z, x)
+  let k = floor(y * 60.0)
+  let band = ramp(fract(k * 0.21), #e8207a, #ffc21a, #12b5b0, #7a2bb8, #ff8a00, #e8207a)
+  let dots = step(0.7, sin(ang * 12.0 + k * 40.0)) * step(0.5, fract(y * 60.0))
+  color = mix(band, #fff8ec, dots * 0.9)
+  rough = 0.4
+  coat = 0.4
+}
+mat bone_paint #f2ecdc rough=0.5
+mat hat_black #1a1216 rough=0.6
+// Copal smoke: no alpha blending without `trans` (which adds glass Fresnel), so the wisps are
+// torn by an animated noise alpha-cut instead (screen-door transparency).
+mat smoke {
+  let wisp = fbm(wx * 55.0, wy * 16.0 - t * 0.6, wz * 55.0) + 0.12 * noise(wx * 140.0, wy * 140.0, wz * 140.0)
+  alpha = wisp * smooth(0.60, 0.78, wy) * smooth(1.75, 1.2, wy)
+  alpha_cut = 0.56
+  color = #a8a4b8
+  rough = 1.0
+  trans = 0.9
+  ior = 1.0
+  emit = 0.04
+}
+mat ember {
+  color = #ff4a10
+  emit_color = #ff5a14 * (2.5 + 1.5 * noise(x * 300, t * 2.0, z * 300))
+  rough = 1.0
+}
+
+// ============================================================================
+// ASSEMBLIES
+// ============================================================================
+
+def Flame {
+  lathe flame 0,0 0.0055,0.004 0.0075,0.012 0.0050,0.024 0.0018,0.034 0,0.040 n=10
+}
+
+// Pillar candle with rim drips; `lit=1` adds a local point light, `sh=1` makes it cast shadows.
+def Candle h=0.20 r=0.022 lit=0 sh=0 pw=0.078 seed=1 {
+  let body_p = cyl wax_ivory r h bevel=0.004 n=18
+  let body = place body_p 0 h/2 0
+  // molten pool rim + drips
+  ring wax_ivory 0 h-0.002 0 r*0.86 r*0.22 n=18
+  for k 4 {
+    let a = k * 97 + seed * 53
+    let len = (0.25 + 0.5 * rand(seed * 3.1 + k)) * h
+    let dx = r * 1.02 * cos(a)
+    let dz = r * 1.02 * sin(a)
+    rod wax_ivory dx h-0.004 dz dx h-len dz 0.0042 0.0052
+    ball wax_ivory dx h-len dz 0.0065 0.0085 0.0065 n=8
+  }
+  rod wick 0 h-0.003 0 0 h+0.010 0 0.0012
+  // flame inlined (not `Flame`) so candle parts stay same-parent siblings for `verify`
+  at 0 h+0.006 0 {
+    lathe flame 0,0 0.0055,0.004 0.0075,0.012 0.0050,0.024 0.0018,0.034 0,0.040 n=10
+  }
+  if lit > 0.5 {
+    light #ff8228 0 h+0.06 0 2.4 pw shadow=sh
+  }
+  port top = body.top
+  port base = body.bottom
+}
+
+// Glass votive (veladora) with glowing wax core.
+def Votive lit=0 pw=0.060 {
+  paint glass_votive {
+    lathe glass_votive 0,0 0.030,0 0.034,0.012 0.036,0.085 0.033,0.085 0.031,0.012 0,0.010 n=20
+  }
+  cyl wax_ivory 0 0.032 0 0.029 0.045 n=16
+  at 0 0.056 0 {
+    lathe flame 0,0 0.0055,0.004 0.0075,0.012 0.0050,0.024 0.0018,0.034 0,0.040 n=10
+  }
+  if lit > 0.5 {
+    light #ff8a40 0 0.12 0 1.1 pw shadow=0
+  }
+}
+
+def Marigold s=1 {
+  lathe marigold 0,0 0.020,0.002 0.040,0.012 0.046,0.026 0.040,0.040 0.024,0.050 0,0.053 n=11
+  cyl leaf_green 0 0.004 0 0.012 0.008 n=8
+}
+def MarigoldGold {
+  lathe marigold_gold 0,0 0.018,0.002 0.036,0.012 0.041,0.024 0.035,0.036 0.020,0.045 0,0.047 n=11
+}
+
+def SugarSkull {
+  sdf sugar_skull res=40 0 0.082 0 {
+    sdiff 0.008 {
+      smin 0.022 {
+        ball 0 0.018 -0.005 0.082 0.078 0.092
+        box 0 -0.052 0.034 0.092 0.060 0.070
+        mirror x {
+          ball 0.050 -0.018 0.050 0.026
+        }
+      }
+      mirror x {
+        ball 0.034 0.006 0.088 0.021 0.021 0.020
+      }
+      ball 0 -0.026 0.094 0.010 0.014 0.012
+    }
+  }
+}
+
+def PanDeMuerto {
+  disc talavera 0 0.005 0 0.14 h=0.010 n=36
+  sdf bread_crust res=36 0 0.022 0 {
+    smin 0.014 {
+      ball 0 0.030 0 0.105 0.052 0.105
+      for a 0, 60, 120 {
+        capsule 0.085*cos(a) 0.040 0.085*sin(a) -0.085*cos(a) 0.040 -0.085*sin(a) 0.017
+        ball 0.094*cos(a) 0.030 0.094*sin(a) 0.024
+        ball -0.094*cos(a) 0.030 -0.094*sin(a) 0.024
+      }
+      ball 0 0.086 0 0.024
+    }
+  }
+}
+
+def FruitBowl {
+  lathe talavera 0,0 0.060,0 0.064,0.012 0.050,0.022 0.070,0.050 0.130,0.090 0.136,0.094 0.130,0.098 0.064,0.060 0,0.052 n=32
+  ball fruit_orange  0.050 0.118  0.030 0.040
+  ball fruit_orange -0.048 0.116  0.036 0.039
+  ball fruit_apple   0.004 0.120 -0.052 0.038
+  ball fruit_guava   0.000 0.160  0.010 0.034
+  ball fruit_lime   -0.062 0.099 -0.036 0.028
+  ball fruit_lime    0.064 0.106 -0.036 0.028
+  ball fruit_orange  0.000 0.108  0.085 0.036
+}
+
+def Incense {
+  // three-footed clay copalero
+  lathe clay_black 0,0.02 0.040,0.02 0.046,0.030 0.030,0.060 0.028,0.085 0.058,0.115 0.078,0.150 0.082,0.152 0.074,0.150 0.050,0.118 0,0.112 n=28
+  for a 30, 150, 270 {
+    rod clay_black 0.036*cos(a) 0.03 0.036*sin(a) 0.050*cos(a) 0.003 0.050*sin(a) 0.009 0.007
+  }
+  ball ember 0 0.118 0 0.045 0.012 0.045 n=12
+  light #ff5a20 0 0.22 0 0.8 0.15 shadow=0
+  // copal smoke wisps
+  for k 3 {
+    let ph = k * 120
+    sweep smoke 30 (0.005 + 0.030 * u) (0.012 * cos(ph) + 0.07 * u * sin(u * 300 + ph)) (0.13 + 0.95 * u) (0.012 * sin(ph) + 0.05 * u * cos(u * 240 + ph)) n=8
+  }
+}
+
+def Portrait w=0.30 h=0.38 which=0 {
+  at 0 h/2+0.012 0 rx=-9 {
+    box gilt_frame 0 0 0 w h 0.022 bevel=0.006
+    box frame_wood 0 0 0.008 w-0.05 h-0.05 0.010
+    if which < 0.5 {
+      decal photo_a 0 0 0.0145 w-0.07 h-0.07
+    } else if which < 1.5 {
+      decal photo_b 0 0 0.0145 w-0.07 h-0.07
+    } else {
+      decal photo_c 0 0 0.0145 w-0.07 h-0.07
+    }
+    // easel leg
+    rod frame_wood 0 h*0.2 -0.011 0 -h/2+0.002 -0.085 0.006
+  }
+}
+
+def Catrina {
+  lathe catrina_dress 0,0 0.070,0 0.066,0.012 0.040,0.085 0.022,0.150 0.030,0.175 0.034,0.200 0.014,0.222 0,0.224 n=24
+  ball bone_paint 0 0.252 0 0.027 0.031 0.029 n=14
+  ball hat_black -0.010 0.256 0.024 0.006 n=8
+  ball hat_black  0.010 0.256 0.024 0.006 n=8
+  // wide feathered hat
+  at 0 0.276 0 rz=8 {
+    disc hat_black 0 0 0 0.075 h=0.006 n=28
+    cyl hat_black 0 0.016 0 0.030 0.030 n=16
+    at 0.030 0.022 0.010 {
+      lathe marigold_gold 0,0 0.018,0.002 0.036,0.012 0.041,0.024 0.035,0.036 0.020,0.045 0,0.047 n=11
+    }
+    ring catrina_dress 0 0.006 0 0.031 0.004 n=20
+  }
+  // arms
+  rod bone_paint  0.026 0.190 0  0.070 0.130 0.020 0.006
+  rod bone_paint -0.026 0.190 0 -0.070 0.130 0.020 0.006
+}
+
+def Vase {
+  lathe talavera 0,0 0.045,0 0.050,0.010 0.070,0.090 0.062,0.150 0.036,0.200 0.044,0.235 0.040,0.238 0.030,0.200 0,0.195 n=28
+  // marigold bouquet
+  for k 11 {
+    let a = k * 137.5
+    let rr = 0.020 + 0.055 * sqrt(k / 11.0)
+    let hh = 0.34 - 0.10 * (k / 11.0)
+    rod leaf_green 0 0.20 0 rr*cos(a) hh rr*sin(a) 0.003
+    // inlined (not `Marigold`) so the packed heads are same-parent siblings for `verify`
+    at rr*cos(a) hh rr*sin(a) rx=28*sin(a) rz=-28*cos(a) {
+      lathe marigold 0,0 0.020,0.002 0.040,0.012 0.046,0.026 0.040,0.040 0.024,0.050 0,0.053 n=11
+    }
+  }
+}
+
+// One papel picado string: twine catenary + n flags hanging under it.
+def PicadoString n=9 span=4.4 sag=0.28 fw=0.38 fh=0.30 shift=0 {
+  sweep twine 28 0.004 ((u - 0.5) * span) (-4.0 * sag * u * (1.0 - u)) 0 n=6
+  for k n {
+    let s = (k + 0.5) / n
+    let cx = (s - 0.5) * span
+    let cy = -4.0 * sag * s * (1.0 - s)
+    let slope = -4.0 * sag * (1.0 - 2.0 * s) / span
+    let sel = (k + shift) % 9
+    at cx cy 0 rz=atan(slope) ry=6*jit(k+shift, 2) {
+      if sel < 0.5 {
+        surface picado_pink 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v) flip=0
+      } else if sel < 1.5 {
+        surface picado_skull_yellow 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v)
+      } else if sel < 2.5 {
+        surface picado_turq 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v)
+      } else if sel < 3.5 {
+        surface picado_orange 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v)
+      } else if sel < 4.5 {
+        surface picado_skull_pink 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v)
+      } else if sel < 5.5 {
+        surface picado_purple 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v)
+      } else if sel < 6.5 {
+        surface picado_yellow 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v)
+      } else if sel < 7.5 {
+        surface picado_skull_turq 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v)
+      } else {
+        surface picado_green 8 6 ((u - 0.5) * fw) (-0.004 - v * fh) (0.010 * sin(u * 400 + k * 70) * v)
+      }
+    }
+  }
+}
+
+// Scalloped cloth valance hanging over a tier's front edge.
+def Valance w=2.6 hang=0.40 folds=13 {
+  surface cloth_embroidered 56 10 ((u - 0.5) * w) (-v * hang) (0.009 + (0.016 + 0.012 * sin(u * 360 * folds)) * smooth(0.0, 0.25, v)) thickness=0.003 back_mat=cloth_plain
+}
+
+def Petal which=0 {
+  if which < 0.5 {
+    surface petal_a 2 3 ((u - 0.5) * 0.020 * (0.5 + v)) (0.0008 + 0.012 * (u - 0.5) * (u - 0.5) * v) ((v - 0.5) * 0.030)
+  } else if which < 1.5 {
+    surface petal_b 2 3 ((u - 0.5) * 0.018 * (0.5 + v)) (0.0008 + 0.005 * v * v) ((v - 0.5) * 0.028)
+  } else {
+    surface petal_c 2 3 ((u - 0.5) * 0.022 * (0.5 + v)) (0.0008 + 0.004 * sin(v * 180)) ((v - 0.5) * 0.026)
+  }
+}
+
+def Ofrenda {
+  // ---------------- room ----------------
+  group room bounds=0 {
+    box plaster_wall 0 1.9 WALL_Z-0.10 9.0 3.8 0.20
+    box wall_dado 0 0.45 WALL_Z-0.085 9.0 0.90 0.20
+    box wall_dado 0 0.92 WALL_Z-0.07 9.0 0.05 0.20 bevel=0.01
+  }
+  // bounds=0 keeps the 9x7 m floor out of auto-framing (sheet) while it still supports parts
+  group floor bounds=0 {
+    box floor_tile 0 -0.05 1.6 9.0 0.10 7.0
+  }
+
+  // punched-tin sunburst on the wall: true 3D cutout geometry from the canvas alpha
+  group tin {
+    cutout_mesh tin_lacquer tin_sun 0 2.17 WALL_Z+0.0085 0.66 0.66 0.016 res=224 bevel=0.5 sculpt=0.3
+  }
+
+  // ---------------- altar tiers ----------------
+  group altar {
+    let t1_p = box altar_wood 2.60 T1H 1.30 bevel=0.008
+    let t2_p = box altar_wood 2.20 T2H-T1H 0.86
+    let t3_p = box altar_wood 1.70 T3H-T2H 0.44
+    let t1 = place t1_p 0 T1H/2 -0.05
+    let t2 = place t2_p 0 (T1H+T2H)/2 -0.27
+    let t3 = place t3_p 0 (T2H+T3H)/2 -0.48
+    port top1 = t1.top
+    port top2 = t2.top
+    port top3 = t3.top
+  }
+
+  // ---------------- cloth ----------------
+  group cloth {
+    // Covers and valances are split left/right of the runner: the XPBD runner cuts the
+    // step corners at its grid resolution, and anything lying on the edge pokes through it.
+    for sx -1, 1 {
+      let g = 0.25
+      box cloth_plain sx*(g+(1.31-g)/2) T1H+0.002 0.385 1.31-g 0.004 0.44
+      box cloth_plain sx*(g+(1.11-g)/2) T2H+0.002 -0.045 1.11-g 0.004 0.42
+      box cloth_plain sx*(g+(0.86-g)/2) T3H+0.002 -0.48 0.86-g 0.004 0.46
+      at sx*(g+(1.31-g)/2) T1H+0.004 0.602 {
+        Valance w=1.31-g hang=0.40 folds=6
+      }
+      at sx*(g+(1.11-g)/2) T2H+0.004 0.162 {
+        Valance w=1.11-g hang=0.36 folds=5
+      }
+      at sx*(g+(0.86-g)/2) T3H+0.004 -0.258 {
+        Valance w=0.86-g hang=0.34 folds=4
+      }
+    }
+  }
+  // XPBD serape runner cascading down the middle of the three tiers onto the floor.
+  // The cloth cuts across the convex step edges (see feedback), so a flat serape underlay
+  // lines the gap between the valances; `serape` stripes are keyed on world x so the
+  // underlay and the simulated cloth line up exactly.
+  group runner_underlay {
+    box serape 0 T1H+0.002 0.385 0.50 0.004 0.44
+    box serape 0 T2H+0.002 -0.045 0.50 0.004 0.42
+    box serape 0 T3H+0.002 -0.48 0.50 0.004 0.46
+    box serape 0 T1H/2 0.602 0.50 T1H 0.004
+    box serape 0 (T1H+T2H)/2 0.162 0.50 T2H-T1H 0.004
+    box serape 0 (T2H+T3H)/2 -0.258 0.50 T3H-T2H 0.004
+  }
+  group runner {
+    drape serape 0 T3H+0.25 0.50 0.52 2.00 nx=16 nz=48 pin=none steps=120
+  }
+
+  // ---------------- marigold arch ----------------
+  group arch_frame {
+    sweep petal_c 44 0.055 (1.52 * cos(180 * u)) (2.42 * sin(180 * u)) 0.74 n=10
+  }
+  group arch_flowers {
+    scatter arch_frame count=1500 min_dist=0.03 slope_max=180 align=normal smin=1.2 smax=1.9 seed=5 {
+      if i % 4 < 0.5 {
+        MarigoldGold
+      } else {
+        Marigold
+      }
+    }
+  }
+  // leaf sprigs tucked between the flower heads
+  group arch_leaves {
+    scatter arch_frame count=420 min_dist=0.02 slope_max=180 align=normal smin=0.8 smax=1.4 seed=9 {
+      at 0 0.035 0 rx=62 {
+        surface leaf_green 2 4 ((u - 0.5) * 0.030 * sin(v * 180)) (0.012 * sin(v * 180)) (v * 0.085) thickness=0.002 back_mat=leaf_green
+      }
+    }
+  }
+
+  // ---------------- papel picado ----------------
+  // strings run to wall hooks outside the modelled room, so the group is excluded from verify
+  group picado bounds=0 {
+    joint sway_a at (0, 3.02, 0.45) axis=(1, 0, 0) angle=5 * sin(t * 90) {
+      at 0 3.02 0.45 {
+        PicadoString n=12 span=5.2 sag=0.30 shift=0
+      }
+    }
+    joint sway_b at (0, 2.90, -0.30) axis=(1, 0, 0) angle=4 * sin(t * 90 + 70) {
+      at 0 2.90 -0.30 ry=4 {
+        PicadoString n=13 span=5.6 sag=0.24 shift=4
+      }
+    }
+    joint sway_c at (0, 3.10, 1.30) axis=(1, 0, 0) angle=6 * sin(t * 90 + 150) {
+      at 0 3.10 1.30 ry=-5 {
+        PicadoString n=11 span=5.0 sag=0.36 shift=7
+      }
+    }
+  }
+
+  // ---------------- top tier: the remembered ----------------
+  let stick_p = lathe clay_black 0,-0.050 0.042,-0.050 0.046,-0.040 0.016,-0.022 0.012,0.010 0.022,0.026 0.012,0.040 0.016,0.050 0,0.050 n=24
+  let pan_p = cyl clay_black 0.034 0.012 n=24
+  group tier3 0 T3H+0.004 0 {
+    at 0 0 -0.57 {
+      Portrait w=0.34 h=0.44 which=0
+    }
+    at -0.56 0 -0.50 ry=14 {
+      Portrait w=0.26 h=0.32 which=1
+    }
+    at 0.56 0 -0.50 ry=-14 {
+      Portrait w=0.26 h=0.32 which=2
+    }
+    for sx -1, 1 {
+      // turned black-clay candlestick; the drip pan mates to its top port
+      let stick = place stick_p sx*0.34 0.050 -0.44
+      let pan = attach pan_p.bottom to stick.top
+      at sx*0.34 0.112 -0.44 {
+        Candle h=0.30 r=0.018 lit=1 pw=0.072 seed=sx+3
+      }
+      paint wax_ivory -> wax_purple {
+        at sx*0.775 0 -0.42 {
+          Candle h=0.30 r=0.024 lit=1 pw=0.066 seed=sx+7
+        }
+      }
+      at sx*0.40 0 -0.335 {
+        Votive
+      }
+      at sx*0.74 0 -0.325 ry=-sx*18 s=0.62 {
+        SugarSkull
+      }
+    }
+    for x -0.57, 0.57 {
+      at x 0 -0.31 {
+        Marigold
+      }
+    }
+  }
+
+  // ---------------- middle tier: bread, skulls, catrinas ----------------
+  group tier2 0 T2H+0.004 0 {
+    for sx -1, 1 {
+      at sx*0.64 0 -0.02 {
+        PanDeMuerto
+      }
+      at sx*0.96 0 0.00 ry=-sx*22 s=0.85 {
+        SugarSkull
+      }
+      at sx*0.42 0 0.06 ry=-sx*15 {
+        Catrina
+      }
+      paint wax_ivory -> wax_red {
+        at sx*0.40 0 -0.17 {
+          Candle h=0.26 r=0.022 lit=1 pw=0.066 seed=sx+11
+        }
+      }
+      at sx*0.86 0 -0.18 {
+        Candle h=0.20 r=0.026 lit=1 pw=0.060 seed=sx+13
+      }
+      paint wax_ivory -> wax_orange {
+        at sx*1.03 0 -0.17 {
+          Candle h=0.13 r=0.030 lit=0 seed=sx+15
+        }
+      }
+      if sx > 0 {
+        at sx*0.80 0 0.10 {
+          MarigoldGold
+        }
+      }
+    }
+  }
+  // the hero skull sits on the draped runner: `drop` finds the cloth surface
+  group hero_skull {
+    drop max_dist=0.5 {
+      at 0 T2H+0.20 -0.04 s=1.15 {
+        SugarSkull
+      }
+    }
+  }
+
+  // ---------------- offerings mated to the tier ports ----------------
+  // `attach` puts each part's bottom port flush on a tier's top port; offset is in the
+  // port's own (t, b, n) basis: on a top port t = +X, n = +Y and b = n x t = -Z, so a
+  // negative b moves toward the viewer; n lifts the part onto the 4 mm cloth cover.
+  group drinks {
+    let bottle_p = lathe mezcal_glass 0,0 0.036,0 0.038,0.008 0.038,0.130 0.030,0.160 0.013,0.185 0.013,0.240 0.016,0.243 0.016,0.250 0,0.250 n=24
+    let cup_p = lathe clay_raw 0,0 0.024,0 0.034,0.058 0.031,0.058 0.022,0.008 0,0.008 n=18
+    let bottle = attach bottle_p.bottom to altar.top2 offset=(-0.80, -0.36, 0.004)
+    let stopper_p = cyl cork 0.011 0.022 n=12
+    let stopper = attach stopper_p.bottom to bottle.top
+    let cup_b = attach cup_p.bottom to altar.top1 offset=(0.30, -0.42, 0.004)
+  }
+
+  // ---------------- lower tier: fruit, copal, candles ----------------
+  group tier1 0 T1H+0.004 0 {
+    at -0.74 0 0.36 {
+      FruitBowl
+    }
+    at 0.76 0.001 0.38 {
+      Incense
+    }
+    for sx -1, 1 {
+      at sx*0.44 0 0.36 ry=-sx*20 {
+        SugarSkull
+      }
+      at sx*1.13 0 0.40 ry=-sx*30 s=0.75 {
+        SugarSkull
+      }
+      at sx*0.96 0 0.28 {
+        Candle h=0.24 r=0.024 lit=1 pw=0.066 seed=sx+21
+      }
+      paint wax_ivory -> wax_orange {
+        at sx*0.56 0 0.27 {
+          Candle h=0.17 r=0.028 lit=1 pw=0.060 seed=sx+23
+        }
+      }
+      paint wax_ivory -> wax_purple {
+        at sx*1.22 0 0.28 {
+          Candle h=0.32 r=0.020 lit=0 seed=sx+25
+        }
+      }
+      at sx*0.40 0 0.53 {
+        Votive lit=1 pw=0.042
+      }
+      at sx*0.93 0 0.52 {
+        Marigold
+      }
+      at sx*1.02 0 0.47 {
+        MarigoldGold
+      }
+    }
+    paint glass_votive -> glass_votive_blue {
+      at 0.60 0 0.54 {
+        Votive
+      }
+      at -0.58 0 0.55 {
+        Votive
+      }
+    }
+    // clay cup of water and a small salt dish
+    at 0.48 0 0.50 {
+      lathe clay_raw 0,0 0.026,0 0.034,0.055 0.031,0.055 0.024,0.008 0,0.008 n=18
+    }
+  }
+
+  // ---------------- floor: vases, petal path, path candles ----------------
+  group floor_dress {
+    for sx -1, 1 {
+      at sx*1.86 0 0.90 s=1.5 {
+        Vase
+      }
+      at sx*1.22 0 0.98 s=1.1 {
+        Vase
+      }
+      for k 5 {
+        let z = 1.15 + k * 0.52
+        let x = sx * (0.50 + 0.03 * jit(k, sx))
+        if k < 4 {
+          at x 0 z {
+            Candle h=0.14+0.10*rand(k*3.3+sx) r=0.026 lit=1 sh=choose(k==1,1,0) pw=0.060 seed=k+sx+31
+          }
+        } else {
+          at x 0 z {
+            Votive
+          }
+        }
+        at x+sx*0.09 0 z+0.21 {
+          Marigold
+        }
+        at x+sx*0.02 0 z+0.30 s=0.9 {
+          MarigoldGold
+        }
+      }
+      at sx*0.82 0 0.78 {
+        Votive
+      }
+      at sx*0.97 0 0.84 {
+        Candle h=0.22 r=0.030 lit=0 seed=sx+41
+      }
+    }
+  }
+  // loose flower heads heaped at the foot of the altar and thinning out along the path:
+  // scatter has no include-region or density option, so the body rejects samples itself
+  group heads_loose {
+    scatter floor count=2000 min_dist=0.075 slope_max=30 align=up smin=0.8 smax=1.3 seed=41 {
+      let near = (1 - smooth(0.70, 1.35, sz_pos)) * step(abs(sx_pos), 1.42)
+      let edge = smooth(0.30, 0.40, abs(sx_pos)) * (1 - smooth(0.50, 0.75, abs(sx_pos))) * (1 - smooth(2.0, 3.9, sz_pos))
+      if sz_pos > 0.68 && abs(sx_pos) > 0.36 && rand(i * 1.7) < max(near, edge * 0.8) {
+        if i % 3 < 0.5 {
+          MarigoldGold
+        } else {
+          Marigold
+        }
+      }
+    }
+  }
+  group petal_path {
+    box petal_carpet 0 0.003 2.25 0.74 0.006 3.2 bevel=0.002
+  }
+  group petals_dense {
+    scatter petal_path count=2000 min_dist=0.012 slope_max=30 align=up smin=0.7 smax=1.5 seed=11 {
+      // scatter only yaws its children; curl each petal off the ground by hand
+      at 0 0.0015 0 rx=20*jit(i, 1) rz=20*jit(i, 2) {
+        Petal which=i%3
+      }
+    }
+  }
+  group petals_loose {
+    scatter floor count=1600 min_dist=0.03 slope_max=30 align=up smin=0.7 smax=1.5 seed=23 {
+      if abs(sx_pos) < 2.4 && sz_pos < 4.2 && sz_pos > 0.72 {
+        at 0 0.0015 0 rx=20*jit(i, 3) rz=20*jit(i, 4) {
+          Petal which=i%3
+        }
+      }
+    }
+  }
+}
+
+// Moonlight through an unseen window: a world-frame rig aimed at the altar group.
+rig moonlight {
+  subject altar
+  frame world
+  auto_clear 1 margin=0.05
+  key  az=-40 elev=50 dist=3.0 ev=-4.8 color=#5a78d8 shadow=1
+  fill az=70  elev=18 dist=3.2 ratio=0.35 color=#3a3a9a
+  ambient 0.022
+}
+
+scene detail {
+  sky #04050c 0.022 0.0
+  sun #7088d0 0.04 -0.5 0.8 0.6
+  camera 0.75 1.30 1.75 0.30 0.82 0.10 40
+  place Ofrenda 0 0 0
+  rig moonlight
+}
+
+scene path {
+  sky #04050c 0.022 0.0
+  sun #7088d0 0.04 -0.5 0.8 0.6
+  camera 0.9 0.35 3.3 0.0 0.25 1.2 40
+  place Ofrenda 0 0 0
+  rig moonlight
+}
+
+// Stylized: flat cel bands + ink, reads like a painted retablo / animation cel.
+scene cel {
+  sky #04050c 0.022 0.0
+  sun #7088d0 0.04 -0.5 0.8 0.6
+  camera 0.95 1.50 5.1 0.0 1.38 0.0 44
+  place Ofrenda 0 0 0
+  rig moonlight
+  response toon {
+    bands 4
+    softness 0.05
+    shadow_tint #2a1a4c
+    spec_band 0.7
+    ink_width 1.2
+    ink_color #1a0c1c
+    ink_depth_tol 0.03
+    ink_normal_tol 40
+    gi_weight 1.0
+  }
+}
+
+// Stylized: posterized, linocut-poster feel.
+scene print {
+  sky #04050c 0.022 0.0
+  sun #7088d0 0.04 -0.5 0.8 0.6
+  camera 0.95 1.50 5.1 0.0 1.38 0.0 44
+  place Ofrenda 0 0 0
+  rig moonlight
+  response posterize bands=5 softness=0.02 shadow_tint=#3a1040 ink_width=1.6 ink_color=#12060e
+}
+
+// `main` is last because the CLI renders the last scene when --screen is omitted.
+scene main {
+  timeline duration=4 fps=24 loop=1
+  sky #04050c 0.022 0.0
+  sun #7088d0 0.04 -0.5 0.8 0.6
+  camera 0.95 1.50 5.1 0.0 1.38 0.0 44
+  place Ofrenda 0 0 0
+  rig moonlight
+}

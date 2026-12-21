@@ -1,0 +1,272 @@
+// Round 3 scene: palaeontology dig in red badlands, late afternoon.
+// A half-excavated sauropod in a stepped quarry pit: fn-driven spine of parametric
+// vertebrae, ribs, a limb and a skull, under a string survey grid, with field jackets,
+// tools, buckets, a shade tarp and a folding table.
+
+const FLOOR = -1.2
+const NV = 26
+
+fn spx(u) = -3.9 + 7.4 * u
+fn spz(u) = 0.9 * sin(u * 210 - 20) - 0.35 * u
+fn vsc(u) = 0.45 + 1.1 * sin(clamp(u, 0, 1) * 180) ** 0.8
+fn sag(u, v) = 0.35 * (u - 0.5) ** 2 + 0.35 * (v - 0.5) ** 2
+
+mat strata {
+  base stone
+  let w = wy * 5.0 + fbm(wx * 0.7, wy * 2.0, wz * 0.7) * 2.2
+  let band = fract(w)
+  let tone = fbm(floor(w) * 3.17, 0.5, 1.3)
+  let banded = mix(mix(#7a2c1a, #c05c34, tone), #e6bc96, smooth(0.78, 0.95, band) * 0.8)
+  let top = mix(#a04a2a, #c06c40, fbm(wx * 1.3, 0.0, wz * 1.3))
+  color = mix(banded, top, smooth(0.5, 0.9, ny))
+  rough = 0.9
+  bump = fbm(wx * 8, wy * 30, wz * 8)
+  bump_scale = 0.01
+}
+mat dirt {
+  base stone
+  color = mix(#9c4326, #c26a3e, fbm(wx * 2.5, wy * 2.5, wz * 2.5))
+  rough = 0.95
+  bump = fbm(wx * 12, wy * 12, wz * 12)
+  bump_scale = 0.008
+}
+mat bone {
+  base stone
+  color = mix(#8a765c, #d8c8a8, fbm(wx * 9, wy * 9, wz * 9))
+  rough = 0.7
+  grime 0.2 color=#7a3a22
+  dust 0.15 color=#b8623a
+}
+mat plaster #ece6d8 rough=0.85 bump=0.01
+mat wood #8a6a42 #6a4c2c fbm(wx*5,wy*30,wz*5) rough=0.7
+mat twine #f2e9c8 rough=0.9
+mat canvas_blue #3c6f8f rough=0.8
+mat steel #8c9096 rough=0.35 metal=0.9
+mat bucket_red #b8442c rough=0.5
+mat paper #f4f0e2 rough=0.9
+mat handle #c8a24a rough=0.6
+mat bristle #2a2420 rough=0.95
+
+def vertebra {
+  rod bone -0.11 0.16 0 0.11 0.16 0 0.13 0.12          // centrum
+  box bone 0 0.36 0 0.09 0.34 0.05 bevel=0.02 rz=-12   // neural spine
+  rod bone 0 0.2 0 0 0.26 0.3 0.04 0.025               // transverse processes
+  rod bone 0 0.2 0 0 0.26 -0.3 0.04 0.025
+}
+
+def bucket {
+  cyl bucket_red 0 0.15 0 0.12 0.3 0.16 n=20
+  ring steel 0 0.3 0 0.16 0.008
+  cyl dirt 0 0.27 0 0.158 0.04
+}
+
+def brush {
+  rod handle 0 0.013 0 0.16 0.013 0 0.014
+  box bristle 0.2 0.012 0 0.1 0.025 0.06
+}
+
+def chisel {
+  rod steel 0 0.012 0 0.2 0.012 0 0.011 0.004
+  rod wood -0.1 0.012 0 0 0.012 0 0.017
+}
+
+def jacket {
+  ball plaster 0 0.16 0 0.42 0.2 0.28
+  ring plaster 0 0.16 0 0.3 0.03
+}
+
+def quarry {
+  // pit floor and stepped walls (pit open toward +z camera side is a low step)
+  box dirt 0 (FLOOR - 0.25) 0 11 0.5 7.6
+  for k 3 {
+    let h = 0.4 * (k + 1)
+    let ox = 5.2 + 0.7 * k
+    let oz = 3.2 + 0.7 * k
+    let wid = (k == 2) * 7 + 0.7
+    box strata (ox + wid / 2) (FLOOR + h / 2) 0 wid h (2 * oz + 2 * wid) bevel=0.03
+    box strata (0 - ox - wid / 2) (FLOOR + h / 2) 0 wid h (2 * oz + 2 * wid) bevel=0.03
+    box strata 0 (FLOOR + h / 2) (0 - oz - wid / 2) (2 * ox) h wid bevel=0.03
+    box strata 0 (FLOOR + h / 2) (oz + wid / 2) (2 * ox) h wid bevel=0.03
+  }
+}
+
+def skeleton {
+  for i NV {
+    let u = i / (NV - 1)
+    let du = 0.01
+    let ang = atan2(spz(u + du) - spz(u), spx(u + du) - spx(u))
+    place vertebra spx(u) (0 - 0.06 * vsc(u)) spz(u) ry=(0 - ang) s=vsc(u)
+    if i > 7 && i < 18 {
+      // ribs: arcing up and out on the exposed side, stubs on the buried side
+      let s = vsc(u)
+      let x = spx(u)
+      let z = spz(u)
+      let z1 = z + 0.55 * s
+      let z2 = z + 0.95 * s
+      let z3 = z + 1.05 * s
+      let y1 = 0.42 * s
+      let y2 = 0.3 * s
+      let x2 = x - 0.12
+      let x3 = x - 0.25
+      for k 7 {
+        let a0 = k * 180 / 7
+        let a1 = (k + 1) * 180 / 7
+        let ra = 0.045 - 0.004 * k
+        rod bone (x - 0.035 * k) (0.2 * (1 - k / 7) + 0.3 * s * sin(a0)) (z + 0.5 * s * (1 - cos(a0))) (x - 0.035 * (k + 1)) (0.2 * (1 - (k + 1) / 7) + 0.3 * s * sin(a1)) (z + 0.5 * s * (1 - cos(a1))) ra (ra - 0.004)
+        ball bone (x - 0.035 * (k + 1)) (0.2 * (1 - (k + 1) / 7) + 0.3 * s * sin(a1)) (z + 0.5 * s * (1 - cos(a1))) (ra - 0.004)
+      }
+      let zb = z - 0.5 * s
+      rod bone x 0.18 z x 0.03 zb 0.04 0.025
+    }
+  }
+  // skull at the neck end
+  sdf bone res=64 {
+    sdiff 0.02 {
+      smin 0.07 {
+        ball -4.25 0.27 0.2 0.2                               // braincase
+        capsule -4.3 0.25 0.27 -4.6 0.2 0.67 0.15            // snout
+        capsule -4.6 0.18 0.67 -4.72 0.15 0.83 0.13          // broad muzzle
+        capsule -4.4 0.4 0.4 -4.52 0.36 0.56 0.07            // nasal crest
+      }
+      capsule -4.1 0.3 0.47 -4.58 0.3 0.11 0.075             // orbit, cut through both sides
+      capsule -4.26 0.38 0.64 -4.74 0.38 0.28 0.055          // naris
+      capsule -4.33 0.2 0.69 -4.81 0.2 0.33 0.045            // antorbital fenestra
+    }
+  }
+  // lower jaw, slightly agape, and peg teeth
+  rod bone -4.22 0.06 0.2 -4.72 0.03 0.86 0.05 0.04
+  for j 6 {
+    let f = 0.62 + 0.07 * j
+    rod bone (-4.25 - 0.6 * 0.8 * f + 0.1) (0.1) (0.2 + 0.8 * 0.8 * f + 0.075) (-4.25 - 0.6 * 0.8 * f + 0.1) (0.03) (0.2 + 0.8 * 0.8 * f + 0.075) 0.012 0.006
+  }
+  // hind limb: femur, tibia/fibula, foot bones
+  rod bone 1.6 0.1 -0.6 2.3 0.12 -1.7 0.12 0.09
+  ball bone 1.6 0.1 -0.6 0.17
+  ball bone 2.3 0.12 -1.7 0.15
+  rod bone 2.3 0.1 -1.75 1.5 0.08 -2.5 0.08 0.06
+  rod bone 2.42 0.08 -1.8 1.68 0.06 -2.6 0.05 0.04
+  for j 4 {
+    rod bone (1.45 + 0.1 * j) 0.035 -2.6 (1.2 + 0.16 * j) 0.02 -2.95 0.04 0.025
+  }
+}
+
+def survey {
+  // 1 m string grid on pegs
+  for ix 9 {
+    let x = -4 + ix
+    box wood x 0.2 -2.5 0.04 0.5 0.04
+    box wood x 0.2 2.5 0.04 0.5 0.04
+    rod twine x 0.42 -2.5 x 0.42 2.5 0.006
+  }
+  for iz 6 {
+    let z = -2.5 + iz
+    box wood -4.5 0.2 z 0.04 0.5 0.04
+    box wood 4.5 0.2 z 0.04 0.5 0.04
+    rod twine -4.5 0.4 z 4.5 0.4 z 0.006
+  }
+}
+
+def tarp {
+  for sx -1, 1 {
+    for sz -1, 1 {
+      rod wood (1.7 * sx) 0 (1.3 * sz) (1.7 * sx) 2.3 (1.3 * sz) 0.03
+      rod twine (1.7 * sx) 2.3 (1.3 * sz) (2.6 * sx) 0 (2.0 * sz) 0.008
+    }
+  }
+  surface canvas_blue 16 12 (-1.8 + 3.6 * u) (2.12 + sag(u, v)) (-1.4 + 2.8 * v) thickness=0.01
+}
+
+def table {
+  box wood 0 0.74 0 1.5 0.03 0.7 bevel=0.005
+  for sx -1, 1 {
+    rod steel (0.65 * sx) 0.74 -0.3 (0.45 * sx) 0 0.3 0.012
+    rod steel (0.65 * sx) 0.74 0.3 (0.45 * sx) 0 -0.3 0.012
+  }
+  box paper -0.4 0.765 0.05 0.3 0.02 0.22 ry=14
+  box bristle -0.4 0.77 0.05 0.012 0.022 0.22 ry=14
+  for k 2 {
+    let tx = 0.15 + 0.42 * k
+    box wood tx 0.765 0 0.36 0.02 0.26
+    for j 3 {
+      ball bone (tx - 0.1 + 0.1 * j) 0.79 (0.03 * (j - 1)) 0.04 0.02 0.03
+    }
+  }
+}
+
+def site {
+  // badlands buttes on the horizon
+  // far ground: four slabs around the in-bounds quarry apron (kept out of world bounds
+  // so the sun shadow map stays tight on the pit)
+  box strata 77 -0.51 0 126 1 280 bounds=0
+  box strata -77 -0.51 0 126 1 280 bounds=0
+  box strata 0 -0.51 -76 28.4 1 128 bounds=0
+  box strata 0 -0.51 76 28.4 1 128 bounds=0
+  group buttes bounds=0 {
+    at -14 0 -26 { lathe strata 0,0 9,0 7.5,2.5 6.8,2.6 5.5,6 4.8,6.2 3.5,9 0,9.2 n=14 }
+    at 6 0 -32 sx=1.8 { lathe strata 0,0 8,0 6.5,3 6,3.2 5,7.5 0,7.8 n=12 }
+    at 24 0 -22 sz=1.5 { lathe strata 0,0 7,0 5.5,2 5,2.2 3.6,5.2 0,5.4 n=12 }
+    at -30 0 -12 sz=1.6 { lathe strata 0,0 8,0 6.5,4 5.8,4.2 4.2,8 3,11 0,11.2 n=12 }
+    at -4 0 -18 { lathe strata 0,0 3,0 2.2,1.2 1.5,2.6 0,2.8 n=10 }
+  }
+  // spoil heap from the excavation
+  at 7.8 0 -4.5 { ball dirt 0 0 0 1.6 0.8 1.3 }
+  at 8.6 0 -3.2 { ball dirt 0 0 0 1.0 0.5 0.9 }
+
+  group quarry { place quarry 0 0 0 }
+  group skeleton { place skeleton 0 FLOOR 0 }
+  group survey { place survey 0 FLOOR 0 }
+  group jackets {
+    place jacket 3.4 FLOOR 1.6 ry=25
+    place jacket -2.2 FLOOR 2.0 ry=-40 s=0.8
+    place jacket 4.2 FLOOR 0.4 ry=80 s=1.2
+  }
+  group tools {
+    place bucket -1.0 FLOOR 2.3
+    place bucket -0.6 FLOOR 2.55
+    place bucket 5.6 (FLOOR + 0.4) 1.0
+    place brush 0.6 FLOOR 1.9 ry=30
+    place brush -3.0 FLOOR 1.2 ry=-70
+    place chisel 1.0 FLOOR 2.1 ry=-20
+    place chisel 2.6 FLOOR 0.9 ry=100
+    place chisel 0.2 FLOOR 1.7 ry=60
+  }
+  // ladder down the near step, shovel against the wall, loose rubble
+  group access {
+    rod wood 3.0 FLOOR 3.1 3.0 0.5 4.5 0.025
+    rod wood 3.5 FLOOR 3.1 3.5 0.5 4.5 0.025
+    for j 6 {
+      let f = 0.1 + 0.15 * j
+      rod wood 3.0 (FLOOR + 1.7 * f) (3.1 + 1.4 * f) 3.5 (FLOOR + 1.7 * f) (3.1 + 1.4 * f) 0.018
+    }
+    rod wood -4.6 FLOOR -2.9 -5.15 0.1 -3.15 0.02
+    box steel -4.58 (FLOOR + 0.12) -2.89 0.2 0.26 0.02 ry=25 rx=-20
+  }
+  group rubble {
+    for j 40 {
+      let rx0 = 9 * sin(j * 137.5) + 2 * sin(j * 71.3)
+      let rz0 = 5.5 + 3 * (0.5 + 0.5 * sin(j * 53.7))
+      let rr = 0.06 + 0.07 * (0.5 + 0.5 * sin(j * 211.1))
+      ball dirt rx0 (rr * 0.3) (0 - rz0) rr (rr * 0.6) (rr * 0.8)
+      ball dirt (4.8 * sin(j * 97.3)) (FLOOR + rr * 0.2) (2.9 * sin(j * 173.9)) (rr * 0.6) (rr * 0.35) (rr * 0.5)
+    }
+  }
+  group camp {
+    place tarp -1.5 0 -6.6
+    place table -1.5 0 -6.5
+    place bucket 0.2 0 -5.6
+  }
+}
+
+scene closeup {
+  sky #b4c8e2 0.14
+  sun #ffc288 6.5 -0.8 0.42 0.4
+  camera -3.6 0.5 4.4 -2.6 -1.0 0.5 48
+  place site 0 0 0
+}
+
+scene main {
+  sky #b4c8e2 0.14
+  sun #ffc288 6.5 -0.8 0.42 0.4
+  camera 5.4 1.9 6.6 -0.8 -0.9 -0.9 44
+  place site 0 0 0
+}
