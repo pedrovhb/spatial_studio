@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Surveyor's Transit IV — Interactive Look-Dev Sheet</title>
+  <style>
+    :root {
+      --bg-0: #0b0e14;
+      --bg-1: #121826;
+      --bg-2: #192234;
+      --border: #28354f;
+      --text: #e6ecf5;
+      --dim: #94a3b8;
+      --accent: #6366f1;
+      --cyan: #22d3ee;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100dvh;
+      background: var(--bg-0);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .shell {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(22px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .hero-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .kicker {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      margin-bottom: 4px;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(18px, 3vw, 24px);
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--dim);
+      font-size: 13px;
+      max-width: 68ch;
+      line-height: 1.45;
+    }
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .verify-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      color: var(--dim);
+    }
+    .verify-pill.clean {
+      border-color: rgba(52, 211, 153, 0.45);
+      background: rgba(52, 211, 153, 0.12);
+      color: var(--ok);
+    }
+    .verify-pill.warn {
+      border-color: rgba(251, 191, 36, 0.45);
+      background: rgba(251, 191, 36, 0.12);
+      color: var(--warn);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(280px, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+    .stage-card, .panel-card {
+      background: var(--bg-1);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .stage-wrap {
+      position: relative;
+      aspect-ratio: 4 / 3;
+      background: radial-gradient(circle at 50% 35%, #1d273c, #0b0e14 82%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .stage-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    .stage-badge {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: rgba(11, 14, 20, 0.8);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text);
+    }
+    .stage-busy {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(99, 102, 241, 0.92);
+      color: #fff;
+      padding: 5px 10px;
+      border-radius: 7px;
+      font-size: 11px;
+      font-weight: 600;
+      display: none;
+    }
+    .stage-busy.show { display: inline-flex; }
+    .stage-foot {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--dim);
+    }
+    .panel-card {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .group-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--dim);
+      margin-bottom: 6px;
+    }
+    .btn-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .btn {
+      min-height: 40px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .btn:hover { background: #233049; border-color: #3f537a; }
+    .btn.active {
+      background: var(--accent);
+      border-color: #818cf8;
+      color: #fff;
+    }
+    .btn.cyan {
+      border-color: rgba(34, 211, 238, 0.45);
+      color: var(--cyan);
+    }
+    .spec-list {
+      margin: 0;
+      padding: 10px;
+      list-style: none;
+      background: #0d121d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .spec-list span { color: var(--dim); display: block; font-size: 10px; }
+    .verify-log {
+      margin: 0;
+      padding: 10px;
+      background: #0b0f18;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      max-height: 140px;
+      overflow: auto;
+    }
+    @media (max-width: 860px) {
+      .grid { grid-template-columns: 1fr; }
+      .btn { min-height: 44px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="hero-head">
+      <div>
+        <div class="kicker">Spatial Studio v2 Look-Dev · Custom Page</div>
+        <h1>Weathered Brass &amp; Steel Surveyor's Transit IV</h1>
+        <p class="subtitle">
+          Layered material weathering (<code>aged_brass extends raw_brass</code>, cavity patina, edge wear),
+          subject-relative 3-point <code>rig</code>, dual-backend stylized responses, and 6 intrinsic AOV passes.
+        </p>
+      </div>
+      <div class="head-actions">
+        <span id="verifyPill" class="verify-pill">Verifier 2.0…</span>
+        <button id="back3dBtn" class="btn cyan" type="button">3D Interactive View</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <section class="stage-card">
+        <div class="stage-wrap">
+          <img id="previewImg" alt="Surveyor's Transit live WebGPU render" />
+          <div id="stageBadge" class="stage-badge">screen: main · pass: final</div>
+          <div id="stageBusy" class="stage-busy">Rendering…</div>
+        </div>
+        <div class="stage-foot">
+          <span id="metaStats">Connecting to session…</span>
+          <div class="btn-grid">
+            <a id="dlPngLink" class="btn" download="v2_surveyor_lookdev.png">PNG</a>
+            <a id="dlGlbLink" class="btn" download="v2_surveyor_lookdev.glb">GLB</a>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel-card">
+        <div>
+          <div class="group-label">Look-Dev Response Screen</div>
+          <div class="btn-grid" id="screenBtns">
+            <button class="btn active" data-screen="main" type="button">PBR (main)</button>
+            <button class="btn" data-screen="toon_ink" type="button">Toon + Ink</button>
+            <button class="btn" data-screen="hatch_draft" type="button">Hatch Draft</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="group-label">Intrinsic AOV Render Pass</div>
+          <div class="btn-grid" id="passBtns">
+            <button class="btn active" data-pass="final" type="button">Final</button>
+            <button class="btn" data-pass="albedo" type="button">Albedo</button>
+            <button class="btn" data-pass="normal" type="button">Normal</button>
+            <button class="btn" data-pass="direct" type="button">Direct</button>
+            <button class="btn" data-pass="shadow" type="button">Shadow</button>
+            <button class="btn" data-pass="indirect" type="button">Indirect</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="group-label">Camera &amp; Renderer</div>
+          <div class="btn-grid" id="camBtns">
+            <button class="btn" data-cam="hero" type="button">Hero</button>
+            <button class="btn" data-cam="left" type="button">3/4 Left</button>
+            <button class="btn" data-cam="top" type="button">Top Ortho</button>
+            <button class="btn" id="bloomBtn" type="button">Bloom: On</button>
+            <button class="btn cyan" id="ptBtn" type="button">Path Trace (16 spp)</button>
+          </div>
+        </div>
+
+        <ul class="spec-list">
+          <li><span>Parts</span><strong id="sParts">—</strong></li>
+          <li><span>Triangles</span><strong id="sTris">—</strong></li>
+          <li><span>Compile</span><strong id="sCompile">—</strong></li>
+          <li><span>GPU Time</span><strong id="sGpu">—</strong></li>
+        </ul>
+
+        <div>
+          <div class="group-label">Verifier 2.0 Diagnostics</div>
+          <pre id="verifyLog" class="verify-log">Running BVH spatial verification…</pre>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module">
+    import {
+      getContext,
+      getState,
+      loadResource,
+      setView,
+      queryVerify,
+      renderUrl,
+      exportGlbUrl,
+      requestParentAction,
+    } from "/static/studio_page_sdk.js";
+
+    const ctx = getContext();
+    const resourceId = ctx.resource || "v2_surveyor_lookdev.studio";
+    const ui = {
+      screen: "main",
+      pass: "final",
+      noBloom: false,
+      busy: false,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function setBusy(on, label = "Rendering…") {
+      ui.busy = on;
+      $("stageBusy").textContent = label;
+      $("stageBusy").classList.toggle("show", on);
+    }
+
+    function applyFrameResult(res) {
+      if (res && res.frame && res.frame.data) {
+        const mime = res.frame.format === "jpeg" ? "image/jpeg" : "image/png";
+        $("previewImg").src = `data:${mime};base64,${res.frame.data}`;
+      } else {
+        $("previewImg").src = renderUrl({ session: ctx.session, rev: Date.now() });
+      }
+      const stats = (res && res.stats) || (res && res.frame && res.frame.stats) || {};
+      if (stats.parts !== undefined) $("sParts").textContent = Number(stats.parts).toLocaleString();
+      if (stats.triangles !== undefined) $("sTris").textContent = Number(stats.triangles).toLocaleString();
+      if (stats.compile_ms !== undefined) $("sCompile").textContent = `${Number(stats.compile_ms).toFixed(1)} ms`;
+      if (stats.gpu_ms !== undefined) $("sGpu").textContent = `${Number(stats.gpu_ms).toFixed(1)} ms`;
+      $("stageBadge").textContent = `screen: ${ui.screen} · pass: ${ui.pass}${ui.noBloom ? " · no-bloom" : ""}`;
+      $("metaStats").textContent = `session=${ctx.session} · ${resourceId}`;
+      $("dlPngLink").href = renderUrl({ session: ctx.session, rev: Date.now() });
+      $("dlGlbLink").href = exportGlbUrl({ session: ctx.session, rev: Date.now() });
+    }
+
+    async function refreshVerify() {
+      try {
+        const res = await queryVerify({ session: ctx.session });
+        const rep = (res.stats && res.stats.verify) || {};
+        const overlaps = rep.overlaps ?? 0;
+        const floating = rep.floating ?? 0;
+        const gaps = rep.near_miss_gaps ?? 0;
+        const pill = $("verifyPill");
+        if (overlaps === 0 && floating === 0) {
+          pill.className = "verify-pill clean";
+          pill.textContent = `✓ Clean (0 overlaps · 0 floating)`;
+        } else {
+          pill.className = "verify-pill warn";
+          pill.textContent = `⚠ ${overlaps} overlaps · ${floating} floating · ${gaps} gaps`;
+        }
+        $("verifyLog").textContent = res.text || "Verification complete.";
+      } catch (err) {
+        $("verifyLog").textContent = `Verify error: ${err}`;
+      }
+    }
+
+    async function applyView(params, label = "Rendering…") {
+      setBusy(true, label);
+      try {
+        const res = await setView({ no_bloom: ui.noBloom, ...params }, { session: ctx.session });
+        applyFrameResult(res);
+      } catch (err) {
+        $("verifyLog").textContent = `Render error: ${err}`;
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    document.querySelectorAll("#screenBtns [data-screen]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        ui.screen = btn.dataset.screen;
+        document.querySelectorAll("#screenBtns [data-screen]").forEach((b) => b.classList.toggle("active", b === btn));
+        await applyView({ screen: ui.screen, pass: ui.pass }, `Switching to ${ui.screen}…`);
+      });
+    });
+
+    document.querySelectorAll("#passBtns [data-pass]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        ui.pass = btn.dataset.pass;
+        document.querySelectorAll("#passBtns [data-pass]").forEach((b) => b.classList.toggle("active", b === btn));
+        await applyView({ pass: ui.pass }, `Rendering pass=${ui.pass}…`);
+      });
+    });
+
+    document.querySelectorAll("#camBtns [data-cam]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const c = btn.dataset.cam;
+        if (c === "hero") await applyView({ screen: ui.screen, pass: ui.pass }, "Hero camera…");
+        else if (c === "left") await applyView({ az: -42, el: 24, ortho: false, pass: ui.pass }, "3/4 Left…");
+        else if (c === "top") await applyView({ az: 0, el: 84, ortho: true, pass: ui.pass }, "Top Ortho…");
+      });
+    });
+
+    $("bloomBtn").addEventListener("click", async () => {
+      ui.noBloom = !ui.noBloom;
+      $("bloomBtn").textContent = ui.noBloom ? "Bloom: Off" : "Bloom: On";
+      $("bloomBtn").classList.toggle("active", ui.noBloom);
+      await applyView({ pass: ui.pass, no_bloom: ui.noBloom }, "Updating bloom…");
+    });
+
+    $("ptBtn").addEventListener("click", async () => {
+      await applyView({ mode: "pathtrace", spp: 16, bounces: 5, pass: ui.pass }, "Path tracing (16 spp)…");
+    });
+
+    $("back3dBtn").addEventListener("click", () => {
+      if (ctx.embedded) {
+        requestParentAction("close_custom_page");
+      } else {
+        window.location.href = `/?session=${encodeURIComponent(ctx.session)}`;
+      }
+    });
+
+    async function boot() {
+      setBusy(true, "Loading Surveyor's Transit…");
+      try {
+        const cur = await getState({ session: ctx.session });
+        const activeId = cur && cur.state && cur.state.active_resource_id;
+        if (activeId !== resourceId) {
+          const loaded = await loadResource(resourceId, { screen: "main", session: ctx.session });
+          applyFrameResult(loaded);
+        } else {
+          ui.screen = (cur.state && cur.state.screen) || "main";
+          ui.pass = (cur.state && cur.state.active_pass) || "final";
+          applyFrameResult(cur);
+        }
+        await refreshVerify();
+      } catch (err) {
+        $("verifyLog").textContent = `Init error: ${err}`;
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>

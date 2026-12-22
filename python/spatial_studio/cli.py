@@ -31,12 +31,17 @@ def main(argv: list[str] | None = None) -> int:
             help="Optional image generation quality override ('low', 'medium', 'high') when --enable-image-gen is set.",
         )
 
-    p_serve = sub.add_parser("serve", help="Launch the hybrid WebGPU + WebGL2 Spatial Studio web server.")
+    p_serve = sub.add_parser("serve", help="Launch the hybrid WebGPU + WebGL2 Spatial Studio 3D Resource Browser & IDE.")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
-    p_serve.add_argument("--scene", default=None, help="Initial .studio scene path or example name")
+    p_serve.add_argument("--scene", default=None, help="Initial .studio scene path or resource ID")
     p_serve.add_argument("--watch-replay", default=None, help="Optional .jsonl replay log to pre-load")
-    p_serve.add_argument("--examples-dir", default=None, help="Directory of .studio examples")
+    p_serve.add_argument(
+        "--examples-dir",
+        action="append",
+        default=None,
+        help="Directory of .studio examples & companion assets (repeatable; also reads SPATIAL_STUDIO_EXAMPLES_DIRS)",
+    )
     p_serve.add_argument("--width", type=int, default=768, help="Server WebGPU viewport width (default: 768)")
     p_serve.add_argument("--height", type=int, default=768, help="Server WebGPU viewport height (default: 768)")
     p_serve.add_argument("--ao-rays", type=int, default=12, help="Vertex AO ray count (default: 12)")
@@ -77,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         from spatial_studio.server.app import create_app
 
         app = create_app(
-            examples_dir=args.examples_dir,
+            examples_dirs=args.examples_dir,
             initial_scene=args.scene,
             initial_replay=args.watch_replay,
             width=args.width,
@@ -85,10 +90,13 @@ def main(argv: list[str] | None = None) -> int:
             bake_ao_rays=args.ao_rays,
             image_gen=image_gen_cfg,
         )
-        print(f"Spatial Studio Web IDE listening on http://{args.host}:{args.port}")
-        print(f"Live HTTP MCP endpoint:             http://{args.host}:{args.port}/mcp")
+        scan = app.state.catalog.scan()
+        roots_str = ", ".join(r["path"] for r in scan["roots"])
+        print(f"Spatial Studio 3D Browser listening on http://{args.host}:{args.port}")
+        print(f"Live HTTP MCP endpoint:               http://{args.host}:{args.port}/mcp")
+        print(f"Auto-discovered resources:            {scan['total']} item(s) across {len(scan['roots'])} root(s): {roots_str}")
         if image_gen_cfg.enabled:
-            print(f"Opt-in image-gen (`imagine`):       enabled ({image_gen_cfg.model}, quality={image_gen_cfg.quality})")
+            print(f"Opt-in image-gen (`imagine`):         enabled ({image_gen_cfg.model}, quality={image_gen_cfg.quality})")
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
         return 0
 

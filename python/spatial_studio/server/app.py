@@ -1,33 +1,33 @@
-"""FastAPI + WebSocket server exposing Spatial Studio IDE, hybrid 3D viewport, live HTTP MCP, and replay watch."""
+"""FastAPI + WebSocket server exposing Spatial Studio 3D Resource Browser, IDE, hybrid viewport, custom pages, live HTTP MCP, and replay watch."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from spatial_studio.image_gen import ImageGenConfig, coerce_image_gen_config
 from spatial_studio.server.manager import SessionManager, StudioSessionWorker
+from spatial_studio.server.resources import (
+    PathTraversalError,
+    ResourceCatalog,
+    ThumbnailEngine,
+    choose_asset_base_dir,
+    discover_examples_dirs,
+)
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
 def _default_examples_dir() -> Path:
-    # Support editable repo layout (<repo>/examples) and cwd fallback
-    candidates = [
-        Path(__file__).resolve().parents[3] / "examples",
-        Path.cwd() / "examples",
-    ]
-    for c in candidates:
-        if c.is_dir():
-            return c
-    return candidates[0]
+    roots = discover_examples_dirs()
+    return roots[0].path
 
 
 # ---- Pydantic Request Models ----
@@ -38,6 +38,7 @@ class CreateSessionReq(BaseModel):
     width: int | None = None
     height: int | None = None
     example: str | None = None
+    resource: str | None = None
     code: str | None = None
 
 
@@ -104,6 +105,12 @@ class ToolCallReq(BaseModel):
 
 class LoadExampleReq(BaseModel):
     name: str
+    screen: str | None = None
+
+
+class LoadResourceReq(BaseModel):
+    id: str
+    screen: str | None = None
 
 
 class ReplayLoadReq(BaseModel):
@@ -126,14 +133,19 @@ class ReplayPlayReq(BaseModel):
 def create_app(
     *,
     examples_dir: str | Path | None = None,
+    examples_dirs: Sequence[str | Path] | None = None,
     initial_scene: str | Path | None = None,
     initial_replay: str | Path | None = None,
     width: int = 768,
     height: int = 768,
     bake_ao_rays: int = 12,
     image_gen: ImageGenConfig | bool | None = None,
+    thumb_cache_dir: str | Path = "/tmp/spatial_studio_thumbs",
 ) -> FastAPI:
-    ex_dir = Path(examples_dir) if examples_dir is not None else _default_examples_dir()
+    roots = discover_examples_dirs(examples_dir=examples_dir, examples_dirs=examples_dirs)
+    catalog = ResourceCatalog(roots)
+    thumb_engine = ThumbnailEngine(cache_dir=thumb_cache_dir)
+    ex_dir = catalog.primary_root
     image_gen_cfg = coerce_image_gen_config(image_gen)
     manager = SessionManager(
         default_width=width,
@@ -143,60 +155,125 @@ def create_app(
     )
 
     def _list_examples() -> list[dict[str, Any]]:
-        if not ex_dir.is_dir():
-            return []
-        items = []
-        for p in sorted(ex_dir.glob("*.studio")):
-            first_comment = ""
-            try:
-                for line in p.read_text(encoding="utf-8").splitlines()[:6]:
-                    s = line.strip()
-                    if s.startswith("#"):
-                        first_comment = s.lstrip("# ").strip()
-                        break
-            except Exception:
-                pass
-            items.append(
-                {
-                    "name": p.name,
-                    "stem": p.stem,
-                    "bytes": p.stat().st_size,
-                    "description": first_comment,
-                }
-            )
-        return items
+        data = catalog.scan(kind="scene")
+        return [
+            {
+                "id": item["id"],
+                "name": item["name"] if not item["folder"] and not catalog.multi_root else item["id"],
+                "filename": item["name"],
+                "stem": item["stem"],
+                "title": item["title"],
+                "folder": item["folder"],
+                "category": item["category"],
+                "bytes": item["bytes"],
+                "lines": item["lines"],
+                "description": item["description"],
+                "screens": item["screens"],
+                "default_screen": item["default_screen"],
+                "has_animation": item["has_animation"],
+                "custom_page": item["custom_page"],
+            }
+            for item in data["resources"]
+        ]
 
-    def _resolve_example(name: str) -> Path:
-        safe_name = Path(name).name
-        if not safe_name.endswith(".studio"):
-            safe_name += ".studio"
-        p = ex_dir / safe_name
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail=f"Example '{name}' not found")
-        return p
+    def _resolve_scene_or_http(name_or_id: str) -> tuple[Path, Path, str]:
+        try:
+            root, path, res_id = catalog.resolve_scene(name_or_id)
+            return root.path, path, res_id
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    def _resolve_any_or_http(resource_id: str) -> tuple[Path, Path]:
+        try:
+            root, path = catalog.resolve_path(resource_id)
+            return root.path, path
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    async def _load_scene_into_worker(
+        worker: StudioSessionWorker,
+        scene_path: Path,
+        resource_id: str,
+        *,
+        root_path: Path | None = None,
+        screen: str | None = None,
+        origin: str = "ui",
+    ) -> dict[str, Any]:
+        code = scene_path.read_text(encoding="utf-8")
+        base_dir = choose_asset_base_dir(scene_path, code, root_path=root_path)
+        return await worker.load_resource(
+            resource_id=resource_id,
+            path=scene_path,
+            screen=screen,
+            base_dir=base_dir,
+            origin=origin,
+        )
 
     async def _bootstrap_default_session() -> None:
         worker = manager.get_or_create("default")
         if initial_scene is not None:
-            p = Path(initial_scene)
-            if not p.is_file() and (ex_dir / p.name).is_file():
-                p = ex_dir / p.name
-            if not p.is_file() and (ex_dir / f"{p.name}.studio").is_file():
-                p = ex_dir / f"{p.name}.studio"
-            if p.is_file():
-                code = p.read_text(encoding="utf-8")
+            raw_p = Path(initial_scene)
+            loaded = False
+            if raw_p.is_file():
+                resolved = raw_p.resolve()
+                res_id = resolved.name
+                matched_root: Path | None = None
+                for r in catalog.roots:
+                    r_res = r.path.resolve()
+                    if resolved.is_relative_to(r_res):
+                        rel = resolved.relative_to(r_res).as_posix()
+                        res_id = f"{r.label}/{rel}" if catalog.multi_root else rel
+                        matched_root = r.path
+                        break
+                await _load_scene_into_worker(
+                    worker, resolved, res_id, root_path=matched_root, origin="init"
+                )
+                loaded = True
+            else:
+                try:
+                    root, path, res_id = catalog.resolve_scene(str(initial_scene))
+                    await _load_scene_into_worker(
+                        worker, path, res_id, root_path=root.path, origin="init"
+                    )
+                    loaded = True
+                except (PathTraversalError, FileNotFoundError):
+                    pass
+            if not loaded and raw_p.exists():
+                code = raw_p.read_text(encoding="utf-8")
                 await worker.execute_tool("build", {"code": code, "render": True}, origin="init")
         elif initial_replay is None:
-            # Auto-load first lightweight example if available so viewport opens ready
-            for preferred in ("b1_organic_sculpt.studio", "b3_apothecary_workbench.studio"):
-                cand = ex_dir / preferred
-                if cand.is_file():
-                    await worker.execute_tool(
-                        "build",
-                        {"code": cand.read_text(encoding="utf-8"), "render": True},
-                        origin="init",
+            # Auto-load first preferred lightweight showcase scene so viewport opens ready
+            preferred = (
+                "v2_surveyor_lookdev.studio",
+                "b1_organic_sculpt.studio",
+                "b3_apothecary_workbench.studio",
+            )
+            loaded = False
+            for cand in preferred:
+                try:
+                    root, path, res_id = catalog.resolve_scene(cand)
+                    await _load_scene_into_worker(
+                        worker, path, res_id, root_path=root.path, origin="init"
                     )
+                    loaded = True
                     break
+                except (PathTraversalError, FileNotFoundError):
+                    continue
+            if not loaded:
+                scenes = catalog.scan(kind="scene")["resources"]
+                if scenes:
+                    first = scenes[0]
+                    try:
+                        root, path, res_id = catalog.resolve_scene(first["id"])
+                        await _load_scene_into_worker(
+                            worker, path, res_id, root_path=root.path, origin="init"
+                        )
+                    except (PathTraversalError, FileNotFoundError):
+                        pass
 
         if initial_replay is not None:
             rp = Path(initial_replay)
@@ -208,15 +285,19 @@ def create_app(
         await _bootstrap_default_session()
         yield
         await manager.close_all()
+        thumb_engine.close()
 
     app = FastAPI(
         title="Spatial Studio Server",
-        version="0.1.0",
-        description="Hybrid WebGPU + WebGL2 3D/4D procedural modeling IDE and live agent watch server.",
+        version="0.2.0",
+        description="Hybrid WebGPU + WebGL2 3D/4D procedural resource browser, IDE, and live agent watch server.",
         lifespan=lifespan,
     )
     app.state.manager = manager
+    app.state.catalog = catalog
+    app.state.thumb_engine = thumb_engine
     app.state.examples_dir = ex_dir
+    app.state.examples_dirs = [r.path for r in catalog.roots]
 
     if WEB_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -230,21 +311,87 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        scan_all = catalog.scan()
+        scene_count = sum(1 for r in scan_all["resources"] if r["kind"] == "scene")
         return {
             "status": "ok",
             "sessions": len(manager.list_sessions()),
-            "examples": len(_list_examples()),
+            "examples": scene_count,
+            "resources": scan_all["total"],
+            "roots": scan_all["roots"],
             "image_gen_enabled": image_gen_cfg.enabled,
         }
+
+    # ---- Recursive Auto-Discovery Resource Catalog & Custom Pages ----
+
+    @app.get("/api/resources")
+    async def list_resources(
+        q: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        kind: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return catalog.scan(q=q, category=category, kind=kind)
+
+    @app.get("/api/resources/file/{resource_id:path}")
+    async def get_resource_file(
+        resource_id: str,
+        format: str | None = Query(default=None),
+    ) -> Response:
+        _, path = _resolve_any_or_http(resource_id)
+        if format == "json" and path.suffix.lower() in (".studio", ".usda", ".json", ".txt", ".html", ".htm"):
+            return JSONResponse(
+                {
+                    "id": resource_id,
+                    "name": path.name,
+                    "code": path.read_text(encoding="utf-8", errors="replace"),
+                }
+            )
+        return FileResponse(path)
+
+    @app.get("/api/resources/thumb/{resource_id:path}")
+    async def get_resource_thumb(resource_id: str) -> Response:
+        root_path, path = _resolve_any_or_http(resource_id)
+        try:
+            png_bytes, cache_hit = await asyncio.to_thread(
+                thumb_engine.get_thumbnail_bytes,
+                path,
+                root_path=root_path,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Thumbnail render failed: {exc}") from exc
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "public, max-age=60",
+                "X-Thumb-Cache": "HIT" if cache_hit else "MISS",
+            },
+        )
+
+    @app.get("/pages/{page_path:path}")
+    async def serve_custom_page(page_path: str) -> Response:
+        _, path = _resolve_any_or_http(page_path)
+        return FileResponse(path)
+
+    @app.get("/api/resources/page/{page_path:path}")
+    async def serve_custom_page_api(page_path: str) -> Response:
+        _, path = _resolve_any_or_http(page_path)
+        return FileResponse(path)
+
+    # ---- Backward-Compatible Examples Endpoints ----
 
     @app.get("/api/examples")
     async def list_examples() -> dict[str, Any]:
         return {"examples": _list_examples()}
 
-    @app.get("/api/examples/{name}")
+    @app.get("/api/examples/{name:path}")
     async def get_example(name: str) -> dict[str, Any]:
-        p = _resolve_example(name)
-        return {"name": p.name, "code": p.read_text(encoding="utf-8")}
+        _, p, res_id = _resolve_scene_or_http(name)
+        return {"id": res_id, "name": p.name, "code": p.read_text(encoding="utf-8")}
+
+    # ---- Sessions ----
 
     @app.get("/api/sessions")
     async def list_sessions() -> dict[str, Any]:
@@ -254,9 +401,10 @@ def create_app(
     async def create_session(req: CreateSessionReq) -> dict[str, Any]:
         sid = req.session_id or f"s{len(manager.list_sessions()) + 1}"
         worker = manager.get_or_create(sid, width=req.width, height=req.height)
-        if req.example:
-            p = _resolve_example(req.example)
-            await worker.execute_tool("build", {"code": p.read_text(encoding="utf-8"), "render": True}, origin="api")
+        target_res = req.resource or req.example
+        if target_res:
+            root_path, p, res_id = _resolve_scene_or_http(target_res)
+            await _load_scene_into_worker(worker, p, res_id, root_path=root_path, origin="api")
         elif req.code:
             await worker.execute_tool("build", {"code": req.code, "render": True}, origin="api")
         return {"session_id": sid, "state": await worker.get_state()}
@@ -282,13 +430,31 @@ def create_app(
             "frame": worker.last_frame.to_message() if worker.last_frame else None,
         }
 
+    @app.post("/api/sessions/{sid}/load_resource")
+    async def load_resource(sid: str, req: LoadResourceReq) -> dict[str, Any]:
+        worker = _get_worker(sid)
+        root_path, p, res_id = _resolve_scene_or_http(req.id)
+        out = await _load_scene_into_worker(
+            worker,
+            p,
+            res_id,
+            root_path=root_path,
+            screen=req.screen,
+            origin="ui",
+        )
+        out["resource"] = catalog.get_resource_meta(res_id)
+        return out
+
     @app.post("/api/sessions/{sid}/load_example")
     async def load_example(sid: str, req: LoadExampleReq) -> dict[str, Any]:
         worker = _get_worker(sid)
-        p = _resolve_example(req.name)
-        return await worker.execute_tool(
-            "build",
-            {"code": p.read_text(encoding="utf-8"), "render": True},
+        root_path, p, res_id = _resolve_scene_or_http(req.name)
+        return await _load_scene_into_worker(
+            worker,
+            p,
+            res_id,
+            root_path=root_path,
+            screen=req.screen,
             origin="ui",
         )
 
@@ -411,6 +577,31 @@ def create_app(
                 try:
                     if mtype == "ping":
                         await websocket.send_json({"type": "pong", "ts": msg.get("ts")})
+                    elif mtype == "load_resource":
+                        rid = str(msg.get("id", ""))
+                        root_path, path, res_id = catalog.resolve_scene(rid)
+                        await _load_scene_into_worker(
+                            worker,
+                            path,
+                            res_id,
+                            root_path=root_path,
+                            screen=msg.get("screen"),
+                            origin="ui",
+                        )
+                    elif mtype == "screen":
+                        await worker.set_screen(str(msg.get("screen", "")))
+                    elif mtype == "camera_name":
+                        await worker.set_camera_name(str(msg.get("camera", "")))
+                    elif mtype == "pass":
+                        await worker.set_pass(str(msg.get("pass", "final")))
+                    elif mtype == "bloom":
+                        await worker.set_bloom(bool(msg.get("no_bloom", False)))
+                    elif mtype == "verify":
+                        await worker.run_verify(
+                            tol_mm=msg.get("tol_mm"),
+                            gap_mm=msg.get("gap_mm"),
+                            check_internal=bool(msg.get("check_internal", False)),
+                        )
                     elif mtype == "camera":
                         await worker.interactive_camera(
                             eye=msg.get("eye"),
@@ -425,11 +616,16 @@ def create_app(
                     elif mtype == "mode":
                         mode = str(msg.get("mode", "lit"))
                         if mode == "pathtrace":
+                            clamp_val = msg.get("clamp")
                             await worker.render_pathtrace(
                                 width=int(msg.get("width", 512)),
                                 height=int(msg.get("height", 512)),
                                 spp=int(msg.get("spp", 16)),
                                 bounces=int(msg.get("bounces", 5)),
+                                pass_name=msg.get("pass"),
+                                clamp=float(clamp_val) if clamp_val not in (None, "") else None,
+                                no_denoise=bool(msg.get("no_denoise", False)),
+                                no_bloom=msg.get("no_bloom"),
                             )
                         else:
                             await worker.interactive_camera(mode=mode, interactive=False)

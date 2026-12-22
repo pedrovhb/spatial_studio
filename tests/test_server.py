@@ -226,3 +226,415 @@ def test_replay_player_endpoints() -> None:
 
         reset = client.post("/api/sessions/replay-s/replay/reset").json()
         assert reset["replay"]["cursor"] == 0
+
+
+# ---- Wave 3: 3D Web Resource Browser, Custom Pages & Mobile/Touch Tests ----
+
+
+def _png_dimensions(data: bytes) -> tuple[int, int]:
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    w, h = struct.unpack(">II", data[16:24])
+    return w, h
+
+
+def test_recursive_multi_directory_auto_discovery_and_live_refresh(tmp_path: Path, monkeypatch) -> None:
+    # 1. Default examples dir recursive discovery
+    with _make_client() as client:
+        res = client.get("/api/resources").json()
+        assert res["total"] >= 30
+        ids = {r["id"] for r in res["resources"]}
+        kinds = {r["id"]: r["kind"] for r in res["resources"]}
+        assert "v2_surveyor_lookdev.studio" in ids
+        assert "airship_bridge/final_bridge.studio" in ids
+        assert kinds["airship_bridge/final_bridge.studio"] == "scene"
+        assert any(r["kind"] == "image" and "assets/" in r["id"] for r in res["resources"])
+
+        # Metadata extraction checks
+        lookdev = next(r for r in res["resources"] if r["id"] == "v2_surveyor_lookdev.studio")
+        assert "main" in lookdev["screens"]
+        assert "toon_ink" in lookdev["screens"]
+        assert lookdev["default_screen"] == "main"
+        assert lookdev["category"] == "v2 Showcase"
+
+        # Query & category filtering
+        filtered_q = client.get("/api/resources", params={"q": "surveyor", "kind": "scene"}).json()
+        assert any(r["id"] == "v2_surveyor_lookdev.studio" for r in filtered_q["resources"])
+        assert all(r["kind"] == "scene" for r in filtered_q["resources"])
+
+        r3 = client.get("/api/resources", params={"category": "Round 3"}).json()
+        assert r3["total"] >= 1
+        assert all(r["category"] == "Round 3" for r in r3["resources"])
+
+        # Backward-compatible /api/examples also lists nested scenes
+        ex_nested = client.get("/api/examples/airship_bridge/final_bridge.studio")
+        assert ex_nested.status_code == 200
+        assert "scene " in ex_nested.json()["code"]
+
+    # 2. Multi-directory roots + live refresh without server restart
+    root_a = tmp_path / "pack_alpha"
+    root_b = tmp_path / "pack_beta"
+    (root_a / "sub").mkdir(parents=True)
+    root_b.mkdir(parents=True)
+    (root_a / "sub" / "one.studio").write_text(
+        "// Alpha scene\nmat m #aabbcc rough=0.3\nscene main {\n  box m 0 0.1 0 0.2 0.2 0.2\n}\n",
+        encoding="utf-8",
+    )
+    (root_b / "two.studio").write_text(
+        "# Beta scene\nmat m #ccaa88 rough=0.4\nscene beta {\n  ball m 0 0.2 0 0.2\n}\n",
+        encoding="utf-8",
+    )
+
+    app_multi = create_app(
+        examples_dirs=[root_a, root_b],
+        width=256,
+        height=256,
+        bake_ao_rays=2,
+        thumb_cache_dir=tmp_path / "thumbs_multi",
+    )
+    with TestClient(app_multi) as client:
+        data1 = client.get("/api/resources").json()
+        ids1 = {r["id"] for r in data1["resources"]}
+        assert "pack_alpha/sub/one.studio" in ids1
+        assert "pack_beta/two.studio" in ids1
+        assert len(data1["roots"]) == 2
+
+        # Live auto-discovery: drop a new .studio file and call GET /api/resources again
+        (root_b / "three_live.studio").write_text(
+            "// Live dropped scene\nmat m #88ccaa rough=0.3\nscene live {\n  box m 0 0.1 0 0.3 0.2 0.3\n}\n",
+            encoding="utf-8",
+        )
+        data2 = client.get("/api/resources").json()
+        ids2 = {r["id"] for r in data2["resources"]}
+        assert "pack_beta/three_live.studio" in ids2
+
+    # 3. SPATIAL_STUDIO_EXAMPLES_DIRS env var support
+    import os
+    from spatial_studio.server.resources import discover_examples_dirs
+
+    monkeypatch.setenv("SPATIAL_STUDIO_EXAMPLES_DIRS", f"{root_a}{os.pathsep}{root_b}")
+    env_roots = discover_examples_dirs()
+    assert [r.path for r in env_roots] == [root_a.resolve(), root_b.resolve()]
+
+
+def test_path_traversal_rejection(tmp_path: Path) -> None:
+    root = tmp_path / "examples_safe"
+    root.mkdir()
+    outside = tmp_path / "secret.studio"
+    outside.write_text("scene secret { box #fff 0 0 0 1 1 1 }\n", encoding="utf-8")
+    (root / "ok.studio").write_text(
+        "mat m #99aabb rough=0.3\nscene ok { box m 0 0.1 0 0.3 0.2 0.3 }\n",
+        encoding="utf-8",
+    )
+    # Symlink escaping root must be rejected
+    escape_link = root / "escape.studio"
+    escape_link.symlink_to(outside)
+
+    app = create_app(
+        examples_dir=root,
+        width=192,
+        height=192,
+        bake_ao_rays=2,
+        thumb_cache_dir=tmp_path / "thumbs_sec",
+    )
+    with TestClient(app) as client:
+        # Symlink escaping root is hidden from catalog scan
+        listed = {r["id"] for r in client.get("/api/resources").json()["resources"]}
+        assert "ok.studio" in listed
+        assert "escape.studio" not in listed
+
+        # URL-encoded traversal attempts on GET endpoints
+        for url in (
+            "/api/resources/file/%2e%2e/secret.studio",
+            "/api/resources/thumb/%2e%2e/secret.studio",
+            "/pages/%2e%2e/secret.studio",
+            "/api/resources/page/%2e%2e/secret.studio",
+            "/api/examples/%2e%2e/secret.studio",
+            "/api/resources/file/escape.studio",
+            "/pages/escape.studio",
+        ):
+            r = client.get(url)
+            assert r.status_code in (400, 404), f"Expected 400/404 for {url}, got {r.status_code}"
+
+        # Raw traversal & absolute paths in JSON POST payloads
+        for bad_id in ("../secret.studio", "/etc/passwd", "sub/../../secret.studio", "escape.studio"):
+            r_res = client.post("/api/sessions/default/load_resource", json={"id": bad_id})
+            assert r_res.status_code in (400, 404)
+            r_ex = client.post("/api/sessions/default/load_example", json={"name": bad_id})
+            assert r_ex.status_code in (400, 404)
+
+
+def test_thumbnail_generation_and_disk_cache(tmp_path: Path) -> None:
+    app = create_app(
+        examples_dir=EXAMPLES_DIR,
+        initial_scene=EXAMPLES_DIR / "b1_organic_sculpt.studio",
+        width=256,
+        height=256,
+        bake_ao_rays=4,
+        thumb_cache_dir=tmp_path / "thumb_cache",
+    )
+    with TestClient(app) as client:
+        r1 = client.get("/api/resources/thumb/b1_organic_sculpt.studio")
+        assert r1.status_code == 200
+        assert r1.headers.get("X-Thumb-Cache") == "MISS"
+        w, h = _png_dimensions(r1.content)
+        assert (w, h) == (360, 240)
+
+        r2 = client.get("/api/resources/thumb/b1_organic_sculpt.studio")
+        assert r2.status_code == 200
+        assert r2.headers.get("X-Thumb-Cache") == "HIT"
+        assert r2.content == r1.content
+
+        # Companion image thumbnail
+        images = client.get("/api/resources", params={"kind": "image"}).json()["resources"]
+        assert images
+        img_id = images[0]["id"]
+        ri = client.get(f"/api/resources/thumb/{img_id}")
+        assert ri.status_code == 200
+        assert ri.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_nested_scene_load_and_relative_asset_resolution(tmp_path: Path) -> None:
+    # 1. Built-in nested airship_bridge/final_bridge.studio loads cleanly with textures
+    with _make_client() as client:
+        resp = client.post(
+            "/api/sessions/nested-s/load_resource",
+            json={"id": "airship_bridge/final_bridge.studio"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"], body.get("text")
+        assert body["state"]["active_resource_id"] == "airship_bridge/final_bridge.studio"
+        assert body["state"]["has_world"] is True
+        assert "missing" not in body.get("text", "").lower()
+
+    # 2. Isolated nested scene with a local relative PNG texture
+    from PIL import Image
+
+    root = tmp_path / "nested_examples"
+    sub = root / "gallery_room"
+    (sub / "textures").mkdir(parents=True)
+    img = Image.new("RGBA", (32, 32), (180, 120, 60, 255))
+    img.save(sub / "textures" / "panel.png")
+
+    (sub / "framed_panel.studio").write_text(
+        'image panel_img "textures/panel.png"\n'
+        "mat panel_mat {\n"
+        "  color = sample(panel_img, u, v)\n"
+        "  rough = 0.45\n"
+        "}\n"
+        "scene main {\n"
+        "  sky #182230 0.7 0 studio=1\n"
+        "  sun #fff2dc 2.4 -0.4 0.9 0.5\n"
+        "  camera 0.8 0.5 1.1 0 0.25 0 40\n"
+        "  group frame { box panel_mat 0 0.25 0 0.5 0.4 0.04 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        examples_dir=root,
+        width=256,
+        height=256,
+        bake_ao_rays=2,
+        thumb_cache_dir=tmp_path / "thumbs_nested",
+    )
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/sessions/tex-s/load_resource",
+            json={"id": "gallery_room/framed_panel.studio"},
+        )
+        assert r.status_code == 200
+        data = r.json()
+        assert data["ok"], data.get("text")
+        assert data["state"]["screen"] == "main"
+
+
+def test_v2_v21_controls_screen_camera_pass_bloom_and_verify() -> None:
+    with _make_client() as client:
+        with client.websocket_connect("/ws/v2-s") as ws:
+            _ = ws.receive_json()  # initial empty state
+
+            ws.send_json({"type": "load_resource", "id": "v2_surveyor_lookdev.studio"})
+            got_state = None
+            got_frame = None
+            for _ in range(4):
+                m = ws.receive_json()
+                if m["type"] == "state":
+                    got_state = m["state"]
+                elif m["type"] == "frame":
+                    got_frame = m
+                if got_state and got_frame:
+                    break
+            assert got_state is not None and got_frame is not None
+            assert got_state["active_resource_id"] == "v2_surveyor_lookdev.studio"
+            assert "main" in got_state["screens"]
+            assert "toon_ink" in got_state["screens"]
+            assert got_state["active_pass"] == "final"
+
+            # Switch screen -> toon_ink
+            ws.send_json({"type": "screen", "screen": "toon_ink"})
+            seen_screen = None
+            seen_screen_frame = None
+            for _ in range(4):
+                m = ws.receive_json()
+                if m["type"] == "state":
+                    seen_screen = m["state"]["screen"]
+                elif m["type"] == "frame":
+                    seen_screen_frame = m
+                if seen_screen is not None and seen_screen_frame is not None:
+                    break
+            assert seen_screen == "toon_ink"
+            assert seen_screen_frame is not None
+
+            # Switch AOV pass -> albedo
+            ws.send_json({"type": "pass", "pass": "albedo"})
+            got_albedo_state = None
+            got_albedo_frame = None
+            for _ in range(4):
+                m = ws.receive_json()
+                if m["type"] == "state":
+                    got_albedo_state = m["state"]
+                elif m["type"] == "frame":
+                    got_albedo_frame = m
+                if got_albedo_state and got_albedo_frame:
+                    break
+            assert got_albedo_state["active_pass"] == "albedo"
+            assert got_albedo_frame["format"] == "png"
+
+            # Toggle bloom off
+            ws.send_json({"type": "bloom", "no_bloom": True})
+            got_bloom_state = None
+            got_bloom_frame = None
+            for _ in range(4):
+                m = ws.receive_json()
+                if m["type"] == "state":
+                    got_bloom_state = m["state"]
+                elif m["type"] == "frame":
+                    got_bloom_frame = m
+                if got_bloom_state and got_bloom_frame:
+                    break
+            assert got_bloom_state["no_bloom"] is True
+
+            # Run Verifier 2.0
+            ws.send_json({"type": "verify"})
+            verify_msg = None
+            for _ in range(4):
+                m = ws.receive_json()
+                if m["type"] == "verify":
+                    verify_msg = m
+                    break
+            assert verify_msg is not None
+            assert "report" in verify_msg
+            assert isinstance(verify_msg["report"]["parts_checked"], int)
+            assert "Verify" in verify_msg["text"]
+
+        # REST verify + pass AOV
+        rest_v = client.post("/api/sessions/v2-s/query", json={"kind": "verify"}).json()
+        assert rest_v["ok"]
+        rest_pass = client.post("/api/sessions/v2-s/view", json={"pass": "normal"}).json()
+        assert rest_pass["ok"]
+
+
+def test_custom_page_auto_discovery_and_serving(tmp_path: Path) -> None:
+    # 1. Built-in reference custom page for v2_surveyor_lookdev.studio
+    with _make_client() as client:
+        res = client.get("/api/resources", params={"q": "v2_surveyor_lookdev"}).json()
+        lookdev = next(r for r in res["resources"] if r["id"] == "v2_surveyor_lookdev.studio")
+        assert lookdev["custom_page"] is not None
+        assert lookdev["custom_page"]["url"] == "/pages/v2_surveyor_lookdev.html"
+        assert lookdev["custom_page"]["path"] == "v2_surveyor_lookdev.html"
+
+        page_resp = client.get(lookdev["custom_page"]["url"])
+        assert page_resp.status_code == 200
+        assert "studio_page_sdk.js" in page_resp.text
+        assert "Surveyor" in page_resp.text
+
+        sdk_resp = client.get("/static/studio_page_sdk.js")
+        assert sdk_resp.status_code == 200
+        for fn in ("loadResource", "setView", "renderUrl", "exportGlbUrl", "queryVerify"):
+            assert f"export async function {fn}" in sdk_resp.text or f"export function {fn}" in sdk_resp.text
+
+    # 2. Priority order: (a) # page: directive > (b) <stem>.html > (c) subfolder index.html
+    root = tmp_path / "custom_pages_root"
+    sub_dir = root / "workshop"
+    sub_dir.mkdir(parents=True)
+    (root / "index.html").write_text("<html>root index</html>", encoding="utf-8")
+    (root / "plain_root.studio").write_text(
+        "mat m #8899aa\nscene main { box m 0 0.1 0 0.2 0.2 0.2 }\n",
+        encoding="utf-8",
+    )
+
+    # Subfolder with index.html only
+    (sub_dir / "index.html").write_text("<html>subfolder index</html>", encoding="utf-8")
+    (sub_dir / "fallback_sub.studio").write_text(
+        "mat m #8899aa\nscene main { box m 0 0.1 0 0.2 0.2 0.2 }\n",
+        encoding="utf-8",
+    )
+
+    # Subfolder with same-stem HTML overriding index.html
+    (sub_dir / "stem_match.html").write_text("<html>stem match page</html>", encoding="utf-8")
+    (sub_dir / "stem_match.studio").write_text(
+        "mat m #8899aa\nscene main { box m 0 0.1 0 0.2 0.2 0.2 }\n",
+        encoding="utf-8",
+    )
+
+    # Subfolder with explicit `# page:` directive overriding both same-stem and index.html
+    (sub_dir / "directive_target.html").write_text("<html>directive page</html>", encoding="utf-8")
+    (sub_dir / "has_directive.html").write_text("<html>ignored stem</html>", encoding="utf-8")
+    (sub_dir / "has_directive.studio").write_text(
+        "# page: directive_target.html\n// Scene with directive\nmat m #8899aa\nscene main { box m 0 0.1 0 0.2 0.2 0.2 }\n",
+        encoding="utf-8",
+    )
+
+    # Traversal directive must be rejected (falls back to None)
+    (root / "bad_directive.studio").write_text(
+        "// page: ../outside.html\nmat m #8899aa\nscene main { box m 0 0.1 0 0.2 0.2 0.2 }\n",
+        encoding="utf-8",
+    )
+
+    app = create_app(
+        examples_dir=root,
+        width=192,
+        height=192,
+        bake_ao_rays=2,
+        thumb_cache_dir=tmp_path / "thumbs_pages",
+    )
+    with TestClient(app) as client:
+        items = {r["id"]: r for r in client.get("/api/resources", params={"kind": "scene"}).json()["resources"]}
+        assert items["plain_root.studio"]["custom_page"] is None
+        assert items["bad_directive.studio"]["custom_page"] is None
+        assert items["workshop/fallback_sub.studio"]["custom_page"]["url"] == "/pages/workshop/index.html"
+        assert items["workshop/stem_match.studio"]["custom_page"]["url"] == "/pages/workshop/stem_match.html"
+        assert items["workshop/has_directive.studio"]["custom_page"]["url"] == "/pages/workshop/directive_target.html"
+
+        assert "directive page" in client.get("/pages/workshop/directive_target.html").text
+        assert "subfolder index" in client.get("/api/resources/page/workshop/index.html").text
+
+
+def test_mobile_responsive_ui_and_touch_hooks() -> None:
+    with _make_client() as client:
+        html = client.get("/").text
+        css = client.get("/static/styles.css").text
+        app_js = client.get("/static/app.js").text
+        gl_js = client.get("/static/gl_viewer.js").text
+
+        # Mobile viewport meta, bottom tab bar, custom-page toggle, offline assets (no external CDN)
+        assert 'name="viewport"' in html
+        assert "viewport-fit=cover" in html
+        assert 'class="mobile-tabbar"' in html
+        assert 'id="customPageControls"' in html
+        assert 'id="customPageFrame"' in html
+        assert "cdn." not in html and "unpkg.com" not in html and "jsdelivr.net" not in html
+
+        # Responsive breakpoints, 100dvh, safe-area-inset, >=44px touch targets, touch-action
+        assert "@media (max-width: 1100px)" in css
+        assert "@media (max-width: 768px)" in css
+        assert "100dvh" in css
+        assert "safe-area-inset" in css
+        assert "44px" in css
+        assert "touch-action: none" in css
+
+        # Touch gesture hooks in both viewports & recursive glTF node hierarchy in gl_viewer.js
+        assert "pointerdown" in app_js and "pointermove" in app_js
+        assert "pointerdown" in gl_js and "pointermove" in gl_js
+        assert "node.children" in gl_js and "KHR_lights_punctual" in gl_js
+

@@ -1,10 +1,13 @@
 /**
  * Zero-dependency WebGL2 binary glTF 2.0 (.glb) PBR orbit viewer for Spatial Studio.
  *
- * Matches Spatial Studio's right-handed Y-up coordinate frame, supports embedded PNG
- * canvas textures, Cook-Torrance metallic-roughness PBR, clearcoat highlights,
- * alpha blending/masking, bidirectional world-space section cuts, and exact
- * bidirectional camera synchronization with the server WebGPU renderer.
+ * Matches Spatial Studio's right-handed Y-up coordinate frame, recursively composes
+ * nested glTF 2.0 TransformNode / joint parent-child matrices & TRS transforms,
+ * evaluates KHR_lights_punctual (directional sun + point lights), supports
+ * KHR_materials_clearcoat, KHR_materials_emissive_strength, KHR_materials_transmission,
+ * embedded PNG canvas textures, alpha blending/masking, bidirectional world-space
+ * section cuts, desktop mouse/wheel orbit/pan/zoom, and smooth multi-touch gestures
+ * (1-finger orbit, 2-finger pinch-to-zoom + 2-finger pan).
  */
 
 const VS_SRC = `#version 300 es
@@ -43,11 +46,17 @@ uniform vec3 uEmissive;
 uniform float uMetal;
 uniform float uRough;
 uniform float uCoat;
+uniform float uTrans;
 uniform float uHasTex;
 uniform float uAlphaCutoff;
 uniform sampler2D uBaseTex;
 uniform vec3 uCutMin;
 uniform vec3 uCutMax;
+
+// Up to 4 scene lights from KHR_lights_punctual (w = 0 directional, w = 1 point)
+uniform int uLightCount;
+uniform vec4 uLightPosDir[4];
+uniform vec4 uLightColorInt[4]; // rgb = color * intensity, a = range (point)
 
 out vec4 fragColor;
 
@@ -106,15 +115,39 @@ void main() {
   float metal = clamp(uMetal, 0.0, 1.0);
   vec3 F0 = mix(vec3(0.04), albedo, metal);
 
-  // Key sun + cool sky fill + warm rim light
   vec3 Lo = vec3(0.0);
-  Lo += evalLight(N, V, normalize(vec3(0.55, 0.85, 0.45)), vec3(2.6, 2.45, 2.25), albedo, metal, rough, F0);
-  Lo += evalLight(N, V, normalize(vec3(-0.7, 0.45, -0.55)), vec3(0.75, 0.92, 1.2), albedo, metal, rough, F0);
-  Lo += evalLight(N, V, normalize(vec3(0.15, -0.4, -0.9)), vec3(0.42, 0.36, 0.32), albedo, metal, rough, F0);
+  vec3 keyDir = normalize(vec3(0.55, 0.85, 0.45));
+
+  if (uLightCount > 0) {
+    for (int i = 0; i < 4; i++) {
+      if (i >= uLightCount) break;
+      vec4 pd = uLightPosDir[i];
+      vec4 ci = uLightColorInt[i];
+      if (pd.w < 0.5) {
+        vec3 L = normalize(pd.xyz);
+        if (i == 0) keyDir = L;
+        Lo += evalLight(N, V, L, ci.rgb, albedo, metal, rough, F0);
+      } else {
+        vec3 diff = pd.xyz - vWorldPos;
+        float dist = max(length(diff), 0.05);
+        vec3 L = diff / dist;
+        float range = max(ci.a, 0.1);
+        float atten = 1.0 / (1.0 + (dist * dist) / (range * range + 0.25));
+        Lo += evalLight(N, V, L, ci.rgb * atten * 0.25, albedo, metal, rough, F0);
+      }
+    }
+    // Gentle cool studio fill so shadow faces remain legible
+    Lo += evalLight(N, V, normalize(vec3(-0.65, 0.45, -0.55)), vec3(0.45, 0.54, 0.68), albedo, metal, rough, F0);
+  } else {
+    // Balanced 3-point studio fallback when GLB carries no KHR_lights_punctual
+    Lo += evalLight(N, V, keyDir, vec3(2.6, 2.45, 2.25), albedo, metal, rough, F0);
+    Lo += evalLight(N, V, normalize(vec3(-0.7, 0.45, -0.55)), vec3(0.75, 0.92, 1.2), albedo, metal, rough, F0);
+    Lo += evalLight(N, V, normalize(vec3(0.15, -0.4, -0.9)), vec3(0.42, 0.36, 0.32), albedo, metal, rough, F0);
+  }
 
   // Clearcoat sheen
   if (uCoat > 0.01) {
-    vec3 Hc = normalize(V + normalize(vec3(0.55, 0.85, 0.45)));
+    vec3 Hc = normalize(V + keyDir);
     float coatSpec = distributionGGX(N, Hc, 0.14) * 0.25 * uCoat;
     Lo += vec3(coatSpec);
   }
@@ -126,7 +159,12 @@ void main() {
   vec3 Fenv = fresnelSchlick(max(dot(N, V), 0.0), F0);
   vec3 ambient = ((1.0 - metal) * albedo * skyCol * 0.65) + (Fenv * envRefl * (1.0 - rough * 0.72) * 0.65);
 
-  vec3 col = ambient + Lo + uEmissive * 1.4;
+  if (uTrans > 0.02) {
+    float fres = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+    alpha = clamp(alpha * mix(1.0 - uTrans * 0.72, 0.92, fres), 0.14, 1.0);
+  }
+
+  vec3 col = ambient + Lo + uEmissive;
   // ACES filmic tone map
   col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
@@ -135,6 +173,15 @@ void main() {
 `;
 
 // ---- Matrix Helpers (Column-Major Float32Array) ----
+
+function identity4() {
+  return new Float32Array([
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1,
+  ]);
+}
 
 function mul4(a, b) {
   const o = new Float32Array(16);
@@ -148,6 +195,14 @@ function mul4(a, b) {
     }
   }
   return o;
+}
+
+function transformDir4(m, v) {
+  const x = m[0] * v[0] + m[4] * v[1] + m[8] * v[2];
+  const y = m[1] * v[0] + m[5] * v[1] + m[9] * v[2];
+  const z = m[2] * v[0] + m[6] * v[1] + m[10] * v[2];
+  const len = Math.hypot(x, y, z) || 1;
+  return [x / len, y / len, z / len];
 }
 
 function perspective(fovDeg, aspect, near, far) {
@@ -200,7 +255,7 @@ function lookAt(eye, target) {
 }
 
 function normalMat3FromMat4(m) {
-  // Inverse transpose of upper-left 3x3
+  // Inverse transpose of upper-left 3x3 (column-major)
   const a00 = m[0], a01 = m[1], a02 = m[2];
   const a10 = m[4], a11 = m[5], a12 = m[6];
   const a20 = m[8], a21 = m[9], a22 = m[10];
@@ -212,7 +267,6 @@ function normalMat3FromMat4(m) {
     return new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
   }
   det = 1.0 / det;
-  // Return column-major inverse transpose
   return new Float32Array([
     b01 * det,
     b11 * det,
@@ -226,14 +280,19 @@ function normalMat3FromMat4(m) {
   ]);
 }
 
-function trsToMat4(node) {
+export function trsToMat4(node) {
+  if (!node) return identity4();
   if (node.matrix && node.matrix.length === 16) {
     return new Float32Array(node.matrix);
   }
   const t = node.translation || [0, 0, 0];
-  const r = node.rotation || [0, 0, 0, 1];
+  const rq = node.rotation || [0, 0, 0, 1];
   const s = node.scale || [1, 1, 1];
-  const [x, y, z, w] = r;
+  const qLen = Math.hypot(rq[0], rq[1], rq[2], rq[3]) || 1;
+  const x = rq[0] / qLen;
+  const y = rq[1] / qLen;
+  const z = rq[2] / qLen;
+  const w = rq[3] / qLen;
   const x2 = x + x, y2 = y + y, z2 = z + z;
   const xx = x * x2, xy = x * y2, xz = x * z2;
   const yy = y * y2, yz = y * z2, zz = z * z2;
@@ -246,7 +305,7 @@ function trsToMat4(node) {
   ]);
 }
 
-function parseGlb(arrayBuffer) {
+export function parseGlb(arrayBuffer) {
   const dv = new DataView(arrayBuffer);
   if (arrayBuffer.byteLength < 20) throw new Error("GLB too short");
   const magic = dv.getUint32(0, true);
@@ -286,6 +345,8 @@ export class GlbOrbitViewer {
     this.active = false;
     this.rafId = null;
     this.drawCalls = [];
+    this.sceneLights = [];
+    this.sceneMeta = { nodeCount: 0, meshCount: 0, lightCount: 0, animationCount: 0 };
     this.textures = [];
     this.buffers = [];
     this.vaos = [];
@@ -298,9 +359,15 @@ export class GlbOrbitViewer {
     this.cutMin = [-1e6, -1e6, -1e6];
     this.cutMax = [1e6, 1e6, 1e6];
 
+    // Unified single-pointer + multi-touch gesture tracker
+    this._pointers = new Map();
     this._dragMode = null;
     this._lastX = 0;
     this._lastY = 0;
+    this._lastPinchDist = 0;
+    this._lastMidX = 0;
+    this._lastMidY = 0;
+
     this._frameCount = 0;
     this._fpsTimer = performance.now();
 
@@ -337,11 +404,15 @@ export class GlbOrbitViewer {
       metal: gl.getUniformLocation(prog, "uMetal"),
       rough: gl.getUniformLocation(prog, "uRough"),
       coat: gl.getUniformLocation(prog, "uCoat"),
+      trans: gl.getUniformLocation(prog, "uTrans"),
       hasTex: gl.getUniformLocation(prog, "uHasTex"),
       alphaCutoff: gl.getUniformLocation(prog, "uAlphaCutoff"),
       baseTex: gl.getUniformLocation(prog, "uBaseTex"),
       cutMin: gl.getUniformLocation(prog, "uCutMin"),
       cutMax: gl.getUniformLocation(prog, "uCutMax"),
+      lightCount: gl.getUniformLocation(prog, "uLightCount"),
+      lightPosDir: gl.getUniformLocation(prog, "uLightPosDir"),
+      lightColorInt: gl.getUniformLocation(prog, "uLightColorInt"),
     };
   }
 
@@ -354,6 +425,7 @@ export class GlbOrbitViewer {
     this.buffers = [];
     this.textures = [];
     this.drawCalls = [];
+    this.sceneLights = [];
   }
 
   async loadGlb(arrayBuffer) {
@@ -364,20 +436,23 @@ export class GlbOrbitViewer {
     const bufferViews = json.bufferViews || [];
     const accessors = json.accessors || [];
 
-    const readAccessorBytes = (accIdx) => {
+    const readAccessor = (accIdx) => {
       const acc = accessors[accIdx];
       const bv = bufferViews[acc.bufferView];
       const byteOffset = (bv.byteOffset || 0) + (acc.byteOffset || 0);
-      const compSize = acc.componentType === 5126 || acc.componentType === 5125 ? 4 : 2;
+      const compSize = acc.componentType === 5126 || acc.componentType === 5125 ? 4 : acc.componentType === 5123 || acc.componentType === 5122 ? 2 : 1;
       const numComp = acc.type === "VEC3" ? 3 : acc.type === "VEC2" ? 2 : acc.type === "VEC4" ? 4 : 1;
-      const byteLength = acc.count * numComp * compSize;
+      const stride = bv.byteStride || 0;
+      const elemBytes = numComp * compSize;
+      const spanBytes = stride > elemBytes ? stride * (acc.count - 1) + elemBytes : acc.count * elemBytes;
       return {
         acc,
-        bytes: bin.subarray(byteOffset, byteOffset + byteLength),
+        stride,
+        bytes: bin.subarray(byteOffset, byteOffset + spanBytes),
       };
     };
 
-    // 1. Decode embedded PNG textures
+    // 1. Decode embedded PNG/JPEG textures
     const images = json.images || [];
     const glTextures = [];
     for (const img of images) {
@@ -399,21 +474,29 @@ export class GlbOrbitViewer {
       this.textures.push(tex);
     }
 
-    // 2. Parse materials
+    // 2. Parse materials (including KHR_materials_clearcoat, emissive_strength, transmission)
     const materials = (json.materials || []).map((m) => {
       const pbr = m.pbrMetallicRoughness || {};
       const texIdx = pbr.baseColorTexture ? pbr.baseColorTexture.index : -1;
       const srcIdx = texIdx >= 0 && json.textures && json.textures[texIdx] ? json.textures[texIdx].source : -1;
       const exts = m.extensions || {};
       const coatExt = exts.KHR_materials_clearcoat || {};
+      const emitExt = exts.KHR_materials_emissive_strength || {};
+      const transExt = exts.KHR_materials_transmission || {};
+      const emitStrength = emitExt.emissiveStrength !== undefined ? Number(emitExt.emissiveStrength) : 1.0;
+      const rawEmit = m.emissiveFactor || [0, 0, 0];
+      const trans = Number(transExt.transmissionFactor || 0.0);
+      const baseAlphaMode = m.alphaMode || (trans > 0.05 ? "BLEND" : "OPAQUE");
       return {
+        name: m.name || "",
         baseColor: pbr.baseColorFactor || [0.75, 0.75, 0.75, 1.0],
         metal: pbr.metallicFactor ?? 0.0,
         rough: pbr.roughnessFactor ?? 0.5,
-        emissive: m.emissiveFactor || [0, 0, 0],
-        coat: coatExt.clearcoatFactor || 0.0,
-        alphaMode: m.alphaMode || "OPAQUE",
-        alphaCutoff: m.alphaMode === "MASK" ? (m.alphaCutoff ?? 0.5) : 0.0,
+        emissive: [rawEmit[0] * emitStrength, rawEmit[1] * emitStrength, rawEmit[2] * emitStrength],
+        coat: Number(coatExt.clearcoatFactor || 0.0),
+        trans,
+        alphaMode: baseAlphaMode,
+        alphaCutoff: baseAlphaMode === "MASK" ? (m.alphaCutoff ?? 0.5) : 0.0,
         tex: srcIdx >= 0 ? glTextures[srcIdx] : null,
       };
     });
@@ -425,39 +508,55 @@ export class GlbOrbitViewer {
         gl.bindVertexArray(vao);
         this.vaos.push(vao);
 
+        let vertCount = 0;
         const uploadAttr = (attrName, loc, size) => {
-          const accIdx = prim.attributes[attrName];
-          if (accIdx === undefined) return;
-          const { bytes } = readAccessorBytes(accIdx);
+          const accIdx = prim.attributes ? prim.attributes[attrName] : undefined;
+          if (accIdx === undefined) return false;
+          const { acc, stride, bytes } = readAccessor(accIdx);
+          if (attrName === "POSITION") vertCount = acc.count;
           const buf = gl.createBuffer();
           gl.bindBuffer(gl.ARRAY_BUFFER, buf);
           gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.STATIC_DRAW);
           gl.enableVertexAttribArray(loc);
-          gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+          gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, 0);
           this.buffers.push(buf);
+          return true;
         };
 
         uploadAttr("POSITION", 0, 3);
-        uploadAttr("NORMAL", 1, 3);
-        uploadAttr("TEXCOORD_0", 2, 2);
+        const hasNorm = uploadAttr("NORMAL", 1, 3);
+        if (!hasNorm) gl.vertexAttrib3f(1, 0, 1, 0);
+        const hasUv = uploadAttr("TEXCOORD_0", 2, 2);
+        if (!hasUv) gl.vertexAttrib2f(2, 0, 0);
 
-        const idxInfo = readAccessorBytes(prim.indices);
-        const ib = gl.createBuffer();
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idxInfo.bytes, gl.STATIC_DRAW);
-        this.buffers.push(ib);
+        let indexed = false;
+        let drawCount = vertCount;
+        let indexType = gl.UNSIGNED_INT;
+        if (prim.indices !== undefined) {
+          const idxInfo = readAccessor(prim.indices);
+          const ib = gl.createBuffer();
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idxInfo.bytes, gl.STATIC_DRAW);
+          this.buffers.push(ib);
+          indexed = true;
+          drawCount = idxInfo.acc.count;
+          indexType = idxInfo.acc.componentType === 5123 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
+        }
 
         gl.bindVertexArray(null);
         return {
           vao,
-          count: idxInfo.acc.count,
-          indexType: idxInfo.acc.componentType === 5123 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT,
+          indexed,
+          count: drawCount,
+          indexType,
           material: materials[prim.material] || {
+            name: "default",
             baseColor: [0.75, 0.75, 0.75, 1.0],
             metal: 0,
             rough: 0.5,
             emissive: [0, 0, 0],
             coat: 0,
+            trans: 0,
             alphaMode: "OPAQUE",
             alphaCutoff: 0,
             tex: null,
@@ -466,32 +565,83 @@ export class GlbOrbitViewer {
       });
     });
 
-    // 4. Flatten scene graph nodes
+    // 4. Recursively compose parent-child glTF 2.0 node hierarchy (TransformNode + joint + lights)
     const nodes = json.nodes || [];
+    const punctualDefs = (json.extensions && json.extensions.KHR_lights_punctual && json.extensions.KHR_lights_punctual.lights) || [];
     const sceneIdx = json.scene || 0;
-    const roots = (json.scenes && json.scenes[sceneIdx] && json.scenes[sceneIdx].nodes) || [];
+    let roots = (json.scenes && json.scenes[sceneIdx] && json.scenes[sceneIdx].nodes) || [];
+    if (!roots.length && nodes.length) {
+      const childSet = new Set();
+      for (const n of nodes) {
+        if (n && Array.isArray(n.children)) {
+          for (const ch of n.children) childSet.add(ch);
+        }
+      }
+      roots = nodes.map((_, i) => i).filter((i) => !childSet.has(i));
+    }
+
     const opaque = [];
     const blended = [];
+    const lights = [];
 
-    const visit = (nodeIdx, parentMat) => {
+    const visit = (nodeIdx, parentMat, ancestors) => {
+      if (ancestors.has(nodeIdx)) return;
       const node = nodes[nodeIdx];
       if (!node) return;
       const local = trsToMat4(node);
       const world = parentMat ? mul4(parentMat, local) : local;
+
+      // Extract KHR_lights_punctual transformed into world space
+      const lpExt = node.extensions && node.extensions.KHR_lights_punctual;
+      if (lpExt !== undefined && lpExt.light !== undefined && punctualDefs[lpExt.light]) {
+        const ldef = punctualDefs[lpExt.light];
+        const col = ldef.color || [1, 1, 1];
+        const inten = Number(ldef.intensity ?? 1.0);
+        if (ldef.type === "directional") {
+          // glTF directional light emits along node's local -Z; surface-to-light L is +Z in node space
+          const toLight = transformDir4(world, [0, 0, 1]);
+          lights.push({
+            posDir: [toLight[0], toLight[1], toLight[2], 0.0],
+            colorInt: [col[0] * inten, col[1] * inten, col[2] * inten, 0.0],
+          });
+        } else if (ldef.type === "point" || ldef.type === "spot") {
+          lights.push({
+            posDir: [world[12], world[13], world[14], 1.0],
+            colorInt: [col[0] * inten, col[1] * inten, col[2] * inten, Number(ldef.range || 3.0)],
+          });
+        }
+      }
+
       if (node.mesh !== undefined && meshPrimitives[node.mesh]) {
         const nmat = normalMat3FromMat4(world);
+        const instPath = (node.extras && node.extras.instance_path) || node.name || "";
         for (const p of meshPrimitives[node.mesh]) {
-          const item = { prim: p, model: world, normalMat: nmat };
+          const item = { prim: p, model: world, normalMat: nmat, name: instPath };
           if (p.material.alphaMode === "BLEND") blended.push(item);
           else opaque.push(item);
         }
       }
-      if (node.children) {
-        for (const ch of node.children) visit(ch, world);
+
+      if (Array.isArray(node.children) && node.children.length) {
+        const nextAnc = new Set(ancestors);
+        nextAnc.add(nodeIdx);
+        for (const ch of node.children) {
+          visit(ch, world, nextAnc);
+        }
       }
     };
-    for (const r of roots) visit(r, null);
+
+    for (const r of roots) visit(r, null, new Set());
     this.drawCalls = [...opaque, ...blended];
+    // Prioritize directional lights first, then strongest point lights (max 4)
+    lights.sort((a, b) => a.posDir[3] - b.posDir[3]);
+    this.sceneLights = lights.slice(0, 4);
+    this.sceneMeta = {
+      nodeCount: nodes.length,
+      meshCount: this.drawCalls.length,
+      lightCount: this.sceneLights.length,
+      animationCount: (json.animations || []).length,
+    };
   }
 
   setCamera(cam) {
@@ -541,54 +691,105 @@ export class GlbOrbitViewer {
     }
   }
 
+  _zoomByFactor(factor) {
+    const off = [
+      this.eye[0] - this.target[0],
+      this.eye[1] - this.target[1],
+      this.eye[2] - this.target[2],
+    ];
+    const dist = Math.hypot(off[0], off[1], off[2]) || 1;
+    const nextDist = Math.max(0.05, Math.min(250, dist * factor));
+    const scale = nextDist / dist;
+    this.eye = [
+      this.target[0] + off[0] * scale,
+      this.target[1] + off[1] * scale,
+      this.target[2] + off[2] * scale,
+    ];
+    this.span = Math.max(0.05, this.span * factor);
+  }
+
   _bindEvents() {
+    this.canvas.style.touchAction = "none";
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
     this.canvas.addEventListener("pointerdown", (e) => {
       if (!this.active) return;
-      this.canvas.setPointerCapture(e.pointerId);
-      this._dragMode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
-      this._lastX = e.clientX;
-      this._lastY = e.clientY;
+      try {
+        this.canvas.setPointerCapture(e.pointerId);
+      } catch {}
+      this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (this._pointers.size === 1) {
+        this._dragMode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
+        this._lastX = e.clientX;
+        this._lastY = e.clientY;
+      } else if (this._pointers.size === 2) {
+        this._dragMode = "pinch";
+        const pts = Array.from(this._pointers.values());
+        this._lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        this._lastMidX = (pts[0].x + pts[1].x) * 0.5;
+        this._lastMidY = (pts[0].y + pts[1].y) * 0.5;
+      }
     });
+
     this.canvas.addEventListener("pointermove", (e) => {
-      if (!this.active || !this._dragMode) return;
+      if (!this.active || !this._pointers.has(e.pointerId)) return;
+      this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (this._pointers.size >= 2) {
+        const pts = Array.from(this._pointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        const midX = (pts[0].x + pts[1].x) * 0.5;
+        const midY = (pts[0].y + pts[1].y) * 0.5;
+        if (this._lastPinchDist > 0) {
+          const factor = Math.max(0.5, Math.min(2.0, this._lastPinchDist / dist));
+          this._zoomByFactor(factor);
+        }
+        this._pan(midX - this._lastMidX, midY - this._lastMidY);
+        this._lastPinchDist = dist;
+        this._lastMidX = midX;
+        this._lastMidY = midY;
+        return;
+      }
+
+      if (!this._dragMode) return;
       const dx = e.clientX - this._lastX;
       const dy = e.clientY - this._lastY;
       this._lastX = e.clientX;
       this._lastY = e.clientY;
       if (this._dragMode === "orbit") {
         this._orbit(dx, dy);
-      } else {
+      } else if (this._dragMode === "pan") {
         this._pan(dx, dy);
       }
     });
-    const finishDrag = () => {
-      if (!this._dragMode) return;
-      this._dragMode = null;
-      if (this.onCameraChange) this.onCameraChange(this.getCamera());
+
+    const finishPointer = (e) => {
+      if (!this._pointers.has(e.pointerId)) return;
+      this._pointers.delete(e.pointerId);
+      if (this._pointers.size === 1) {
+        // Seamlessly transition from 2-finger pinch back to 1-finger orbit without jump
+        const [remaining] = this._pointers.values();
+        this._dragMode = "orbit";
+        this._lastX = remaining.x;
+        this._lastY = remaining.y;
+      } else if (this._pointers.size === 0) {
+        if (this._dragMode && this.onCameraChange) {
+          this.onCameraChange(this.getCamera());
+        }
+        this._dragMode = null;
+        this._lastPinchDist = 0;
+      }
     };
-    this.canvas.addEventListener("pointerup", finishDrag);
-    this.canvas.addEventListener("pointercancel", finishDrag);
+    this.canvas.addEventListener("pointerup", finishPointer);
+    this.canvas.addEventListener("pointercancel", finishPointer);
+
     this.canvas.addEventListener(
       "wheel",
       (e) => {
         if (!this.active) return;
         e.preventDefault();
-        const factor = Math.exp(e.deltaY * 0.0012);
-        const off = [
-          this.eye[0] - this.target[0],
-          this.eye[1] - this.target[1],
-          this.eye[2] - this.target[2],
-        ];
-        const dist = Math.hypot(off[0], off[1], off[2]) || 1;
-        const nextDist = Math.max(0.05, Math.min(250, dist * factor));
-        const scale = nextDist / dist;
-        this.eye = [
-          this.target[0] + off[0] * scale,
-          this.target[1] + off[1] * scale,
-          this.target[2] + off[2] * scale,
-        ];
-        this.span = Math.max(0.05, this.span * factor);
+        this._zoomByFactor(Math.exp(e.deltaY * 0.0012));
         if (this.onCameraChange) this.onCameraChange(this.getCamera());
       },
       { passive: false }
@@ -656,7 +857,7 @@ export class GlbOrbitViewer {
     gl.viewport(0, 0, w, h);
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
-    gl.clearColor(0.08, 0.10, 0.14, 1.0);
+    gl.clearColor(0.07, 0.09, 0.13, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     if (!this.drawCalls.length) return;
@@ -682,6 +883,20 @@ export class GlbOrbitViewer {
     gl.uniform3fv(this.u.cutMax, this.cutMax);
     gl.uniform1i(this.u.baseTex, 0);
 
+    // Upload scene KHR_lights_punctual uniforms
+    const nLights = Math.min(4, this.sceneLights.length);
+    gl.uniform1i(this.u.lightCount, nLights);
+    if (nLights > 0) {
+      const posArr = new Float32Array(16);
+      const colArr = new Float32Array(16);
+      for (let i = 0; i < nLights; i++) {
+        posArr.set(this.sceneLights[i].posDir, i * 4);
+        colArr.set(this.sceneLights[i].colorInt, i * 4);
+      }
+      gl.uniform4fv(this.u.lightPosDir, posArr);
+      gl.uniform4fv(this.u.lightColorInt, colArr);
+    }
+
     let blendOn = false;
     for (const dc of this.drawCalls) {
       const m = dc.prim.material;
@@ -705,6 +920,7 @@ export class GlbOrbitViewer {
       gl.uniform1f(this.u.metal, m.metal);
       gl.uniform1f(this.u.rough, m.rough);
       gl.uniform1f(this.u.coat, m.coat);
+      gl.uniform1f(this.u.trans, m.trans || 0.0);
       gl.uniform1f(this.u.alphaCutoff, m.alphaCutoff);
       if (m.tex) {
         gl.activeTexture(gl.TEXTURE0);
@@ -715,7 +931,11 @@ export class GlbOrbitViewer {
       }
 
       gl.bindVertexArray(dc.prim.vao);
-      gl.drawElements(gl.TRIANGLES, dc.prim.count, dc.prim.indexType, 0);
+      if (dc.prim.indexed) {
+        gl.drawElements(gl.TRIANGLES, dc.prim.count, dc.prim.indexType, 0);
+      } else {
+        gl.drawArrays(gl.TRIANGLES, 0, dc.prim.count);
+      }
     }
     if (blendOn) {
       gl.disable(gl.BLEND);

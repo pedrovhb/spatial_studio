@@ -2,35 +2,37 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Spatial Studio — Hybrid 3D/4D Web IDE</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Spatial Studio — 3D Resource Browser &amp; Hybrid Web IDE</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body>
+<body data-mobile-tab="viewport">
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">◈</span>
-      <div>
+      <div class="brand-text">
         <div class="brand-title">Spatial Studio</div>
-        <div class="brand-sub">Hybrid WebGPU PBR + WebGL2 60 FPS IDE</div>
+        <div id="activeSceneLabel" class="brand-sub">3D Resource Browser · WebGPU + WebGL2</div>
       </div>
     </div>
 
     <div class="topbar-controls">
-      <label class="ctrl-group">
+      <div class="stepper-group" role="group" aria-label="Scene navigation">
+        <button id="prevSceneBtn" class="btn btn-sm" title="Previous scene ([ or K)">◀</button>
+        <button id="galleryBtn" class="btn btn-sm btn-accent-outline" title="Open visual Gallery grid (G)">
+          ⊞ Gallery
+        </button>
+        <button id="nextSceneBtn" class="btn btn-sm" title="Next scene (] or J)">▶</button>
+      </div>
+
+      <label class="ctrl-group hide-mobile">
         <span>Session</span>
         <select id="sessionSelect"></select>
         <button id="newSessionBtn" class="btn btn-sm" title="Create new isolated session">+ New</button>
       </label>
 
-      <label class="ctrl-group">
-        <span>Example</span>
-        <select id="exampleSelect"></select>
-        <button id="loadExampleBtn" class="btn btn-sm">Load</button>
-      </label>
-
-      <button id="copyMcpBtn" class="btn btn-sm btn-ghost" title="Copy live HTTP JSON-RPC MCP endpoint URL">
-        MCP Endpoint
+      <button id="copyMcpBtn" class="btn btn-sm btn-ghost hide-tablet" title="Copy live HTTP JSON-RPC MCP endpoint URL">
+        MCP
       </button>
 
       <div id="wsBadge" class="status-pill status-connecting">
@@ -41,24 +43,53 @@
   </header>
 
   <main class="workspace">
-    <!-- LEFT PANE: Code Editor & Live Agent/Replay Feed -->
-    <section class="pane pane-left">
+    <!-- LEFT PANE: 3D Resource Browser, .studio Source Editor, Agent & Replay -->
+    <section class="pane pane-left" data-pane="left">
       <div class="pane-header">
-        <div class="pane-tabs">
-          <button class="tab-btn active" data-left-tab="code">.studio Source</button>
-          <button class="tab-btn" data-left-tab="activity">
-            Agent &amp; Replay <span id="eventCountBadge" class="pill-count">0</span>
+        <div class="pane-tabs" role="tablist">
+          <button class="tab-btn active" data-left-tab="resources" role="tab">
+            Resources <span id="resourceCountBadge" class="pill-count">0</span>
+          </button>
+          <button class="tab-btn" data-left-tab="code" role="tab">.studio Source</button>
+          <button class="tab-btn" data-left-tab="activity" role="tab">
+            Agent <span id="eventCountBadge" class="pill-count">0</span>
           </button>
         </div>
         <div class="pane-actions">
-          <button id="buildBtn" class="btn btn-primary btn-sm" title="Compile & Render (Ctrl/Cmd + Enter)">
+          <button id="buildBtn" class="btn btn-primary btn-sm hidden" title="Compile &amp; Render (Ctrl/Cmd + Enter)">
             Build ⏎
           </button>
         </div>
       </div>
 
+      <!-- Resources Auto-Discovery Browser Panel (Default Active) -->
+      <div id="leftTabResources" class="tab-panel active">
+        <div class="resource-controls">
+          <div class="resource-search-row">
+            <input
+              id="resourceSearch"
+              class="search-input"
+              type="search"
+              placeholder="Search scenes, folders, assets…"
+              autocomplete="off"
+            />
+            <button id="refreshResourcesBtn" class="btn btn-sm" title="Rescan all examples directories on disk">
+              ↻
+            </button>
+          </div>
+          <div class="resource-meta-row">
+            <span id="rootsBadge" class="roots-pill" title="Auto-discovered examples directories">0 dirs</span>
+            <span id="filteredCountText" class="muted mono">0 items</span>
+          </div>
+          <div id="categoryPills" class="category-pills" role="tablist" aria-label="Resource categories"></div>
+        </div>
+        <div id="resourceList" class="resource-list">
+          <div class="empty-hint">Scanning examples directories…</div>
+        </div>
+      </div>
+
       <!-- Code Editor Panel -->
-      <div id="leftTabCode" class="tab-panel active">
+      <div id="leftTabCode" class="tab-panel">
         <div id="errorBanner" class="error-banner hidden"></div>
         <div class="editor-wrap">
           <pre id="lineNumbers" class="line-numbers" aria-hidden="true">1</pre>
@@ -107,10 +138,10 @@
       </div>
     </section>
 
-    <!-- CENTER PANE: Hybrid 3D Viewport + 4D Timeline -->
-    <section class="pane pane-center">
+    <!-- CENTER PANE: Hybrid 3D Viewport, Custom Page Frame & 4D Timeline -->
+    <section class="pane pane-center" data-pane="viewport">
       <div class="viewport-toolbar">
-        <div class="mode-group" id="modeButtons">
+        <div class="mode-group scroll-x" id="modeButtons">
           <button class="mode-btn active" data-mode="lit">Lit</button>
           <button class="mode-btn" data-mode="clay">Clay</button>
           <button class="mode-btn" data-mode="normal">Normal</button>
@@ -123,8 +154,44 @@
           <button class="mode-btn mode-webgl" data-mode="webgl">WebGL2 60 FPS</button>
         </div>
 
-        <div class="view-tools">
-          <label id="ptControls" class="pt-controls hidden">
+        <div class="custom-page-actions hidden" id="customPageControls">
+          <button id="toggleCustomPageBtn" class="btn btn-xs btn-page" title="Toggle example custom interactive page">
+            ◈ Custom Page
+          </button>
+          <a id="openCustomPageLink" class="btn btn-xs btn-ghost" target="_blank" rel="noopener" title="Open custom page in a new tab">
+            ↗
+          </a>
+        </div>
+      </div>
+
+      <!-- v2 / v2.1 Look-Dev, Pass, Screen, Camera & Verifier Control Strip -->
+      <div class="v2-toolbar scroll-x">
+        <label class="v2-ctrl" title="Intrinsic AOV Render Pass">
+          <span>Pass</span>
+          <select id="passSelect">
+            <option value="final" selected>Final</option>
+            <option value="albedo">Albedo</option>
+            <option value="normal">Normal</option>
+            <option value="direct">Direct</option>
+            <option value="shadow">Shadow</option>
+            <option value="indirect">Indirect</option>
+          </select>
+        </label>
+
+        <label class="v2-ctrl" id="screenCtrlWrap" title="Select scene screen">
+          <span>Screen</span>
+          <select id="screenSelect"></select>
+        </label>
+
+        <label class="v2-ctrl hidden" id="cameraCtrlWrap" title="Select named scene camera">
+          <span>Cam</span>
+          <select id="cameraSelect"></select>
+        </label>
+
+        <button id="bloomBtn" class="btn btn-xs active" title="Toggle post-process bloom">Bloom</button>
+
+        <div id="ptControls" class="pt-controls hidden">
+          <label class="v2-ctrl">
             <span>SPP</span>
             <select id="sppSelect">
               <option value="8">8</option>
@@ -133,16 +200,37 @@
               <option value="64">64</option>
             </select>
           </label>
+          <label class="v2-ctrl">
+            <span>Clamp</span>
+            <select id="ptClampSelect">
+              <option value="">Auto</option>
+              <option value="6">6</option>
+              <option value="12" selected>12</option>
+              <option value="24">24</option>
+            </select>
+          </label>
+          <label class="check-inline" title="Enable edge-preserving path-trace denoiser">
+            <input id="ptDenoiseCheck" type="checkbox" checked />
+            <span>Denoise</span>
+          </label>
+        </div>
+
+        <div class="preset-group">
           <button id="presetIsoBtn" class="btn btn-xs" title="Isometric 3/4 view">Iso</button>
           <button id="presetFrontBtn" class="btn btn-xs" title="Front view">Front</button>
           <button id="presetTopBtn" class="btn btn-xs" title="Top view">Top</button>
           <button id="orthoBtn" class="btn btn-xs" title="Toggle orthographic camera">Ortho</button>
         </div>
+
+        <button id="verifyBadgeBtn" class="verify-badge verify-idle" title="Click to run Verifier 2.0 spatial diagnostics">
+          Verify
+        </button>
       </div>
 
       <div id="viewportStage" class="viewport-stage">
         <img id="serverFrame" class="viewport-layer" alt="WebGPU render frame" draggable="false" />
         <canvas id="glCanvas" class="viewport-layer hidden"></canvas>
+        <iframe id="customPageFrame" class="custom-page-frame hidden" title="Example custom page"></iframe>
 
         <div id="pickMarker" class="pick-marker hidden"></div>
         <div id="viewportHud" class="viewport-hud">
@@ -150,7 +238,7 @@
           <span id="hudTiming">—</span>
         </div>
         <div id="viewportHint" class="viewport-hint">
-          Drag: Orbit · Shift/Right-Drag: Pan · Wheel: Zoom · Click: BVH Pick
+          Drag / 1-Finger: Orbit · Shift/Right/2-Finger: Pan · Wheel/Pinch: Zoom · Tap: BVH Pick
         </div>
         <div id="loadingOverlay" class="loading-overlay hidden">
           <span id="loadingText">Rendering…</span>
@@ -169,7 +257,7 @@
     </section>
 
     <!-- RIGHT PANE: Metrics, Section Cuts, Scene Tree & Inspector -->
-    <section class="pane pane-right">
+    <section class="pane pane-right" data-pane="inspector">
       <div class="panel-section">
         <div class="section-title">
           <span>Metrics &amp; Exports</span>
@@ -208,9 +296,7 @@
           <span>Bidirectional Section Cuts</span>
           <button id="resetCutsBtn" class="btn btn-xs btn-ghost">Reset</button>
         </div>
-        <div id="cutsContainer" class="cuts-grid">
-          <!-- Populated dynamically for +X, -X, +Y, -Y, +Z, -Z -->
-        </div>
+        <div id="cutsContainer" class="cuts-grid"></div>
       </div>
 
       <div class="panel-section panel-grow">
@@ -224,13 +310,76 @@
 
       <div class="panel-section inspector-section">
         <div class="section-title">
-          <span>BVH Pick &amp; Measure</span>
-          <button id="measureRootBtn" class="btn btn-xs btn-ghost">Root</button>
+          <span>BVH Pick, Measure &amp; Verify</span>
+          <div class="inline-actions">
+            <button id="runVerifyBtn" class="btn btn-xs btn-ghost">Verify</button>
+            <button id="measureRootBtn" class="btn btn-xs btn-ghost">Root</button>
+          </div>
         </div>
-        <pre id="inspectorOutput" class="inspector-output">Click any object in the viewport to run exact BVH ray-pick, or select a path in Scene Hierarchy.</pre>
+        <pre id="inspectorOutput" class="inspector-output">Click or tap any object in the 3D viewport for exact BVH ray-pick, click Verify for spatial diagnostics, or select a path in Scene Hierarchy.</pre>
       </div>
     </section>
   </main>
+
+  <!-- Mobile Bottom Navigation Bar (<= 768px) -->
+  <nav class="mobile-tabbar" aria-label="Mobile workspace sections">
+    <button class="mobile-tab active" data-mobile-nav="viewport">
+      <span class="mtab-icon">◈</span>
+      <span>3D View</span>
+    </button>
+    <button class="mobile-tab" data-mobile-nav="resources">
+      <span class="mtab-icon">⊞</span>
+      <span>Resources</span>
+    </button>
+    <button class="mobile-tab" data-mobile-nav="code">
+      <span class="mtab-icon">{ }</span>
+      <span>Source</span>
+    </button>
+    <button class="mobile-tab" data-mobile-nav="inspector">
+      <span class="mtab-icon">◎</span>
+      <span>Inspector</span>
+    </button>
+  </nav>
+
+  <!-- Full-Screen Visual Resource Gallery Overlay (G) -->
+  <div id="galleryOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="3D Resource Gallery">
+    <div class="gallery-shell">
+      <div class="gallery-header">
+        <div>
+          <h2 class="gallery-title">3D Resource Gallery</h2>
+          <span id="gallerySummary" class="muted mono">0 resources</span>
+        </div>
+        <div class="gallery-actions">
+          <input id="gallerySearch" class="search-input" type="search" placeholder="Filter gallery…" />
+          <button id="galleryRefreshBtn" class="btn btn-sm">↻ Refresh</button>
+          <button id="closeGalleryBtn" class="btn btn-sm">✕ Close (Esc)</button>
+        </div>
+      </div>
+      <div id="galleryCategoryPills" class="category-pills gallery-pills"></div>
+      <div id="galleryGrid" class="gallery-grid"></div>
+    </div>
+  </div>
+
+  <!-- Companion Image / Asset Lightbox Modal -->
+  <div id="assetLightbox" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Asset Preview">
+    <div class="lightbox-card">
+      <div class="lightbox-header">
+        <div>
+          <strong id="lightboxTitle">Asset</strong>
+          <div id="lightboxSub" class="muted mono"></div>
+        </div>
+        <div class="lightbox-actions">
+          <a id="lightboxDownload" class="btn btn-sm" download>Download</a>
+          <button id="closeLightboxBtn" class="btn btn-sm">✕ Close</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightboxImg" alt="Companion image preview" />
+        <div id="lightboxFallback" class="empty-hint hidden"></div>
+      </div>
+      <div id="lightboxMeta" class="lightbox-footer mono"></div>
+    </div>
+  </div>
 
   <script type="module" src="/static/app.js"></script>
 </body>

@@ -7,6 +7,26 @@ const state = {
   ws: null,
   reconnectTimer: null,
   mode: "lit",
+  activePass: "final",
+  activeScreen: "",
+  screens: [],
+  cameras: [],
+  activeCamera: "",
+  noBloom: false,
+  verifySummary: null,
+  activeResourceId: null,
+  customPageOpen: false,
+
+  // Auto-discovered resource catalog state
+  catalog: {
+    roots: [],
+    categories: [],
+    resources: [],
+    total: 0,
+  },
+  filterCategory: "All",
+  filterQuery: "",
+
   camera: {
     eye: [2.5, 1.8, 2.5],
     target: [0, 0.5, 0],
@@ -38,6 +58,10 @@ const state = {
   play4dRaf: null,
   play4dLastTs: 0,
   glViewer: null,
+  thumbObserver: null,
+
+  // Unified pointer & multi-touch state for server WebGPU viewport
+  pointers: new Map(),
   drag: {
     active: false,
     mode: "orbit",
@@ -45,12 +69,33 @@ const state = {
     startY: 0,
     lastX: 0,
     lastY: 0,
+    lastPinchDist: 0,
+    lastMidX: 0,
+    lastMidY: 0,
     moved: false,
     pendingSend: false,
   },
 };
 
 // ---- Helpers ----
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function encodePathSegments(relPath) {
+  return String(relPath)
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+function formatBytes(n) {
+  const num = Number(n || 0);
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function setLoading(show, text = "Rendering…") {
   const el = $("loadingOverlay");
@@ -93,6 +138,393 @@ async function apiJson(url, opts = {}) {
     throw new Error(`${res.status}: ${txt}`);
   }
   return res.json();
+}
+
+function isTypingInInput(target) {
+  if (!target) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+// ---- Mobile Tab Navigation ----
+
+function setMobileTab(tab) {
+  document.body.dataset.mobileTab = tab;
+  document.querySelectorAll("[data-mobile-nav]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mobileNav === tab);
+  });
+  if (tab === "resources") {
+    switchLeftTab("resources");
+  } else if (tab === "code") {
+    switchLeftTab("code");
+  }
+}
+
+function initMobileNav() {
+  document.querySelectorAll("[data-mobile-nav]").forEach((btn) => {
+    btn.addEventListener("click", () => setMobileTab(btn.dataset.mobileNav));
+  });
+}
+
+// ---- Left Tabs ----
+
+function switchLeftTab(target) {
+  document.querySelectorAll("[data-left-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.leftTab === target);
+  });
+  $("leftTabResources").classList.toggle("active", target === "resources");
+  $("leftTabCode").classList.toggle("active", target === "code");
+  $("leftTabActivity").classList.toggle("active", target === "activity");
+  $("buildBtn").classList.toggle("hidden", target !== "code");
+}
+
+function initLeftTabs() {
+  document.querySelectorAll("[data-left-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchLeftTab(btn.dataset.leftTab));
+  });
+}
+
+// ---- Lazy Thumbnail Observer ----
+
+function ensureThumbObserver() {
+  if (state.thumbObserver) return state.thumbObserver;
+  if ("IntersectionObserver" in window) {
+    state.thumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const img = entry.target;
+          const src = img.dataset.thumbSrc;
+          if (src && !img.src) {
+            img.src = src;
+          }
+          state.thumbObserver.unobserve(img);
+        }
+      },
+      { rootMargin: "180px" }
+    );
+  }
+  return state.thumbObserver;
+}
+
+// ---- Resource Auto-Discovery Browser & Visual Gallery ----
+
+async function refreshResources({ silent = false } = {}) {
+  try {
+    const data = await apiJson("/api/resources");
+    state.catalog = data;
+    $("resourceCountBadge").textContent = String(data.total || 0);
+    const roots = data.roots || [];
+    const rootPill = $("rootsBadge");
+    rootPill.textContent = `${roots.length} ${roots.length === 1 ? "dir" : "dirs"}`;
+    rootPill.title = roots.map((r) => `${r.label}: ${r.path}`).join("\n");
+
+    renderCategoryPills();
+    renderResourceCards();
+    if (!$("galleryOverlay").classList.contains("hidden")) {
+      renderGalleryGrid();
+    }
+    syncActiveResourceChrome();
+  } catch (err) {
+    if (!silent) showError(`Resource scan error: ${err}`);
+  }
+}
+
+function getFilteredResources(queryOverride = null) {
+  const q = (queryOverride !== null ? queryOverride : state.filterQuery).trim().toLowerCase();
+  const cat = state.filterCategory;
+  return (state.catalog.resources || []).filter((r) => {
+    if (cat && cat !== "All" && r.category !== cat) return false;
+    if (!q) return true;
+    return (
+      r.id.toLowerCase().includes(q) ||
+      r.title.toLowerCase().includes(q) ||
+      (r.description || "").toLowerCase().includes(q) ||
+      (r.category || "").toLowerCase().includes(q) ||
+      (r.folder || "").toLowerCase().includes(q) ||
+      (r.screens || []).some((s) => s.toLowerCase().includes(q))
+    );
+  });
+}
+
+function getSceneResources() {
+  const filtered = getFilteredResources().filter((r) => r.kind === "scene");
+  if (filtered.length) return filtered;
+  return (state.catalog.resources || []).filter((r) => r.kind === "scene");
+}
+
+function renderCategoryPillsInto(container) {
+  container.innerHTML = "";
+  const allCount = state.catalog.total || 0;
+  const cats = [{ name: "All", count: allCount }, ...(state.catalog.categories || [])];
+  for (const c of cats) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cat-pill" + (state.filterCategory === c.name ? " active" : "");
+    btn.innerHTML = `${escapeHtml(c.name)} <span class="cat-n">${c.count}</span>`;
+    btn.addEventListener("click", () => {
+      state.filterCategory = c.name;
+      renderCategoryPills();
+      renderResourceCards();
+      if (!$("galleryOverlay").classList.contains("hidden")) {
+        renderGalleryGrid();
+      }
+    });
+    container.appendChild(btn);
+  }
+}
+
+function renderCategoryPills() {
+  renderCategoryPillsInto($("categoryPills"));
+  renderCategoryPillsInto($("galleryCategoryPills"));
+}
+
+function buildResourceCardElement(res, { inGallery = false } = {}) {
+  const card = document.createElement("article");
+  card.className = "resource-card" + (res.id === state.activeResourceId ? " active" : "");
+  card.dataset.resourceId = res.id;
+
+  const canThumb = res.kind === "scene" || res.kind === "image";
+  const thumbUrl = `/api/resources/thumb/${encodePathSegments(res.id)}?m=${Math.floor(res.mtime || 0)}`;
+  const badges = [];
+  if (res.custom_page) badges.push('<span class="micro-badge badge-page">Custom Page</span>');
+  if (res.has_animation) badges.push('<span class="micro-badge badge-anim">4D</span>');
+  if (res.screens && res.screens.length > 1) {
+    badges.push(`<span class="micro-badge">${res.screens.length} screens</span>`);
+  }
+  if (res.kind !== "scene") {
+    badges.push(`<span class="micro-badge badge-kind">${escapeHtml(res.kind.toUpperCase())}</span>`);
+  }
+
+  const statText =
+    res.kind === "scene" && res.lines
+      ? `${res.lines}L · ${formatBytes(res.bytes)}`
+      : formatBytes(res.bytes);
+
+  const fallbackIcon = res.kind === "image" ? "🖼" : res.kind === "mesh" ? "◇" : "◈";
+  card.innerHTML = `
+    <div class="card-thumb-wrap${canThumb ? "" : " failed"}">
+      ${canThumb ? `<img class="card-thumb" alt="${escapeHtml(res.title)} preview" data-thumb-src="${thumbUrl}" />` : ""}
+      <div class="card-thumb-fallback">
+        <span style="font-size:20px">${fallbackIcon}</span>
+        <span>${escapeHtml(res.kind === "scene" ? "3D Preview" : res.kind.toUpperCase())}</span>
+      </div>
+      <div class="card-overlay-badges">
+        <span class="card-cat-badge">${escapeHtml(res.category)}</span>
+        <div class="card-right-badges">${badges.join("")}</div>
+      </div>
+    </div>
+    <div class="card-body">
+      <div class="card-title-row">
+        <div class="card-title" title="${escapeHtml(res.title)}">${escapeHtml(res.title)}</div>
+        <div class="card-stats">${escapeHtml(statText)}</div>
+      </div>
+      <div class="card-path" title="${escapeHtml(res.id)}">${escapeHtml(res.id)}</div>
+      ${res.description ? `<div class="card-desc">${escapeHtml(res.description)}</div>` : ""}
+    </div>
+  `;
+
+  if (canThumb) {
+    const img = card.querySelector(".card-thumb");
+    const wrap = card.querySelector(".card-thumb-wrap");
+    img.addEventListener("load", () => wrap.classList.add("loaded"));
+    img.addEventListener("error", () => wrap.classList.add("failed"));
+    const obs = ensureThumbObserver();
+    if (obs) obs.observe(img);
+    else img.src = thumbUrl;
+  }
+
+  card.addEventListener("click", () => {
+    if (inGallery) closeGallery();
+    handleResourceSelect(res);
+  });
+
+  return card;
+}
+
+function renderResourceCards() {
+  const list = $("resourceList");
+  const items = getFilteredResources();
+  $("filteredCountText").textContent = `${items.length} / ${state.catalog.total || 0}`;
+  list.innerHTML = "";
+  if (!items.length) {
+    list.innerHTML = '<div class="empty-hint">No matching resources found. Try clearing your filter or clicking ↻ Refresh.</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const r of items) {
+    frag.appendChild(buildResourceCardElement(r, { inGallery: false }));
+  }
+  list.appendChild(frag);
+}
+
+function renderGalleryGrid() {
+  const grid = $("galleryGrid");
+  const items = getFilteredResources($("gallerySearch").value);
+  $("gallerySummary").textContent = `${items.length} of ${state.catalog.total || 0} resources across ${(state.catalog.roots || []).length} director${(state.catalog.roots || []).length === 1 ? "y" : "ies"}`;
+  grid.innerHTML = "";
+  if (!items.length) {
+    grid.innerHTML = '<div class="empty-hint">No resources match this filter.</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const r of items) {
+    frag.appendChild(buildResourceCardElement(r, { inGallery: true }));
+  }
+  grid.appendChild(frag);
+}
+
+function openGallery() {
+  $("gallerySearch").value = state.filterQuery;
+  $("galleryOverlay").classList.remove("hidden");
+  renderCategoryPills();
+  renderGalleryGrid();
+}
+
+function closeGallery() {
+  $("galleryOverlay").classList.add("hidden");
+}
+
+function openAssetLightbox(res) {
+  const url = `/api/resources/file/${encodePathSegments(res.id)}`;
+  $("lightboxTitle").textContent = res.title;
+  $("lightboxSub").textContent = res.id;
+  const dl = $("lightboxDownload");
+  dl.href = url;
+  dl.download = res.name;
+
+  const img = $("lightboxImg");
+  const fb = $("lightboxFallback");
+  if (res.kind === "image") {
+    img.classList.remove("hidden");
+    fb.classList.add("hidden");
+    img.onload = () => {
+      $("lightboxMeta").textContent = `${img.naturalWidth} × ${img.naturalHeight} px · ${formatBytes(res.bytes)} · ${res.category}`;
+    };
+    img.src = url;
+    $("lightboxMeta").textContent = `Loading image… · ${formatBytes(res.bytes)}`;
+  } else {
+    img.classList.add("hidden");
+    fb.classList.remove("hidden");
+    fb.textContent = `3D mesh asset (${res.name}, ${formatBytes(res.bytes)}). Use Download above to inspect locally.`;
+    $("lightboxMeta").textContent = `${res.kind.toUpperCase()} · ${formatBytes(res.bytes)} · ${res.category}`;
+  }
+  $("assetLightbox").classList.remove("hidden");
+}
+
+function closeAssetLightbox() {
+  $("assetLightbox").classList.add("hidden");
+}
+
+async function handleResourceSelect(res) {
+  if (res.kind !== "scene") {
+    openAssetLightbox(res);
+    return;
+  }
+  await loadResourceById(res.id);
+}
+
+async function loadResourceById(resourceId, screen = null) {
+  if (!resourceId) return;
+  showError("");
+  closeCustomPage();
+  state.editorDirty = false;
+  setLoading(true, `Loading ${resourceId}…`);
+
+  // On mobile, jump straight to 3D viewport when choosing a scene
+  if (window.matchMedia("(max-width: 768px)").matches) {
+    setMobileTab("viewport");
+  }
+
+  try {
+    const res = await apiJson(`/api/sessions/${encodeURIComponent(state.sessionId)}/load_resource`, {
+      method: "POST",
+      body: JSON.stringify(screen ? { id: resourceId, screen } : { id: resourceId }),
+    });
+    if (!res.ok) {
+      setLoading(false);
+      showError(res.text || "Failed to load scene");
+      return;
+    }
+    if (res.state) applyState(res.state);
+    if (res.frame) applyFrame(res.frame);
+    if (state.mode === "webgl") {
+      await ensureGlbLoaded();
+    }
+  } catch (err) {
+    setLoading(false);
+    showError(String(err));
+  }
+}
+
+function stepScene(delta) {
+  const scenes = getSceneResources();
+  if (!scenes.length) return;
+  const idx = scenes.findIndex((r) => r.id === state.activeResourceId);
+  const nextIdx = idx < 0 ? 0 : (idx + delta + scenes.length) % scenes.length;
+  loadResourceById(scenes[nextIdx].id);
+}
+
+function findActiveResourceMeta() {
+  if (!state.activeResourceId) return null;
+  return (state.catalog.resources || []).find((r) => r.id === state.activeResourceId) || null;
+}
+
+function syncActiveResourceChrome() {
+  const meta = findActiveResourceMeta();
+  const label = $("activeSceneLabel");
+  if (meta) {
+    label.textContent = `${meta.title} · ${meta.id}`;
+  } else if (state.activeScreen) {
+    label.textContent = `Screen: ${state.activeScreen}`;
+  } else {
+    label.textContent = "3D Resource Browser · WebGPU + WebGL2";
+  }
+
+  // Highlight active card in sidebar & gallery
+  document.querySelectorAll(".resource-card").forEach((el) => {
+    const isAct = el.dataset.resourceId === state.activeResourceId;
+    el.classList.toggle("active", isAct);
+    if (isAct && el.closest("#resourceList")) {
+      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  });
+
+  // Update Custom Page controls
+  const wrap = $("customPageControls");
+  if (meta && meta.custom_page && meta.custom_page.url) {
+    wrap.classList.remove("hidden");
+    const pageUrl = `${meta.custom_page.url}?session=${encodeURIComponent(state.sessionId)}&resource=${encodeURIComponent(meta.id)}`;
+    $("openCustomPageLink").href = pageUrl;
+  } else {
+    wrap.classList.add("hidden");
+    if (state.customPageOpen) closeCustomPage();
+  }
+}
+
+// ---- Per-Example Custom Page Toggle ----
+
+function openCustomPage() {
+  const meta = findActiveResourceMeta();
+  if (!meta || !meta.custom_page) return;
+  state.customPageOpen = true;
+  if (state.mode === "webgl" && state.glViewer) state.glViewer.stop();
+  const iframe = $("customPageFrame");
+  const url = `${meta.custom_page.url}?session=${encodeURIComponent(state.sessionId)}&resource=${encodeURIComponent(meta.id)}&embedded=1`;
+  iframe.src = url;
+  iframe.classList.remove("hidden");
+  $("toggleCustomPageBtn").classList.add("active");
+  $("toggleCustomPageBtn").textContent = "◀ Back to 3D";
+}
+
+function closeCustomPage() {
+  state.customPageOpen = false;
+  const iframe = $("customPageFrame");
+  iframe.classList.add("hidden");
+  iframe.removeAttribute("src");
+  $("toggleCustomPageBtn").classList.remove("active");
+  $("toggleCustomPageBtn").textContent = "◈ Custom Page";
+  if (state.mode === "webgl" && state.glViewer) state.glViewer.start();
 }
 
 // ---- Editor Line Numbers & Keybindings ----
@@ -168,19 +600,6 @@ function triggerBuild() {
         showError(String(err));
       });
   }
-}
-
-// ---- Left Tabs ----
-
-function initLeftTabs() {
-  document.querySelectorAll("[data-left-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.leftTab;
-      document.querySelectorAll("[data-left-tab]").forEach((b) => b.classList.toggle("active", b === btn));
-      $("leftTabCode").classList.toggle("active", target === "code");
-      $("leftTabActivity").classList.toggle("active", target === "activity");
-    });
-  });
 }
 
 // ---- Bidirectional Section Cuts ----
@@ -325,7 +744,28 @@ async function ensureGlbLoaded() {
   state.glViewer.setCuts(cmin, cmax);
 }
 
+function triggerPathTrace() {
+  const spp = parseInt($("sppSelect").value, 10) || 16;
+  const clampRaw = $("ptClampSelect").value;
+  const clamp = clampRaw ? parseFloat(clampRaw) : null;
+  const no_denoise = !$("ptDenoiseCheck").checked;
+  setLoading(true, `Path tracing (${spp} spp)…`);
+  sendWs({
+    type: "mode",
+    mode: "pathtrace",
+    spp,
+    bounces: 5,
+    width: 512,
+    height: 512,
+    pass: state.activePass,
+    clamp,
+    no_denoise,
+    no_bloom: state.noBloom,
+  });
+}
+
 async function setViewportMode(nextMode) {
+  if (state.customPageOpen) closeCustomPage();
   const prevMode = state.mode;
   state.mode = nextMode;
 
@@ -349,7 +789,7 @@ async function setViewportMode(nextMode) {
     return;
   }
 
-  // Switching back from WebGL2 to WebGPU: sync camera pose first!
+  // Switching back from WebGL2 to WebGPU: sync camera pose first
   if (prevMode === "webgl" && state.glViewer) {
     state.glViewer.stop();
     const cam = state.glViewer.getCamera();
@@ -371,16 +811,14 @@ async function setViewportMode(nextMode) {
   $("serverFrame").classList.remove("hidden");
 
   if (nextMode === "pathtrace") {
-    const spp = parseInt($("sppSelect").value, 10) || 16;
-    setLoading(true, `Path tracing (${spp} spp)…`);
-    sendWs({ type: "mode", mode: "pathtrace", spp, bounces: 5, width: 512, height: 512 });
+    triggerPathTrace();
   } else {
     setLoading(true, `Switching to ${nextMode}…`);
     sendWs({ type: "mode", mode: nextMode });
   }
 }
 
-// ---- Server-Rendered Interactive Orbit / Pan / Zoom / Pick ----
+// ---- Server-Rendered Interactive Orbit / Pan / Multi-Touch Pinch / Zoom / Pick ----
 
 function orbitServerCamera(dx, dy) {
   const eye = state.camera.eye || [2, 1.5, 2];
@@ -418,6 +856,16 @@ function panServerCamera(dx, dy) {
   }
 }
 
+function zoomServerCamera(factor) {
+  const eye = state.camera.eye || [2, 1.5, 2];
+  const tgt = state.camera.target || [0, 0.5, 0];
+  const off = [eye[0] - tgt[0], eye[1] - tgt[1], eye[2] - tgt[2]];
+  const dist = Math.hypot(off[0], off[1], off[2]) || 1;
+  const nextDist = Math.max(0.05, Math.min(250, dist * factor));
+  const scale = nextDist / dist;
+  state.camera.eye = [tgt[0] + off[0] * scale, tgt[1] + off[1] * scale, tgt[2] + off[2] * scale];
+}
+
 function scheduleServerCameraPush(interactive) {
   if (interactive) {
     if (state.drag.pendingSend) return;
@@ -453,37 +901,84 @@ function initServerViewportInteraction() {
   stage.addEventListener("contextmenu", (e) => e.preventDefault());
 
   img.addEventListener("pointerdown", (e) => {
-    if (state.mode === "webgl") return;
-    img.setPointerCapture(e.pointerId);
-    state.drag.active = true;
-    state.drag.mode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
-    state.drag.startX = state.drag.lastX = e.clientX;
-    state.drag.startY = state.drag.lastY = e.clientY;
-    state.drag.moved = false;
+    if (state.mode === "webgl" || state.customPageOpen) return;
+    try {
+      img.setPointerCapture(e.pointerId);
+    } catch {}
+    state.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (state.pointers.size === 1) {
+      state.drag.active = true;
+      state.drag.mode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
+      state.drag.startX = state.drag.lastX = e.clientX;
+      state.drag.startY = state.drag.lastY = e.clientY;
+      state.drag.moved = false;
+    } else if (state.pointers.size === 2) {
+      state.drag.active = true;
+      state.drag.mode = "pinch";
+      state.drag.moved = true;
+      const pts = Array.from(state.pointers.values());
+      state.drag.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      state.drag.lastMidX = (pts[0].x + pts[1].x) * 0.5;
+      state.drag.lastMidY = (pts[0].y + pts[1].y) * 0.5;
+    }
   });
 
   img.addEventListener("pointermove", (e) => {
-    if (!state.drag.active || state.mode === "webgl") return;
+    if (!state.drag.active || state.mode === "webgl" || !state.pointers.has(e.pointerId)) return;
+    state.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (state.pointers.size >= 2) {
+      const pts = Array.from(state.pointers.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      if (state.drag.lastPinchDist > 0) {
+        const factor = Math.max(0.5, Math.min(2.0, state.drag.lastPinchDist / dist));
+        zoomServerCamera(factor);
+      }
+      panServerCamera(midX - state.drag.lastMidX, midY - state.drag.lastMidY);
+      state.drag.lastPinchDist = dist;
+      state.drag.lastMidX = midX;
+      state.drag.lastMidY = midY;
+      state.drag.moved = true;
+      scheduleServerCameraPush(true);
+      return;
+    }
+
     const dx = e.clientX - state.drag.lastX;
     const dy = e.clientY - state.drag.lastY;
     state.drag.lastX = e.clientX;
     state.drag.lastY = e.clientY;
-    if (Math.hypot(e.clientX - state.drag.startX, e.clientY - state.drag.startY) > 4) {
+    if (Math.hypot(e.clientX - state.drag.startX, e.clientY - state.drag.startY) > 5) {
       state.drag.moved = true;
     }
     if (!state.drag.moved) return;
     if (state.drag.mode === "orbit") orbitServerCamera(dx, dy);
-    else panServerCamera(dx, dy);
+    else if (state.drag.mode === "pan") panServerCamera(dx, dy);
     scheduleServerCameraPush(true);
   });
 
-  const endDrag = (e) => {
+  const endPointer = (e) => {
+    if (!state.pointers.has(e.pointerId)) return;
+    state.pointers.delete(e.pointerId);
+
+    if (state.pointers.size === 1) {
+      const [rem] = state.pointers.values();
+      state.drag.mode = "orbit";
+      state.drag.lastX = rem.x;
+      state.drag.lastY = rem.y;
+      return;
+    }
+
     if (!state.drag.active || state.mode === "webgl") return;
     state.drag.active = false;
+    state.drag.lastPinchDist = 0;
+
     if (state.drag.moved) {
       scheduleServerCameraPush(false);
-    } else if (e) {
-      // Single click -> exact BVH pixel ray pick!
+    } else if (e && e.type === "pointerup") {
+      // Single click/tap -> exact BVH pixel ray pick
       const rect = img.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         const u = (e.clientX - rect.left) / rect.width;
@@ -499,24 +994,15 @@ function initServerViewportInteraction() {
       }
     }
   };
-  img.addEventListener("pointerup", endDrag);
-  img.addEventListener("pointercancel", () => {
-    state.drag.active = false;
-  });
+  img.addEventListener("pointerup", endPointer);
+  img.addEventListener("pointercancel", endPointer);
 
   stage.addEventListener(
     "wheel",
     (e) => {
-      if (state.mode === "webgl") return;
+      if (state.mode === "webgl" || state.customPageOpen) return;
       e.preventDefault();
-      const eye = state.camera.eye || [2, 1.5, 2];
-      const tgt = state.camera.target || [0, 0.5, 0];
-      const off = [eye[0] - tgt[0], eye[1] - tgt[1], eye[2] - tgt[2]];
-      const dist = Math.hypot(off[0], off[1], off[2]) || 1;
-      const factor = Math.exp(e.deltaY * 0.0012);
-      const nextDist = Math.max(0.05, Math.min(250, dist * factor));
-      const scale = nextDist / dist;
-      state.camera.eye = [tgt[0] + off[0] * scale, tgt[1] + off[1] * scale, tgt[2] + off[2] * scale];
+      zoomServerCamera(Math.exp(e.deltaY * 0.0012));
       scheduleServerCameraPush(false);
     },
     { passive: false }
@@ -524,6 +1010,76 @@ function initServerViewportInteraction() {
 }
 
 // ---- Applying Server State & Frames ----
+
+function updateVerifyBadge(summary) {
+  const btn = $("verifyBadgeBtn");
+  state.verifySummary = summary || null;
+  if (!summary) {
+    btn.className = "verify-badge verify-idle";
+    btn.textContent = "Verify";
+    return;
+  }
+  const ov = Number(summary.overlaps || 0);
+  const fl = Number(summary.floating || 0);
+  const gaps = Number(summary.near_miss_gaps || 0);
+  if (ov === 0 && fl === 0) {
+    btn.className = "verify-badge verify-clean";
+    btn.textContent = gaps > 0 ? `✓ Clean (${gaps} gaps)` : "✓ Clean";
+  } else {
+    btn.className = "verify-badge verify-warn";
+    btn.textContent = `⚠ ${ov} ov · ${fl} flt`;
+  }
+  btn.title = `Verifier 2.0: ${ov} overlaps, ${fl} floating, ${gaps} near-miss gaps (click for details)`;
+}
+
+function syncV2Selectors() {
+  // Pass selector
+  const passSel = $("passSelect");
+  if (passSel.value !== state.activePass) {
+    passSel.value = state.activePass || "final";
+  }
+
+  // Screen selector
+  const scSel = $("screenSelect");
+  const screens = state.screens || [];
+  scSel.innerHTML = "";
+  for (const sc of screens) {
+    const opt = document.createElement("option");
+    opt.value = sc;
+    opt.textContent = sc;
+    if (sc === state.activeScreen) opt.selected = true;
+    scSel.appendChild(opt);
+  }
+  $("screenCtrlWrap").classList.toggle("hidden", screens.length === 0);
+
+  // Named camera selector
+  const camWrap = $("cameraCtrlWrap");
+  const camSel = $("cameraSelect");
+  const cams = state.cameras || [];
+  camSel.innerHTML = "";
+  if (cams.length > 0) {
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Default";
+    if (!state.activeCamera) defOpt.selected = true;
+    camSel.appendChild(defOpt);
+    for (const c of cams) {
+      const opt = document.createElement("option");
+      opt.value = c;
+      opt.textContent = c;
+      if (c === state.activeCamera) opt.selected = true;
+      camSel.appendChild(opt);
+    }
+    camWrap.classList.remove("hidden");
+  } else {
+    camWrap.classList.add("hidden");
+  }
+
+  // Bloom toggle
+  const bloomBtn = $("bloomBtn");
+  bloomBtn.classList.toggle("active", !state.noBloom);
+  bloomBtn.textContent = state.noBloom ? "Bloom: Off" : "Bloom";
+}
 
 function applyFrame(msg) {
   setLoading(false);
@@ -533,21 +1089,33 @@ function applyFrame(msg) {
   if (msg.camera) {
     Object.assign(state.camera, msg.camera);
     $("orthoBtn").classList.toggle("active", Boolean(state.camera.ortho));
+    if (msg.camera.pass) {
+      state.activePass = msg.camera.pass;
+      $("passSelect").value = state.activePass;
+    }
     updateTimelineFromCamera();
   }
   if (msg.stats) {
     updateMetrics(msg.stats);
+    if (msg.stats.verify_overlaps !== undefined) {
+      updateVerifyBadge({
+        overlaps: msg.stats.verify_overlaps,
+        floating: msg.stats.verify_floating,
+        near_miss_gaps: msg.stats.verify_near_miss_gaps,
+        budget_capped_pairs: msg.stats.verify_budget_capped_pairs,
+      });
+    }
   }
   if (msg.data) {
     const mime = msg.format === "jpeg" || msg.format === "jpg" ? "image/jpeg" : "image/png";
     $("serverFrame").src = `data:${mime};base64,${msg.data}`;
   }
   if (state.mode !== "webgl") {
-    $("hudBackend").textContent = `WebGPU · ${msg.mode || state.mode} (${msg.format || "png"})`;
+    const passTag = state.activePass && state.activePass !== "final" ? ` · pass:${state.activePass}` : "";
+    $("hudBackend").textContent = `WebGPU · ${msg.mode || state.mode}${passTag} (${msg.format || "png"})`;
     const gpuMs = msg.stats && msg.stats.gpu_ms !== undefined ? `${Number(msg.stats.gpu_ms).toFixed(1)} ms` : "—";
     $("hudTiming").textContent = gpuMs;
   } else if (state.loadedGlbRevision !== state.geometryRevision) {
-    // Live agent edited the scene while user was in WebGL2 mode -> refresh GLB seamlessly
     ensureGlbLoaded().catch(() => {});
   }
 }
@@ -569,6 +1137,16 @@ function updateMetrics(stats) {
 function applyState(snap) {
   if (!snap) return;
   state.geometryRevision = snap.geometry_revision ?? state.geometryRevision;
+  state.activeScreen = snap.screen || "";
+  state.screens = snap.screens || (snap.screen ? [snap.screen] : []);
+  state.cameras = snap.cameras || [];
+  state.activeCamera = snap.active_camera || "";
+  state.activePass = snap.active_pass || "final";
+  state.noBloom = Boolean(snap.no_bloom);
+  if (snap.active_resource_id !== undefined) {
+    state.activeResourceId = snap.active_resource_id;
+  }
+
   if (snap.camera) {
     Object.assign(state.camera, snap.camera);
     updateCutBounds(snap.camera.bounds_min, snap.camera.bounds_max);
@@ -576,6 +1154,10 @@ function applyState(snap) {
   }
   if (snap.stats) updateMetrics(snap.stats);
   if (snap.screen) $("screenNameBadge").textContent = snap.screen;
+  if (snap.verify_summary !== undefined) updateVerifyBadge(snap.verify_summary);
+
+  syncV2Selectors();
+  syncActiveResourceChrome();
 
   // Update code editor unless user is actively typing unsaved edits
   if (snap.source !== undefined && !state.editorDirty) {
@@ -623,15 +1205,14 @@ function renderSceneTree() {
     div.addEventListener("dblclick", () => {
       state.selectedPath = item.path;
       sendWs({ type: "focus", path: item.path });
+      if (window.matchMedia("(max-width: 768px)").matches) {
+        setMobileTab("viewport");
+      }
     });
     frag.appendChild(div);
   }
   container.innerHTML = "";
   container.appendChild(frag);
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 // ---- Activity Feed & Replay Controls ----
@@ -754,7 +1335,6 @@ function initTimeline() {
         const dt = (now - state.play4dLastTs) / 1000;
         state.play4dLastTs = now;
         accum += dt;
-        // Stream at ~8 Hz over WS to keep server CPU/GPU responsive
         if (accum >= 0.125) {
           const dur = Math.max(0.1, Number(state.camera.duration || 6));
           let nextT = Number(state.camera.time || 0) + accum;
@@ -820,6 +1400,19 @@ function connectWs(sid) {
       $("inspectorOutput").textContent = msg.text;
     } else if (msg.type === "measure") {
       $("inspectorOutput").textContent = msg.text;
+    } else if (msg.type === "verify") {
+      $("inspectorOutput").textContent = msg.text;
+      if (msg.report) {
+        updateVerifyBadge({
+          overlaps: msg.report.overlaps,
+          floating: msg.report.floating,
+          near_miss_gaps: msg.report.near_miss_gaps,
+          budget_capped_pairs: msg.report.budget_capped_pairs,
+        });
+      }
+      if (window.matchMedia("(max-width: 768px)").matches) {
+        setMobileTab("inspector");
+      }
     } else if (msg.type === "replay_status") {
       updateReplayUi(msg.replay);
     } else if (msg.type === "error") {
@@ -829,21 +1422,10 @@ function connectWs(sid) {
   };
 }
 
-// ---- Topbar, Modes, Presets, Exports ----
+// ---- Sessions, Toolbars, Keyboard Shortcuts & Modals ----
 
-async function refreshLists() {
-  const [exData, sessData] = await Promise.all([apiJson("/api/examples"), apiJson("/api/sessions")]);
-
-  const exSel = $("exampleSelect");
-  exSel.innerHTML = "";
-  for (const ex of exData.examples || []) {
-    const opt = document.createElement("option");
-    opt.value = ex.name;
-    opt.textContent = ex.stem;
-    opt.title = ex.description || ex.name;
-    exSel.appendChild(opt);
-  }
-
+async function refreshSessions() {
+  const sessData = await apiJson("/api/sessions");
   const sessSel = $("sessionSelect");
   sessSel.innerHTML = "";
   const sessions = sessData.sessions || [];
@@ -860,22 +1442,86 @@ async function refreshLists() {
 }
 
 function initToolbarAndControls() {
+  // Render modes
   document.querySelectorAll("#modeButtons .mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => setViewportMode(btn.dataset.mode));
   });
+
+  // Path trace options
   $("sppSelect").addEventListener("change", () => {
-    if (state.mode === "pathtrace") setViewportMode("pathtrace");
+    if (state.mode === "pathtrace") triggerPathTrace();
+  });
+  $("ptClampSelect").addEventListener("change", () => {
+    if (state.mode === "pathtrace") triggerPathTrace();
+  });
+  $("ptDenoiseCheck").addEventListener("change", () => {
+    if (state.mode === "pathtrace") triggerPathTrace();
   });
 
+  // v2 / v2.1 Pass, Screen, Camera, Bloom, Verifier
+  $("passSelect").addEventListener("change", () => {
+    const p = $("passSelect").value;
+    state.activePass = p;
+    if (state.mode === "webgl") setViewportMode("lit");
+    if (state.mode === "pathtrace") {
+      triggerPathTrace();
+    } else {
+      setLoading(true, `Pass: ${p}…`);
+      sendWs({ type: "pass", pass: p });
+    }
+  });
+
+  $("screenSelect").addEventListener("change", () => {
+    const sc = $("screenSelect").value;
+    if (!sc) return;
+    if (state.customPageOpen) closeCustomPage();
+    setLoading(true, `Screen: ${sc}…`);
+    sendWs({ type: "screen", screen: sc });
+  });
+
+  $("cameraSelect").addEventListener("change", () => {
+    const cam = $("cameraSelect").value;
+    if (state.mode === "webgl") setViewportMode("lit");
+    setLoading(true, cam ? `Camera: ${cam}…` : "Default camera…");
+    sendWs({ type: "camera_name", camera: cam });
+  });
+
+  $("bloomBtn").addEventListener("click", () => {
+    state.noBloom = !state.noBloom;
+    syncV2Selectors();
+    if (state.mode === "pathtrace") {
+      triggerPathTrace();
+    } else {
+      sendWs({ type: "bloom", no_bloom: state.noBloom });
+    }
+  });
+
+  const triggerVerify = () => {
+    $("inspectorOutput").textContent = "Running Verifier 2.0…";
+    sendWs({ type: "verify" });
+  };
+  $("verifyBadgeBtn").addEventListener("click", triggerVerify);
+  $("runVerifyBtn").addEventListener("click", triggerVerify);
+
+  // Custom page toggle
+  $("toggleCustomPageBtn").addEventListener("click", () => {
+    if (state.customPageOpen) closeCustomPage();
+    else openCustomPage();
+  });
+
+  // Camera presets
   $("presetIsoBtn").addEventListener("click", () => {
+    if (state.customPageOpen) closeCustomPage();
     if (state.mode === "webgl") setViewportMode("lit");
     sendWs({ type: "camera", az: 35, el: 22, ortho: false, interactive: false });
   });
   $("presetFrontBtn").addEventListener("click", () => {
+    if (state.customPageOpen) closeCustomPage();
     if (state.mode === "webgl") setViewportMode("lit");
     sendWs({ type: "camera", az: 0, el: 8, ortho: false, interactive: false });
   });
   $("presetTopBtn").addEventListener("click", () => {
+    if (state.customPageOpen) closeCustomPage();
     if (state.mode === "webgl") setViewportMode("lit");
     sendWs({ type: "camera", az: 0, el: 85, ortho: true, interactive: false });
   });
@@ -897,24 +1543,36 @@ function initToolbarAndControls() {
     }
   });
 
-  $("loadExampleBtn").addEventListener("click", async () => {
-    const name = $("exampleSelect").value;
-    if (!name) return;
-    showError("");
-    state.editorDirty = false;
-    setLoading(true, `Loading ${name}…`);
-    try {
-      const res = await apiJson(`/api/sessions/${encodeURIComponent(state.sessionId)}/load_example`, {
-        method: "POST",
-        body: JSON.stringify({ name }),
-      });
-      if (!res.ok) showError(res.text);
-    } catch (err) {
-      setLoading(false);
-      showError(String(err));
-    }
+  // Resource browser controls
+  $("resourceSearch").addEventListener("input", (e) => {
+    state.filterQuery = e.target.value;
+    renderResourceCards();
+  });
+  $("refreshResourcesBtn").addEventListener("click", () => refreshResources());
+
+  // Topbar scene stepper & Gallery
+  $("prevSceneBtn").addEventListener("click", () => stepScene(-1));
+  $("nextSceneBtn").addEventListener("click", () => stepScene(1));
+  $("galleryBtn").addEventListener("click", openGallery);
+  $("closeGalleryBtn").addEventListener("click", closeGallery);
+  $("galleryRefreshBtn").addEventListener("click", () => refreshResources());
+  $("gallerySearch").addEventListener("input", () => {
+    state.filterQuery = $("gallerySearch").value;
+    $("resourceSearch").value = state.filterQuery;
+    renderGalleryGrid();
+    renderResourceCards();
+  });
+  $("galleryOverlay").addEventListener("click", (e) => {
+    if (e.target === $("galleryOverlay")) closeGallery();
   });
 
+  // Asset Lightbox
+  $("closeLightboxBtn").addEventListener("click", closeAssetLightbox);
+  $("assetLightbox").addEventListener("click", (e) => {
+    if (e.target === $("assetLightbox")) closeAssetLightbox();
+  });
+
+  // Session controls
   $("sessionSelect").addEventListener("change", () => {
     connectWs($("sessionSelect").value);
   });
@@ -926,7 +1584,7 @@ function initToolbarAndControls() {
       method: "POST",
       body: JSON.stringify({ session_id: name.trim() }),
     });
-    await refreshLists();
+    await refreshSessions();
     $("sessionSelect").value = name.trim();
     connectWs(name.trim());
   });
@@ -935,8 +1593,8 @@ function initToolbarAndControls() {
     const url = `${location.origin}/api/sessions/${encodeURIComponent(state.sessionId)}/mcp`;
     try {
       await navigator.clipboard.writeText(url);
-      $("copyMcpBtn").textContent = "Copied MCP URL ✓";
-      setTimeout(() => ($("copyMcpBtn").textContent = "MCP Endpoint"), 1600);
+      $("copyMcpBtn").textContent = "MCP ✓";
+      setTimeout(() => ($("copyMcpBtn").textContent = "MCP"), 1600);
     } catch {
       prompt("Live HTTP JSON-RPC MCP endpoint:", url);
     }
@@ -957,11 +1615,47 @@ function initToolbarAndControls() {
       a.remove();
     });
   });
+
+  // Global keyboard shortcuts (G = gallery, [ / K = prev scene, ] / J = next scene, Esc = close modal/page)
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (!$("assetLightbox").classList.contains("hidden")) {
+        closeAssetLightbox();
+      } else if (!$("galleryOverlay").classList.contains("hidden")) {
+        closeGallery();
+      } else if (state.customPageOpen) {
+        closeCustomPage();
+      }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey || isTypingInInput(e.target)) return;
+    if (e.key === "g" || e.key === "G") {
+      e.preventDefault();
+      if ($("galleryOverlay").classList.contains("hidden")) openGallery();
+      else closeGallery();
+    } else if (e.key === "]" || e.key === "j" || e.key === "J") {
+      e.preventDefault();
+      stepScene(1);
+    } else if (e.key === "[" || e.key === "k" || e.key === "K") {
+      e.preventDefault();
+      stepScene(-1);
+    }
+  });
+
+  // Listen for postMessage events from embedded custom pages
+  window.addEventListener("message", (ev) => {
+    const data = ev.data;
+    if (!data || data.source !== "spatial-studio-page") return;
+    if (data.action === "close_custom_page") {
+      closeCustomPage();
+    }
+  });
 }
 
 // ---- Boot ----
 
 async function main() {
+  initMobileNav();
   initEditor();
   initLeftTabs();
   buildCutsUi();
@@ -970,7 +1664,7 @@ async function main() {
   initTimeline();
   initToolbarAndControls();
 
-  await refreshLists();
+  await Promise.all([refreshResources(), refreshSessions()]);
   const params = new URLSearchParams(location.search);
   const initialSid = params.get("session") || "default";
   connectWs(initialSid);
