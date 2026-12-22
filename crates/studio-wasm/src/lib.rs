@@ -988,11 +988,17 @@ pub fn build_pathtrace_config(params: &PathTraceParams) -> PathTraceConfig {
 // wasm32-unknown-unknown `#[wasm_bindgen]` WebGPU engine surface
 // ---------------------------------------------------------------------------
 
+// wgpu 24's browser Queue::on_submitted_work_done panics. Use the queue of the
+// device wgpu configured on this canvas, so the fence covers the same submissions.
 #[cfg(target_arch = "wasm32")]
-thread_local! {
-    static GPU_DONE_NEXT_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
-    static GPU_DONE_RESOLVERS: std::cell::RefCell<HashMap<u32, js_sys::Function>> =
-        std::cell::RefCell::new(HashMap::new());
+#[wasm_bindgen(inline_js = "
+export function waitGpuDone(canvas) {
+    return canvas.getContext('webgpu').getConfiguration().device.queue.onSubmittedWorkDone();
+}
+")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = waitGpuDone)]
+    fn wait_gpu_done(canvas: &web_sys::HtmlCanvasElement) -> Result<js_sys::Promise, JsValue>;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1020,6 +1026,7 @@ pub fn extract_assets(source: &str) -> JsValue {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub struct StudioEngine {
+    canvas: web_sys::HtmlCanvasElement,
     session: CoreSession,
     renderer: WgpuRenderer,
     pathtracer: PathTracer,
@@ -1034,7 +1041,7 @@ impl StudioEngine {
     /// Installs `console_error_panic_hook` once for clean browser devtools stack traces.
     pub async fn create(canvas: web_sys::HtmlCanvasElement) -> Result<StudioEngine, JsValue> {
         console_error_panic_hook::set_once();
-        let (ctx, surface, surface_config) = GpuContext::new_for_canvas(canvas)
+        let (ctx, surface, surface_config) = GpuContext::new_for_canvas(canvas.clone())
             .await
             .map_err(js_err)?;
         let pathtracer = PathTracer::new(&ctx);
@@ -1042,6 +1049,7 @@ impl StudioEngine {
             WgpuRenderer::with_context(ctx, surface_config.width, surface_config.height)
                 .map_err(js_err)?;
         Ok(Self {
+            canvas,
             session: CoreSession::new(),
             renderer,
             pathtracer,
@@ -1077,24 +1085,8 @@ impl StudioEngine {
     }
 
     /// Return a Promise that resolves once the browser WebGPU queue finishes all submitted work.
-    pub fn wait_gpu_done(&self) -> js_sys::Promise {
-        let queue = &self.renderer.ctx.queue;
-        js_sys::Promise::new(&mut |resolve, _reject| {
-            let id = GPU_DONE_NEXT_ID.with(|cell| {
-                let cur = cell.get();
-                cell.set(cur.wrapping_add(1).max(1));
-                cur
-            });
-            GPU_DONE_RESOLVERS.with(|map| {
-                map.borrow_mut().insert(id, resolve);
-            });
-            queue.on_submitted_work_done(move || {
-                let maybe_fn = GPU_DONE_RESOLVERS.with(|map| map.borrow_mut().remove(&id));
-                if let Some(resolve_fn) = maybe_fn {
-                    let _ = resolve_fn.call0(&JsValue::UNDEFINED);
-                }
-            });
-        })
+    pub fn wait_gpu_done(&self) -> Result<js_sys::Promise, JsValue> {
+        wait_gpu_done(&self.canvas)
     }
 
     /// Clear all preloaded external asset bytes.

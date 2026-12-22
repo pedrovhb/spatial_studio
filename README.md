@@ -74,7 +74,8 @@ python -m pip install -e ".[web,dev]"
 python -m pytest tests/
 ```
 
-To rebuild the client-side WebGPU WASM bundle after modifying Rust crates:
+To rebuild the browser bundle, use `wasm-bindgen-cli` matching the `wasm-bindgen` version in `Cargo.lock`.
+Keep the generated `snippets/` directory alongside `studio_wasm.js`.
 
 ```bash
 ./scripts/build_wasm.sh
@@ -91,12 +92,16 @@ spatial-studio serve --port 8765 --scene examples/v2_surveyor_lookdev.studio
 spatial-studio serve --port 8765 --examples-dir examples --examples-dir /path/to/more_scenes
 ```
 
-Requires a WebGPU-capable browser (Chrome/Edge 113+, Safari 18+, or Firefox Nightly with WebGPU enabled) and runs with **zero server GPU**, **zero WebSocket frame streaming**, and **zero external CDN dependencies** (100% offline localhost):
+Open Studio on localhost or over HTTPS in a browser with WebGPU and `GPUCanvasContext.getConfiguration()`.
+When connecting from a phone, use HTTPS because a plain HTTP address on the local network does not provide a secure context.
 
 - **Single-Engine Client-Side WebGPU (`studio-wasm`):** Compiles `.studio` scenes, preloads companion textures/HDRIs via `extract_assets()`, renders direct-to-canvas 60 FPS WebGPU PBR / stylized / AOV passes (`lit`, `clay`, `wire`, `albedo`, `normal`, `rough`, `ao`, `curv`, `depth`, `direct`, `shadow`, `indirect`), and runs progressive client GPU compute **Path Tracing** (automatically dropping to fast raster while orbiting and resuming path-trace accumulation on release).
 - **Auto-Discovered 3D Resource Browser & Visual Gallery (`G`):** Recursively discovers `.studio` scenes (including nested folders like `examples/airship_bridge/`), companion images, and 3D meshes across one or more roots with live refresh, client-captured scene previews, category filtering, keyboard stepping (`[`/`]` or `J`/`K`), and an image lightbox.
 - **Live `.studio` IDE, 4D Timeline & Direct Browser Export:** Edit `.studio` code with `Ctrl/Cmd+Enter` live client recompilation, switch v2/v2.1 screens & named cameras, toggle Bloom & background modes, slice interiors with bidirectional `±X/±Y/±Z` section cuts, scrub/play 4D `timeline` animations, click **Verifier 2.0** findings to focus the camera directly onto problem coordinates, and export `.glb`, `.usda`, `.png`, or `.studio` directly from the browser.
-- **Responsive Mobile UI & Touch Gestures:** Adapts cleanly across desktop, tablet (`<= 1100px`), and mobile (`<= 768px`, down to `375px` portrait) with `100dvh`, `env(safe-area-inset-*)`, a mobile bottom tab bar (`3D View` / `Resources` / `Source` / `Inspector`), `>= 44px` touch targets, and multi-touch gestures (1-finger orbit, 2-finger pinch zoom & pan, single-tap BVH pick).
+- **Mobile controls** — Drag with one finger to orbit, move two fingers together to pan, and pinch to zoom around the point between them.
+  Tap a part to inspect it.
+  **Controls** opens the renderer, pass and camera settings.
+  **Expand** hides the surrounding workspace, and **Reset view** returns to the scene camera.
 
 #### Per-Example Custom Pages (Auto-Discovered)
 
@@ -136,6 +141,18 @@ spatial-studio export examples/v2_surveyor_transit.studio -o viewer.html
 # Exact BVH spatial query & incremental DAG benchmark
 spatial-studio query examples/v2_surveyor_transit.studio --path ""
 spatial-studio bench examples/b3_apothecary_workbench.studio
+```
+
+Open `viewer.html` directly in a WebGL2 browser.
+The file includes the scene and the same orbit, pan and zoom controls as Studio.
+Touch devices start with a stationary view.
+**Spin** toggles automatic rotation, **Clay** toggles shading and **Reset view** restores the starting camera.
+
+To check both viewers with Chrome and emulated touch, start the server, export a visible static scene, then run the following command.
+Use `--chrome` to override the executable and repeat `--flag=...` for browser-specific launch options.
+
+```bash
+uv run scripts/check_viewers.py 'http://127.0.0.1:8765/?resource=v2_surveyor_transit.studio' viewer.html
 ```
 
 ### 5. Python Agent API (Pure 5-Tool Default + Opt-In Look-Dev)

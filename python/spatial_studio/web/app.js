@@ -7,6 +7,7 @@
  * - Auto-discovers `.studio` scenes, companion assets, and custom pages via the zero-GPU server.
  */
 
+import { attachOrbit, framedFov } from "./orbit.js";
 import init, { StudioEngine, extract_assets } from "/static/wasm/studio_wasm.js";
 
 const $ = (id) => document.getElementById(id);
@@ -105,7 +106,6 @@ const state = {
 
   // Interaction & UI state
   isInteracting: false,
-  wheelTimer: 0,
   toastTimer: 0,
   customPageOpen: false,
   leftTab: "resources",
@@ -141,23 +141,6 @@ function fmtBytes(n) {
 function fmtVec(arr, digits = 3) {
   if (!Array.isArray(arr) || arr.length < 3) return "—";
   return `(${Number(arr[0]).toFixed(digits)}, ${Number(arr[1]).toFixed(digits)}, ${Number(arr[2]).toFixed(digits)})`;
-}
-
-function waitGpuDoneSafe(engine, timeoutMs = 2000) {
-  if (!engine || typeof engine.wait_gpu_done !== "function") {
-    return Promise.resolve();
-  }
-  let timer = 0;
-  return Promise.race([
-    Promise.resolve()
-      .then(() => engine.wait_gpu_done())
-      .catch(() => undefined),
-    new Promise((resolve) => {
-      timer = setTimeout(resolve, timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
 }
 
 function setGpuStatus(kind, text) {
@@ -302,7 +285,7 @@ function buildFrameParams(extra = {}) {
     pitch: state.camera.pitch,
     distance: state.camera.distance,
     target: state.camera.target,
-    fov: state.camera.fov,
+    fov: framedFov(state.camera, $("viewport")),
     ortho: state.camera.ortho,
     pass: state.pass,
     bloom: state.bloom,
@@ -413,6 +396,8 @@ function scheduleRender({ resetPt = false, captureThumb = false } = {}) {
   if (!state.engine || !state.meta) return;
   state.renderDirty = true;
   if (resetPt) {
+    // A marker in screen coordinates is only valid for the frame that was picked.
+    $("pickMarker").classList.add("hidden");
     state.renderNeedsResetPt = true;
     state.ptAccumDone = false;
   }
@@ -468,7 +453,7 @@ async function flushRenderFrame() {
       const samplesPerStep = state.emaPtMs > 28 ? 1 : 2;
       const t0 = performance.now();
       const step = state.engine.pathtrace_step(JSON.stringify(buildPathtraceParams(samplesPerStep)));
-      await waitGpuDoneSafe(state.engine);
+      await state.engine.wait_gpu_done();
       const gpuMs = performance.now() - t0;
       state.emaPtMs = state.emaPtMs > 0 ? state.emaPtMs * 0.7 + gpuMs * 0.3 : gpuMs;
       state.ptAccumDone = Boolean(step.done);
@@ -490,7 +475,7 @@ async function flushRenderFrame() {
     } else {
       const t0 = performance.now();
       state.engine.render_frame(JSON.stringify(buildFrameParams({ interactive })));
-      await waitGpuDoneSafe(state.engine);
+      await state.engine.wait_gpu_done();
       const gpuMs = performance.now() - t0;
 
       if (interactive) {
@@ -646,6 +631,7 @@ function syncControlsFromMeta(meta) {
   $("cameraCtrlWrap").classList.toggle("hidden", cams.length <= 1);
 
   // Timeline bounds
+  $("timelineBar").classList.toggle("static-scene", !meta.has_animation);
   const tr = Array.isArray(meta.time_range) && meta.time_range.length >= 2 ? meta.time_range : [0, 6];
   state.timeMax = Math.max(0.1, Number(tr[1]) || 6.0);
   state.fps = Number(meta.fps) || 24;
@@ -702,9 +688,6 @@ function compileAndRender({
       applyOrbitCamera(state.engine.default_camera(state.camera.cameraName));
     }
 
-    // Hide pick marker on recompile
-    $("pickMarker").classList.add("hidden");
-
     // Populate parts list
     state.parts = state.engine.list_parts() || [];
     renderPartsTree();
@@ -747,7 +730,7 @@ async function loadSceneResource(resourceId, { requestedScreen = null, switchToV
     syncCustomPageUi(doc);
     highlightActiveResourceCard();
 
-    if (switchToViewport && window.innerWidth <= 768) {
+    if (switchToViewport && mobileLayout()) {
       setMobileTab("viewport");
     }
 
@@ -921,6 +904,7 @@ function focusPart(part) {
     const diag = Math.hypot(sz[0], sz[1], sz[2]);
     state.camera.target = part.bounds.center.slice(0, 3);
     state.camera.distance = clamp(Math.max(diag * 1.9, 0.22), 0.1, sceneRadius() * 8);
+    if (mobileLayout()) setMobileTab("viewport");
     requestRender({ resetPt: true });
   }
   $("inspectorOutput").textContent = [
@@ -1013,7 +997,7 @@ async function runVerifier({ focusInspector = true } = {}) {
                   `[${g.kind}] ${g.part_a}${g.part_b ? ` <-> ${g.part_b}` : ""} · ${Number(g.worst_mm).toFixed(1)} mm (×${g.count})`,
               )
               .join("\n");
-      if (window.innerWidth <= 768) {
+      if (mobileLayout()) {
         setMobileTab("inspector");
       }
     }
@@ -1028,7 +1012,7 @@ function focusVerifyFinding(g) {
   if (Array.isArray(g.point) && g.point.length >= 3) {
     state.camera.target = g.point.slice(0, 3).map(Number);
     state.camera.distance = clamp(sceneRadius() * 0.65, 0.22, sceneRadius() * 1.8);
-    if (window.innerWidth <= 768) {
+    if (mobileLayout()) {
       setMobileTab("viewport");
     }
     scheduleRender({ resetPt: true });
@@ -1397,6 +1381,8 @@ function openCustomPage() {
   const sep = doc.custom_page.url.includes("?") ? "&" : "?";
   $("customPageFrame").src = `${doc.custom_page.url}${sep}resource=${encodeURIComponent(doc.id)}&embedded=1`;
   $("customPageFrame").classList.remove("hidden");
+  showTools(false);
+  $("mobileResetBtn").disabled = true;
   $("toggleCustomPageBtn").classList.add("active");
   $("toggleCustomPageBtn").textContent = "✕ Close Page";
   state.customPageOpen = true;
@@ -1405,6 +1391,7 @@ function openCustomPage() {
 function closeCustomPage() {
   if (!state.customPageOpen) return;
   state.customPageOpen = false;
+  $("mobileResetBtn").disabled = false;
   $("customPageFrame").classList.add("hidden");
   $("customPageFrame").src = "about:blank";
   $("toggleCustomPageBtn").classList.remove("active");
@@ -1413,6 +1400,21 @@ function closeCustomPage() {
 }
 
 // ---- Tabs & Mobile Navigation ----
+
+function mobileLayout() {
+  return getComputedStyle(document.querySelector(".view-actions")).display !== "none";
+}
+
+function setExpanded(expanded) {
+  document.body.classList.toggle("expanded", expanded);
+  $("focusBtn").setAttribute("aria-pressed", String(expanded));
+  $("focusBtn").textContent = expanded ? "Exit" : "Expand";
+}
+
+function showTools(open) {
+  $("toolsBtn").setAttribute("aria-expanded", String(open));
+  $("renderTools").classList.toggle("open", open);
+}
 
 function setLeftTab(tab) {
   state.leftTab = tab;
@@ -1425,6 +1427,8 @@ function setLeftTab(tab) {
 }
 
 function setMobileTab(tab) {
+  showTools(false);
+  if (tab !== "viewport") setExpanded(false);
   state.mobileTab = tab;
   document.body.dataset.mobileTab = tab;
   document.querySelectorAll(".mobile-tab").forEach((btn) => {
@@ -1488,6 +1492,7 @@ async function compileFromEditor() {
       seq,
     });
     if (ok && seq === state.loadSeq) {
+      if (mobileLayout()) setMobileTab("viewport");
       showToast("Compiled cleanly on client WebGPU.", "ok", 2200);
     }
   } finally {
@@ -1536,36 +1541,7 @@ async function toggleBakedAo() {
 // ---- Mouse & Multi-Touch Viewport Controls ----
 
 function attachViewportGestures() {
-  const stage = $("viewportStage");
   const canvas = $("viewport");
-  const pointers = new Map();
-  let downPos = null;
-  let downTime = 0;
-  let moved = false;
-  let dragButton = 0;
-  let pinchDist = 0;
-  let pinchMid = null;
-
-  function panByPixels(dx, dy) {
-    const rect = canvas.getBoundingClientRect();
-    const yr = (state.camera.yaw * Math.PI) / 180;
-    const pr = (state.camera.pitch * Math.PI) / 180;
-    const fx = -Math.sin(yr) * Math.cos(pr);
-    const fy = -Math.sin(pr);
-    const fz = -Math.cos(yr) * Math.cos(pr);
-    const rx = Math.cos(yr);
-    const rz = -Math.sin(yr);
-    const ux = -rz * fy;
-    const uy = rz * fx - rx * fz;
-    const uz = rx * fy;
-    const scale =
-      (2 * state.camera.distance * Math.tan((state.camera.fov * Math.PI) / 360)) /
-      Math.max(rect.height, 1);
-    state.camera.target[0] += (-dx * rx + dy * ux) * scale;
-    state.camera.target[1] += dy * uy * scale;
-    state.camera.target[2] += (-dx * rz + dy * uz) * scale;
-  }
-
   function doPick(clientX, clientY) {
     if (!state.engine || !state.meta) return;
     const rect = canvas.getBoundingClientRect();
@@ -1593,128 +1569,40 @@ function attachViewportGestures() {
     }
   }
 
-  canvas.addEventListener("pointerdown", (e) => {
-    if (state.customPageOpen || !state.engine) return;
-    cancelScheduledThumbnail();
-    canvas.setPointerCapture(e.pointerId);
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size === 1) {
-      downPos = { x: e.clientX, y: e.clientY };
-      downTime = performance.now();
-      moved = false;
-      dragButton = e.button;
-      pinchDist = 0;
-      pinchMid = null;
-    } else if (pointers.size === 2) {
-      moved = true;
-      const pts = Array.from(pointers.values());
-      pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      pinchMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
-    }
-    state.isInteracting = true;
-    if (state.renderer === "pathtrace") {
-      stopPathtraceLoop();
-    }
-  });
-
-  canvas.addEventListener("pointermove", (e) => {
-    if (!pointers.has(e.pointerId) || !state.engine) return;
-    const prev = pointers.get(e.pointerId);
-    const dx = e.clientX - prev.x;
-    const dy = e.clientY - prev.y;
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (pointers.size === 1) {
-      if (downPos && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) {
-        moved = true;
-      }
-      if (dragButton === 2 || dragButton === 1 || e.shiftKey) {
-        panByPixels(dx, dy);
-      } else {
-        state.camera.yaw -= dx * 0.42;
-        state.camera.pitch = clamp(state.camera.pitch + dy * 0.38, -89.0, 89.0);
-      }
-      scheduleRender({ resetPt: true });
-    } else if (pointers.size === 2) {
-      const pts = Array.from(pointers.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
-      if (pinchDist > 4 && dist > 4) {
-        const r = sceneRadius();
-        state.camera.distance = clamp(
-          state.camera.distance * (pinchDist / dist),
-          Math.max(0.05, r * 0.1),
-          Math.max(50, r * 30),
-        );
-      }
-      if (pinchMid) {
-        panByPixels(mid.x - pinchMid.x, mid.y - pinchMid.y);
-      }
-      pinchDist = dist;
-      pinchMid = mid;
-      scheduleRender({ resetPt: true });
-    }
-  });
-
-  const endPointer = (e) => {
-    const wasSingle = pointers.size === 1;
-    pointers.delete(e.pointerId);
-    if (pointers.size < 2) {
-      pinchDist = 0;
-      pinchMid = null;
-    }
-    if (pointers.size === 0) {
-      const elapsed = performance.now() - downTime;
-      state.isInteracting = false;
-      if (wasSingle && !moved && elapsed < 360 && dragButton === 0) {
-        doPick(e.clientX, e.clientY);
-        if (state.renderScale < 0.999 || state.renderer === "pathtrace") {
-          scheduleRender({ resetPt: false });
-        }
-      } else {
-        // Restore full native resolution + bloom settle frame
-        scheduleRender({ resetPt: true, captureThumb: false });
-      }
-    }
-  };
-
-  canvas.addEventListener("pointerup", endPointer);
-  canvas.addEventListener("pointercancel", endPointer);
-  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-
-  stage.addEventListener(
-    "wheel",
-    (e) => {
-      if (state.customPageOpen || !state.engine) return;
-      e.preventDefault();
+  attachOrbit(canvas, state.camera, {
+    radius: sceneRadius,
+    enabled: () => state.meta && !state.customPageOpen,
+    start() {
       cancelScheduledThumbnail();
-      const r = sceneRadius();
-      const factor = Math.exp(e.deltaY * 0.0012);
-      state.camera.distance = clamp(
-        state.camera.distance * factor,
-        Math.max(0.05, r * 0.1),
-        Math.max(50, r * 30),
-      );
       state.isInteracting = true;
-      if (state.renderer === "pathtrace") stopPathtraceLoop();
-      scheduleRender({ resetPt: true });
-      if (state.wheelTimer) clearTimeout(state.wheelTimer);
-      state.wheelTimer = setTimeout(() => {
-        state.wheelTimer = 0;
-        state.isInteracting = false;
-        scheduleRender({ resetPt: true });
-      }, 140);
     },
-    { passive: false },
-  );
+    change() {
+      scheduleRender({ resetPt: true });
+    },
+    end() {
+      state.isInteracting = false;
+      scheduleRender();
+    },
+    pick: doPick,
+  });
 }
 
 // ---- Wire UI Events ----
 
 function wireUiEvents() {
+  $("toolsBtn").addEventListener("click", () => showTools(!$("renderTools").classList.contains("open")));
+  $("focusBtn").addEventListener("click", () => {
+    showTools(false);
+    setExpanded(!document.body.classList.contains("expanded"));
+  });
+  $("mobileResetBtn").addEventListener("click", () => {
+    showTools(false);
+    $("resetCamBtn").click();
+  });
+  $("viewportStage").addEventListener("pointerdown", () => showTools(false));
   // Left tabs
   document.querySelectorAll("[data-left-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => setLeftTab(btn.dataset.leftTab));
+    btn.addEventListener("click", () => mobileLayout() ? setMobileTab(btn.dataset.leftTab) : setLeftTab(btn.dataset.leftTab));
   });
 
   // Mobile bottom tabs
@@ -1960,14 +1848,14 @@ function wireUiEvents() {
     const canvas = $("viewport");
     if (!canvas || !state.meta || !state.engine) return;
     if (state.gpuBusy) {
-      await waitGpuDoneSafe(state.engine);
+      await state.engine.wait_gpu_done();
     }
     if (state.renderer === "raster") {
       state.gpuBusy = true;
       try {
         syncCanvasSize(1.0);
         state.engine.render_frame(JSON.stringify(buildFrameParams({ interactive: false })));
-        await waitGpuDoneSafe(state.engine);
+        await state.engine.wait_gpu_done();
       } finally {
         state.gpuBusy = false;
       }
@@ -1996,6 +1884,8 @@ function wireUiEvents() {
     if (e.key === "Escape") {
       if (!$("assetLightbox").classList.contains("hidden")) closeAssetLightbox();
       else if (!$("galleryOverlay").classList.contains("hidden")) closeGallery();
+      else if ($("renderTools").classList.contains("open")) showTools(false);
+      else if (document.body.classList.contains("expanded")) setExpanded(false);
       else if (state.customPageOpen) closeCustomPage();
       return;
     }
@@ -2045,7 +1935,9 @@ async function boot() {
   if (!navigator.gpu) {
     showWebGpuError(
       "Client-Side WebGPU Not Available",
-      "navigator.gpu is undefined in this browser context. Use Chrome 113+, Edge 113+, or Safari 18+ (over localhost or HTTPS) with WebGPU enabled.",
+      window.isSecureContext
+        ? "This browser does not provide navigator.gpu. Check the browser’s WebGPU support and graphics settings."
+        : "Use HTTPS when connecting from another device. WebGPU requires a secure context.",
     );
   } else {
     try {

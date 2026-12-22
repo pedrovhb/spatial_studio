@@ -356,7 +356,9 @@ def test_mobile_responsive_ui_touch_and_dom_integrity() -> None:
         assert "StudioEngine" in app_js and "extract_assets" in app_js
         assert "pathtrace_step" in app_js and "render_frame" in app_js
         assert "export_glb" in app_js and "export_usda" in app_js
-        assert "pointerdown" in app_js and "pointermove" in app_js
+        assert "attachOrbit" in app_js
+        orbit_js = client.get("/static/orbit.js").text
+        assert "pointerdown" in orbit_js and "pointermove" in orbit_js
 
         # Responsiveness architecture: coalesced RAF, GPU backpressure, adaptive scale, yieldPaint, AO toggle
         assert "wait_gpu_done" in app_js and "gpuBusy" in app_js

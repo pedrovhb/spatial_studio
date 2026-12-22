@@ -398,17 +398,20 @@ fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
     let pbr = evalMaterial(i.matId, i.meshId, i.local, i.world, n, i.uv, i.aoCurv.x, i.aoCurv.y);
     if (pbr.alpha_cut > 0.0 && pbr.alpha < pbr.alpha_cut) { discard; }
 
+    // Evaluate derivatives in uniform control flow even across material boundaries.
+    let dx = dpdx(i.world);
+    let dy = dpdy(i.world);
+    let duv1 = dpdx(i.uv);
+    let duv2 = dpdy(i.uv);
+    let db = vec2f(dpdx(pbr.bump), dpdy(pbr.bump));
+
     // Screen-space UV Jacobian tangent-space normal mapping (OpenGL tangent convention: +X right, +Y up, +Z out)
     if (pbr.has_normal_map > 0.5 && pbr.normal_strength > 1e-4) {
-        let dp1 = dpdx(i.world);
-        let dp2 = dpdy(i.world);
-        let duv1 = dpdx(i.uv);
-        let duv2 = dpdy(i.uv);
         let det_uv = duv1.x * duv2.y - duv1.y * duv2.x;
         if (abs(det_uv) > 1e-10) {
             let inv_det = 1.0 / det_uv;
-            let t_raw = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
-            let b_raw = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+            let t_raw = (dx * duv2.y - dy * duv1.y) * inv_det;
+            let b_raw = (dy * duv1.x - dx * duv2.x) * inv_det;
             let t_perp = t_raw - n * dot(n, t_raw);
             let b_perp = b_raw - n * dot(n, b_raw);
             if (length(t_perp) > 1e-6 && length(b_perp) > 1e-6) {
@@ -423,9 +426,6 @@ fn sampleEnvIBL(dir: vec3f, rough: f32) -> vec3f {
 
     // Screen-space derivative bump mapping
     if (abs(pbr.bump_scale) > 1e-6) {
-        let dx = dpdx(i.world);
-        let dy = dpdy(i.world);
-        let db = vec2f(dpdx(pbr.bump), dpdy(pbr.bump));
         let a = cross(dy, n);
         let b = cross(n, dx);
         let det = dot(dx, a);

@@ -8,6 +8,7 @@
  * adaptive interactive resolution scaling, and non-blocking `yieldPaint()` scene compilation.
  */
 
+import { attachOrbit, framedFov } from "./orbit.js";
 import init, { StudioEngine, extract_assets } from "/static/wasm/studio_wasm.js";
 
 let _wasmReadyPromise = null;
@@ -92,23 +93,6 @@ function _triggerDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function _waitGpuDoneSafe(engine, timeoutMs = 2000) {
-  if (!engine || typeof engine.wait_gpu_done !== "function") {
-    return Promise.resolve();
-  }
-  let timer = 0;
-  return Promise.race([
-    Promise.resolve()
-      .then(() => engine.wait_gpu_done())
-      .catch(() => undefined),
-    new Promise((resolve) => {
-      timer = setTimeout(resolve, timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
 /**
  * Initialize a client-WebGPU Spatial Studio interactive page bound to `canvas`.
  *
@@ -130,7 +114,7 @@ export async function createStudioPage(canvas, options = {}) {
   }
   if (!navigator.gpu) {
     throw new Error(
-      "WebGPU is not available in this browser. Enable WebGPU in Chrome 113+, Edge 113+, or Safari 18+.",
+      "WebGPU is unavailable. Open this page over localhost or HTTPS in a WebGPU-enabled browser.",
     );
   }
 
@@ -164,7 +148,6 @@ export async function createStudioPage(canvas, options = {}) {
     ptDenoise: true,
     ptAccumDone: false,
     interacting: false,
-    wheelTimer: 0,
     disposed: false,
 
     // Coalesced RAF + GPU backpressure + adaptive resolution
@@ -245,7 +228,7 @@ export async function createStudioPage(canvas, options = {}) {
       pitch: camera.pitch,
       distance: camera.distance,
       target: camera.target,
-      fov: camera.fov,
+      fov: framedFov(camera, canvas),
       ortho: camera.ortho,
       pass: state.pass,
       bloom: state.bloom,
@@ -310,7 +293,7 @@ export async function createStudioPage(canvas, options = {}) {
             }),
           ),
         );
-        await _waitGpuDoneSafe(engine);
+        await engine.wait_gpu_done();
         if (state.disposed) return;
         const gpuMs = performance.now() - t0;
         state.emaPtMs = state.emaPtMs > 0 ? state.emaPtMs * 0.7 + gpuMs * 0.3 : gpuMs;
@@ -321,7 +304,7 @@ export async function createStudioPage(canvas, options = {}) {
       } else {
         const t0 = performance.now();
         engine.render_frame(JSON.stringify(buildParams({ interactive, ...overrides })));
-        await _waitGpuDoneSafe(engine);
+        await engine.wait_gpu_done();
         if (state.disposed) return;
         const gpuMs = performance.now() - t0;
         if (interactive) {
@@ -397,149 +380,22 @@ export async function createStudioPage(canvas, options = {}) {
   });
   resizeObserver.observe(canvas);
 
-  // Unified pointer + multi-touch orbit, pan, pinch-zoom & tap-pick
-  const pointers = new Map();
-  let downPos = null;
-  let downTime = 0;
-  let moved = false;
-  let dragButton = 0;
-  let pinchDist = 0;
-  let pinchMid = null;
-
-  function panByPixels(dx, dy) {
-    const rect = canvas.getBoundingClientRect();
-    const yr = (camera.yaw * Math.PI) / 180;
-    const pr = (camera.pitch * Math.PI) / 180;
-    const fx = -Math.sin(yr) * Math.cos(pr);
-    const fy = -Math.sin(pr);
-    const fz = -Math.cos(yr) * Math.cos(pr);
-    const rx = Math.cos(yr);
-    const rz = -Math.sin(yr);
-    const ux = -rz * fy;
-    const uy = rz * fx - rx * fz;
-    const uz = rx * fy;
-    const scale =
-      (2 * camera.distance * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(rect.height, 1);
-    camera.target[0] += (-dx * rx + dy * ux) * scale;
-    camera.target[1] += dy * uy * scale;
-    camera.target[2] += (-dx * rz + dy * uz) * scale;
-  }
-
-  function onPointerDown(e) {
-    canvas.setPointerCapture(e.pointerId);
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size === 1) {
-      downPos = { x: e.clientX, y: e.clientY };
-      downTime = performance.now();
-      moved = false;
-      dragButton = e.button;
-      pinchDist = 0;
-      pinchMid = null;
-    } else if (pointers.size === 2) {
-      moved = true;
-      const pts = Array.from(pointers.values());
-      pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      pinchMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
-    }
-    state.interacting = true;
-  }
-
-  function onPointerMove(e) {
-    if (!pointers.has(e.pointerId)) return;
-    const prev = pointers.get(e.pointerId);
-    const dx = e.clientX - prev.x;
-    const dy = e.clientY - prev.y;
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (pointers.size === 1) {
-      if (downPos && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) {
-        moved = true;
-      }
-      if (dragButton === 2 || dragButton === 1 || e.shiftKey) {
-        panByPixels(dx, dy);
-      } else {
-        camera.yaw -= dx * 0.42;
-        camera.pitch = _clamp(camera.pitch + dy * 0.38, -89.0, 89.0);
-      }
-      scheduleRender({ resetPt: true });
-    } else if (pointers.size === 2) {
-      const pts = Array.from(pointers.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
-      if (pinchDist > 4 && dist > 4) {
-        const radius = (meta && meta.bounds && meta.bounds.radius) || 1.0;
-        camera.distance = _clamp(
-          camera.distance * (pinchDist / dist),
-          Math.max(0.05, radius * 0.12),
-          Math.max(50, radius * 25),
-        );
-      }
-      if (pinchMid) {
-        panByPixels(mid.x - pinchMid.x, mid.y - pinchMid.y);
-      }
-      pinchDist = dist;
-      pinchMid = mid;
-      scheduleRender({ resetPt: true });
-    }
-  }
-
-  function onPointerUp(e) {
-    const wasSingle = pointers.size === 1;
-    pointers.delete(e.pointerId);
-    if (pointers.size < 2) {
-      pinchDist = 0;
-      pinchMid = null;
-    }
-    if (pointers.size === 0) {
-      const elapsed = performance.now() - downTime;
+  const detachOrbit = attachOrbit(canvas, camera, {
+    radius: () => meta.bounds.radius || 1,
+    start() { state.interacting = true; },
+    change() { scheduleRender({ resetPt: true }); },
+    end() {
       state.interacting = false;
-      if (wasSingle && !moved && elapsed < 360 && dragButton === 0) {
-        const rect = canvas.getBoundingClientRect();
-        const nx = (e.clientX - rect.left) / Math.max(rect.width, 1);
-        const ny = (e.clientY - rect.top) / Math.max(rect.height, 1);
-        const pick = engine.pick(nx, ny, JSON.stringify(buildParams({ interactive: false })));
-        if (typeof options.onPick === "function") {
-          options.onPick(pick);
-        }
-        if (state.renderScale < 0.999) {
-          scheduleRender({ resetPt: false });
-        }
-      } else {
-        // Restore full native resolution + bloom settle frame (or resume PT)
-        scheduleRender({ resetPt: true });
-      }
-    }
-  }
-
-  function onWheel(e) {
-    e.preventDefault();
-    const radius = (meta && meta.bounds && meta.bounds.radius) || 1.0;
-    const factor = Math.exp(e.deltaY * 0.0012);
-    camera.distance = _clamp(
-      camera.distance * factor,
-      Math.max(0.05, radius * 0.12),
-      Math.max(50, radius * 25),
-    );
-    state.interacting = true;
-    scheduleRender({ resetPt: true });
-    if (state.wheelTimer) clearTimeout(state.wheelTimer);
-    state.wheelTimer = setTimeout(() => {
-      state.wheelTimer = 0;
-      state.interacting = false;
-      scheduleRender({ resetPt: true });
-    }, 140);
-  }
-
-  function onContextMenu(e) {
-    e.preventDefault();
-  }
-
-  canvas.addEventListener("pointerdown", onPointerDown);
-  canvas.addEventListener("pointermove", onPointerMove);
-  canvas.addEventListener("pointerup", onPointerUp);
-  canvas.addEventListener("pointercancel", onPointerUp);
-  canvas.addEventListener("wheel", onWheel, { passive: false });
-  canvas.addEventListener("contextmenu", onContextMenu);
+      scheduleRender();
+    },
+    pick(x, y) {
+      if (!options.onPick) return;
+      const rect = canvas.getBoundingClientRect();
+      const nx = (x - rect.left) / rect.width;
+      const ny = (y - rect.top) / rect.height;
+      options.onPick(engine.pick(nx, ny, JSON.stringify(buildParams({ interactive: false }))));
+    },
+  });
 
   const handle = {
     engine,
@@ -636,7 +492,7 @@ export async function createStudioPage(canvas, options = {}) {
       if (!state.pathtracing) {
         syncCanvasSize(1.0);
         engine.render_frame(JSON.stringify(buildParams({ interactive: false })));
-        await _waitGpuDoneSafe(engine);
+        await engine.wait_gpu_done();
       }
       canvas.toBlob((blob) => {
         if (blob) _triggerDownload(blob, filename || `${stem}.png`);
@@ -649,17 +505,8 @@ export async function createStudioPage(canvas, options = {}) {
         cancelAnimationFrame(state.renderRafId);
         state.renderRafId = 0;
       }
-      if (state.wheelTimer) {
-        clearTimeout(state.wheelTimer);
-        state.wheelTimer = 0;
-      }
       resizeObserver.disconnect();
-      canvas.removeEventListener("pointerdown", onPointerDown);
-      canvas.removeEventListener("pointermove", onPointerMove);
-      canvas.removeEventListener("pointerup", onPointerUp);
-      canvas.removeEventListener("pointercancel", onPointerUp);
-      canvas.removeEventListener("wheel", onWheel);
-      canvas.removeEventListener("contextmenu", onContextMenu);
+      detachOrbit();
       try {
         engine.free();
       } catch (_) {

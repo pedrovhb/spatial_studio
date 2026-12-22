@@ -98,6 +98,12 @@
 
     <!-- CENTER PANE: Client-Side WebGPU 3D Viewport, Custom Page Frame & 4D Timeline -->
     <section class="pane pane-center" data-pane="viewport">
+      <div class="view-actions">
+        <button id="toolsBtn" class="btn" aria-expanded="false" aria-controls="renderTools">Controls</button>
+        <button id="mobileResetBtn" class="btn">Reset view</button>
+        <button id="focusBtn" class="btn" aria-pressed="false">Expand</button>
+      </div>
+      <div id="renderTools">
       <div class="viewport-toolbar">
         <div class="toolbar-left scroll-x">
           <div class="mode-group" id="rendererGroup" role="group" aria-label="Renderer mode">
@@ -202,6 +208,7 @@
           Run Verify
         </button>
       </div>
+      </div>
 
       <!-- Single Client WebGPU Viewport Stage -->
       <div id="viewportStage" class="viewport-stage">
@@ -213,7 +220,7 @@
           <h2 id="webgpuErrorTitle">Client-Side WebGPU Required</h2>
           <p class="webgpu-error-desc">
             Spatial Studio renders directly on your browser GPU via WebGPU + WebAssembly with zero server GPU load.
-            Please open this page in a WebGPU-enabled browser (Chrome 113+, Edge 113+, or Safari 18+ with WebGPU enabled).
+            Open this page over localhost or HTTPS in a WebGPU-enabled browser.
           </p>
           <pre id="webgpuErrorMessage" class="webgpu-error-detail"></pre>
         </div>
@@ -229,7 +236,8 @@
         <div id="toastBanner" class="toast-banner hidden" role="status"></div>
 
         <div id="viewportHint" class="viewport-hint">
-          Drag / 1-Finger: Orbit · Shift/Right/2-Finger: Pan · Wheel/Pinch: Zoom · Click/Tap: Pick
+          <span>Drag to orbit · Shift-drag to pan · Scroll to zoom · Click to pick</span>
+          <span>Drag to orbit · Two fingers to pan and pinch · Tap to pick</span>
         </div>
 
         <div id="loadingOverlay" class="loading-overlay hidden">
@@ -312,7 +320,7 @@
     </section>
   </main>
 
-  <!-- Mobile Bottom Navigation Bar (<= 768px) -->
+  <!-- Mobile Bottom Navigation Bar -->
   <nav class="mobile-tabbar" aria-label="Mobile workspace sections">
     <button class="mobile-tab active" data-mobile-nav="viewport">
       <span class="mtab-icon">◈</span>
