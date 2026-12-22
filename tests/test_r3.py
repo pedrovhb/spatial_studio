@@ -6,11 +6,9 @@ import io
 import json
 
 import numpy as np
-from fastapi.testclient import TestClient
 from PIL import Image
 
 from spatial_studio import ImageGenConfig, StudioSession
-from spatial_studio.server.app import create_app
 
 
 def _png_array(png: bytes) -> np.ndarray:
@@ -135,19 +133,13 @@ scene closeup extends detailed {
     assert not r_bad.ok
     assert "does_not_exist" in r_bad.text
 
-    # REST API check for `camera` & `no_bloom`
-    app = create_app(width=128, height=128, bake_ao_rays=2)
-    with TestClient(app) as client:
-        rb = client.post("/api/sessions/r3cam/build", json={"code": src, "render": False})
-        assert rb.status_code == 200 and rb.json()["ok"]
-        rv = client.post(
-            "/api/sessions/r3cam/view",
-            json={"screen": "closeup", "camera": "hero", "no_bloom": True},
-        )
-        assert rv.status_code == 200
-        body = rv.json()
-        assert body["ok"], body
-        assert "hero" in body["stats"]["cameras"]
+    # Tool-dispatch API check for `camera` & `no_bloom`
+    r_disp = session.dispatch(
+        "view",
+        {"screen": "closeup", "camera": "hero", "no_bloom": True},
+    )
+    assert r_disp.ok, r_disp.text
+    assert "hero" in r_disp.stats["cameras"]
 
 
 def test_r3_parameterized_materials_memoization_and_pick() -> None:

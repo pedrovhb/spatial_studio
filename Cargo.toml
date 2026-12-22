@@ -10,6 +10,7 @@ members = [
     "crates/studio-export",
     "crates/studio-cli",
     "crates/studio-py",
+    "crates/studio-wasm",
 ]
 
 [workspace.package]

@@ -1,0 +1,31 @@
+/* tslint:disable */
+/* eslint-disable */
+export const memory: WebAssembly.Memory;
+export const __wbg_studioengine_free: (a: number, b: number) => void;
+export const extract_assets: (a: number, b: number) => any;
+export const studioengine_clear_assets: (a: number) => void;
+export const studioengine_compile: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+export const studioengine_create: (a: any) => any;
+export const studioengine_default_camera: (a: number, b: number, c: number) => any;
+export const studioengine_export_glb: (a: number) => [number, number, number, number];
+export const studioengine_export_usda: (a: number) => [number, number, number, number];
+export const studioengine_list_parts: (a: number) => any;
+export const studioengine_pathtrace_step: (a: number, b: number, c: number) => [number, number, number];
+export const studioengine_pick: (a: number, b: number, c: number, d: number, e: number) => any;
+export const studioengine_render_frame: (a: number, b: number, c: number) => [number, number];
+export const studioengine_reset_pathtrace: (a: number) => void;
+export const studioengine_resize: (a: number, b: number, c: number) => void;
+export const studioengine_set_asset: (a: number, b: number, c: number, d: number, e: number) => void;
+export const studioengine_set_time: (a: number, b: number) => [number, number, number];
+export const studioengine_verify: (a: number) => [number, number, number];
+export const wasm_bindgen_12ff948e0eb7a015___convert__closures_____invoke___js_sys_dfa499167ebd7008___Function_fn_wasm_bindgen_12ff948e0eb7a015___JsValue_____wasm_bindgen_12ff948e0eb7a015___sys__Undefined___js_sys_dfa499167ebd7008___Function_fn_wasm_bindgen_12ff948e0eb7a015___JsValue_____wasm_bindgen_12ff948e0eb7a015___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+export const wasm_bindgen_12ff948e0eb7a015___convert__closures_____invoke___wasm_bindgen_12ff948e0eb7a015___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_12ff948e0eb7a015___JsError___true_: (a: number, b: number, c: any) => [number, number];
+export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
+export const __wbindgen_exn_store: (a: number) => void;
+export const __externref_table_alloc: () => number;
+export const __wbindgen_externrefs: WebAssembly.Table;
+export const __wbindgen_destroy_closure: (a: number, b: number) => void;
+export const __externref_table_dealloc: (a: number) => void;
+export const __wbindgen_start: () => void;

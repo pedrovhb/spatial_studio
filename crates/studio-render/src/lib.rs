@@ -4,12 +4,17 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+#[cfg(not(target_arch = "wasm32"))]
 use image::{ImageBuffer, Rgb, RgbImage};
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
 use studio_geom::bvh::Aabb;
 use studio_geom::{MeshSurfaceStats, Vertex};
 use studio_ir::{CompiledWorld, LightIr, MaterialIr, ResponseIr, ResponseMode, View};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 use wgpu::util::DeviceExt;
 
 pub const COMMON_WGSL: &str = include_str!("common.wgsl");
@@ -296,7 +301,20 @@ struct PackedScene {
     batches: Vec<DrawBatch>,
 }
 
+/// Optional per-frame presentation overrides for interactive viewport controls.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderOverrides {
+    /// Override post-process bloom strength (`Some(0.0)` disables bloom).
+    pub bloom: Option<f32>,
+    /// Override background clear/sky RGB color (linear `[0, 1]`).
+    pub bg_color: Option<[f32; 3]>,
+    /// Override whether HDRI environment map is drawn as skybox background.
+    pub env_bg: Option<bool>,
+}
+
 struct PipelineSet {
+    module: wgpu::ShaderModule,
+    layout_finish: wgpu::PipelineLayout,
     sun_shadow: wgpu::RenderPipeline,
     local_shadow: wgpu::RenderPipeline,
     opaque: wgpu::RenderPipeline,
@@ -305,13 +323,21 @@ struct PipelineSet {
     bloom_prefilter: wgpu::RenderPipeline,
     bloom_blur_h: wgpu::RenderPipeline,
     bloom_blur_v: wgpu::RenderPipeline,
-    finish: wgpu::RenderPipeline,
+    finish_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     bgl_shadow: wgpu::BindGroupLayout,
     bgl_scene: wgpu::BindGroupLayout,
     bgl_bloom_prefilter: wgpu::BindGroupLayout,
     bgl_bloom_blur: wgpu::BindGroupLayout,
     bgl_finish: wgpu::BindGroupLayout,
     bgl_local_shadow: wgpu::BindGroupLayout,
+}
+
+impl PipelineSet {
+    fn ensure_finish_pipeline(&mut self, dev: &wgpu::Device, format: wgpu::TextureFormat) {
+        self.finish_pipelines
+            .entry(format)
+            .or_insert_with(|| create_finish_pipeline(dev, &self.module, &self.layout_finish, format));
+    }
 }
 
 pub struct GpuContext {
@@ -321,16 +347,19 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Result<Self> {
         Self::create_with_limits(None)
     }
 
     /// Create a GPU context restricted strictly to WebGPU default limits
     /// (`maxColorAttachmentBytesPerSample = 32`, `maxStorageBuffersPerShaderStage = 8`, etc.).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_default_limits() -> Result<Self> {
         Self::create_with_limits(Some(wgpu::Limits::default()))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn create_with_limits(explicit_limits: Option<wgpu::Limits>) -> Result<Self> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -366,6 +395,107 @@ impl GpuContext {
             adapter_name: format!("{} ({:?})", info.name, info.backend),
         })
     }
+
+    /// Async client-side browser WebGPU context + configured `<canvas>` surface.
+    /// Uses `Backends::BROWSER_WEBGPU` exclusively (no WebGL fallback) and selects a non-sRGB
+    /// surface format (`Bgra8Unorm` / `Rgba8Unorm`) so `fsFinish`'s sRGB output matches native
+    /// rendering with zero double-gamma.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn new_for_canvas(
+        canvas: web_sys::HtmlCanvasElement,
+    ) -> Result<(Self, wgpu::Surface<'static>, wgpu::SurfaceConfiguration)> {
+        let width = canvas.width().max(1);
+        let height = canvas.height().max(1);
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU,
+            ..Default::default()
+        });
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(|e| RenderError::Device(format!("Failed to create WebGPU canvas surface: {e}")))?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or(RenderError::NoAdapter)?;
+
+        let info = adapter.get_info();
+        // Request WebGPU default limits (intersected with adapter limits for maximum compatibility).
+        let default_limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        let (device, queue) = match adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("spatial-studio-webgpu"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: adapter.limits(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(_) => adapter
+                .request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("spatial-studio-webgpu"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: default_limits,
+                        memory_hints: wgpu::MemoryHints::Performance,
+                    },
+                    None,
+                )
+                .await
+                .map_err(|e| RenderError::Device(e.to_string()))?,
+        };
+
+        let caps = surface.get_capabilities(&adapter);
+        // `fsFinish` already emits gamma-encoded sRGB; pick non-sRGB Bgra8Unorm/Rgba8Unorm to avoid double-gamma.
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+            .or_else(|| caps.formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+        let alpha_mode = caps
+            .alpha_modes
+            .iter()
+            .copied()
+            .find(|m| matches!(m, wgpu::CompositeAlphaMode::Opaque))
+            .or_else(|| caps.alpha_modes.first().copied())
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+
+        let name = if info.name.is_empty() {
+            format!("{:?}", info.backend)
+        } else {
+            format!("{} ({:?})", info.name, info.backend)
+        };
+        Ok((
+            Self {
+                device,
+                queue,
+                adapter_name: name,
+            },
+            surface,
+            config,
+        ))
+    }
 }
 
 pub struct WgpuRenderer {
@@ -385,15 +515,25 @@ pub struct WgpuRenderer {
     gbuf_tex: wgpu::Texture,
     bloom_a: wgpu::Texture,
     bloom_b: wgpu::Texture,
+    #[cfg(not(target_arch = "wasm32"))]
     out_tex: wgpu::Texture,
     pipelines: HashMap<String, PipelineSet>,
     packed: Option<PackedScene>,
 }
 
 impl WgpuRenderer {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let ctx = GpuContext::new()?;
         Self::with_context(ctx, width, height)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
     }
 
     pub fn pipeline_cache_len(&self) -> usize {
@@ -450,7 +590,13 @@ impl WgpuRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let width = width.max(1);
+        let height = height.max(1);
+        #[cfg(not(target_arch = "wasm32"))]
         let (depth_tex, msaa_color, msaa_gbuf, hdr_tex, gbuf_tex, bloom_a, bloom_b, out_tex) =
+            create_targets(dev, width, height);
+        #[cfg(target_arch = "wasm32")]
+        let (depth_tex, msaa_color, msaa_gbuf, hdr_tex, gbuf_tex, bloom_a, bloom_b, _out_tex) =
             create_targets(dev, width, height);
         Ok(Self {
             ctx,
@@ -469,6 +615,7 @@ impl WgpuRenderer {
             gbuf_tex,
             bloom_a,
             bloom_b,
+            #[cfg(not(target_arch = "wasm32"))]
             out_tex,
             pipelines: HashMap::new(),
             packed: None,
@@ -476,12 +623,14 @@ impl WgpuRenderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
         if self.width == width && self.height == height {
             return;
         }
         self.width = width;
         self.height = height;
-        let (d, m, mg, h, g, ba, bb, o) = create_targets(&self.ctx.device, width, height);
+        let (d, m, mg, h, g, ba, bb, _o) = create_targets(&self.ctx.device, width, height);
         self.depth_tex = d;
         self.msaa_color = m;
         self.msaa_gbuf = mg;
@@ -489,19 +638,26 @@ impl WgpuRenderer {
         self.gbuf_tex = g;
         self.bloom_a = ba;
         self.bloom_b = bb;
-        self.out_tex = o;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.out_tex = _o;
+        }
     }
 
-    /// Render a single frame from `world` + `view` + `mode`, returning `(RgbImage, elapsed_ms)`.
-    pub fn render(
+    /// Record all shadow, HDR MSAA PBR, optional bloom, and final post-process passes directly
+    /// into `target_view` (`target_format`), with zero CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    fn record_frame_to_view(
         &mut self,
         world: &CompiledWorld,
         view: View,
         cuts: (Vec3, Vec3),
         mode: RenderMode,
-    ) -> Result<(RgbImage, f64)> {
+        overrides: RenderOverrides,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::CommandEncoder {
         let (cut_min, cut_max) = cuts;
-        let t0 = Instant::now();
         let shader_hash = world.shader_hash();
         if !self.pipelines.contains_key(&shader_hash) {
             if self.pipelines.len() >= 8 {
@@ -510,12 +666,17 @@ impl WgpuRenderer {
             let pset = build_pipelines(&self.ctx.device, &world.materials);
             self.pipelines.insert(shader_hash.clone(), pset);
         }
+        self.pipelines
+            .get_mut(&shader_hash)
+            .unwrap()
+            .ensure_finish_pipeline(&self.ctx.device, target_format);
 
         if self.packed.as_ref().map(|p| p.ir_hash.as_str()) != Some(world.ir_hash.as_str()) {
             self.packed = Some(pack_scene(&self.ctx.device, &self.ctx.queue, world));
         }
 
         let pipes = &self.pipelines[&shader_hash];
+        let finish_pipeline = &pipes.finish_pipelines[&target_format];
         let packed = self.packed.as_ref().unwrap();
         let dev = &self.ctx.device;
 
@@ -549,6 +710,13 @@ impl WgpuRenderer {
             };
         }
 
+        let mut response_ir = world.response;
+        if let Some(bloom_override) = overrides.bloom {
+            response_ir.bloom = bloom_override.max(0.0);
+        }
+        let sky_color = overrides.bg_color.unwrap_or(world.sky.color);
+        let env_bg = overrides.env_bg.unwrap_or(world.sky.env_bg);
+
         let tan_half_fov = if view.fov > 0.0 {
             (view.fov.to_radians() * 0.5).tan()
         } else {
@@ -571,19 +739,19 @@ impl WgpuRenderer {
                 world.sky.sun_color[2],
                 world.sky.ambient,
             ],
-            sky_fog: [world.sky.color[0], world.sky.color[1], world.sky.color[2], world.sky.fog],
+            sky_fog: [sky_color[0], sky_color[1], sky_color[2], world.sky.fog],
             env_meta: [
                 if packed.has_envmap { 1.0 } else { 0.0 },
                 world.sky.env_exposure,
                 world.sky.env_rot.to_radians(),
-                if world.sky.env_bg { 1.0 } else { 0.0 },
+                if env_bg { 1.0 } else { 0.0 },
             ],
             tex_linear_mask: packed.tex_linear_mask,
             cut_lights: [cut_max.x, cut_max.y, cut_max.z, world.lights.len().min(32) as f32],
             cut_min: [cut_min.x, cut_min.y, cut_min.z, 0.0],
             lens: [view.near, view.far, view.span, tan_half_fov],
             time_params: [world.time, mode as u32 as f32, self.width as f32, self.height as f32],
-            response: GpuResponseUniforms::from_ir(&world.response),
+            response: GpuResponseUniforms::from_ir(&response_ir),
             lights: gpu_lights,
         };
         let frame_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -601,7 +769,6 @@ impl WgpuRenderer {
         let depth_view = self.depth_tex.create_view(&Default::default());
         let msaa_view = self.msaa_color.create_view(&Default::default());
         let msaa_gbuf_view = self.msaa_gbuf.create_view(&Default::default());
-        let out_view = self.out_tex.create_view(&Default::default());
 
         let bg_shadow = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow-bg"),
@@ -775,9 +942,9 @@ impl WgpuRenderer {
                 RenderMode::GbufAlbedo | RenderMode::AovDirect | RenderMode::AovIndirect => wgpu::Color::BLACK,
                 RenderMode::AovShadow => wgpu::Color::WHITE,
                 _ => wgpu::Color {
-                    r: world.sky.color[0] as f64,
-                    g: world.sky.color[1] as f64,
-                    b: world.sky.color[2] as f64,
+                    r: sky_color[0] as f64,
+                    g: sky_color[1] as f64,
+                    b: sky_color[2] as f64,
                     a: 1.0,
                 },
             };
@@ -828,7 +995,7 @@ impl WgpuRenderer {
                 }
             }
 
-            if packed.has_envmap && world.sky.env_bg && mode == RenderMode::Lit {
+            if packed.has_envmap && env_bg && mode == RenderMode::Lit {
                 pass.set_pipeline(&pipes.skybox);
                 pass.draw(0..3, 0..1);
             }
@@ -851,8 +1018,8 @@ impl WgpuRenderer {
 
         // 3.5. Separable Half-Res Gaussian Bloom (skipped cleanly when bloom == 0 or non-PBR/AOV)
         if mode == RenderMode::Lit
-            && world.response.mode == ResponseMode::Pbr
-            && world.response.bloom > 0.001
+            && response_ir.mode == ResponseMode::Pbr
+            && response_ir.bloom > 0.001
         {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -912,12 +1079,12 @@ impl WgpuRenderer {
             }
         }
 
-        // 4. Fullscreen Post-Process (GTAO + Bloom + AgX Tone Mapping)
+        // 4. Fullscreen Post-Process (GTAO + Bloom + AgX Tone Mapping -> target_view)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("finish-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &out_view,
+                    view: target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -927,11 +1094,108 @@ impl WgpuRenderer {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&pipes.finish);
+            pass.set_pipeline(finish_pipeline);
             pass.set_bind_group(0, &bg_finish, &[]);
             pass.draw(0..3, 0..1);
         }
 
+        encoder
+    }
+
+    /// Pre-upload GPU scene buffers and compile shaders for `world` without presenting a frame.
+    pub fn prepare_scene(&mut self, world: &CompiledWorld) {
+        let shader_hash = world.shader_hash();
+        if !self.pipelines.contains_key(&shader_hash) {
+            if self.pipelines.len() >= 8 {
+                self.pipelines.clear();
+            }
+            let pset = build_pipelines(&self.ctx.device, &world.materials);
+            self.pipelines.insert(shader_hash, pset);
+        }
+        if self.packed.as_ref().map(|p| p.ir_hash.as_str()) != Some(world.ir_hash.as_str()) {
+            self.packed = Some(pack_scene(&self.ctx.device, &self.ctx.queue, world));
+        }
+    }
+
+    /// Render a single frame directly into `target_view` (`target_format`) with ZERO CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_texture_view(
+        &mut self,
+        world: &CompiledWorld,
+        view: View,
+        cuts: (Vec3, Vec3),
+        mode: RenderMode,
+        overrides: RenderOverrides,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<f64> {
+        let t0 = Instant::now();
+        let encoder = self.record_frame_to_view(
+            world,
+            view,
+            cuts,
+            mode,
+            overrides,
+            target_view,
+            target_format,
+        );
+        self.ctx.queue.submit(Some(encoder.finish()));
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Render and present a single frame directly onto a `wgpu::Surface` with ZERO CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_surface(
+        &mut self,
+        world: &CompiledWorld,
+        view: View,
+        cuts: (Vec3, Vec3),
+        mode: RenderMode,
+        overrides: RenderOverrides,
+        surface: &wgpu::Surface<'_>,
+        surface_format: wgpu::TextureFormat,
+    ) -> Result<f64> {
+        let frame = surface
+            .get_current_texture()
+            .map_err(|e| RenderError::Other(format!("surface acquire failed: {e}")))?;
+        let surface_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let ms = self.render_to_texture_view(
+            world,
+            view,
+            cuts,
+            mode,
+            overrides,
+            &surface_view,
+            surface_format,
+        )?;
+        frame.present();
+        Ok(ms)
+    }
+
+    /// Render a single frame from `world` + `view` + `mode`, returning `(RgbImage, elapsed_ms)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render(
+        &mut self,
+        world: &CompiledWorld,
+        view: View,
+        cuts: (Vec3, Vec3),
+        mode: RenderMode,
+    ) -> Result<(RgbImage, f64)> {
+        let t0 = Instant::now();
+        let out_view = self.out_tex.create_view(&Default::default());
+        let mut encoder = self.record_frame_to_view(
+            world,
+            view,
+            cuts,
+            mode,
+            RenderOverrides::default(),
+            &out_view,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+
+        let dev = &self.ctx.device;
         // 5. Copy Output Texture -> Readback Buffer
         let bytes_per_row = align_256(self.width * 4);
         let readback = dev.create_buffer(&wgpu::BufferDescriptor {
@@ -990,6 +1254,7 @@ impl WgpuRenderer {
     }
 
     /// Render a 2x2 turnaround sheet (Front, Right, Top, 3/4 Hero) in one diagnostic image.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn render_sheet(
         &mut self,
         world: &CompiledWorld,
@@ -1001,6 +1266,7 @@ impl WgpuRenderer {
 
     /// Render a 2x2 turnaround sheet tightly framed on `focus_bounds` while preserving
     /// full-scene depth (`world.all_bounds`) so surrounding backdrops are not clipped.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn render_sheet_bounds(
         &mut self,
         world: &CompiledWorld,
@@ -1044,6 +1310,7 @@ impl WgpuRenderer {
     }
 
     /// Render a smooth 360-degree parallax turntable burst (exploiting Skydive's native motion perception).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn render_turntable(
         &mut self,
         world: &CompiledWorld,
@@ -1089,6 +1356,7 @@ pub fn compute_sun_shadow_view(world: &CompiledWorld, sun_dir: Vec3) -> View {
     sun_view
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn align_256(n: u32) -> u32 {
     (n + 255) & !255
 }
@@ -2173,20 +2441,53 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
     let bloom_blur_h = make_bloom_pipe("bloom-blur-h", &layout_bloom_blur, "fsBloomBlurH");
     let bloom_blur_v = make_bloom_pipe("bloom-blur-v", &layout_bloom_blur, "fsBloomBlurV");
 
-    let finish = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let mut finish_pipelines = HashMap::new();
+    finish_pipelines.insert(
+        wgpu::TextureFormat::Rgba8Unorm,
+        create_finish_pipeline(dev, &module, &layout_finish, wgpu::TextureFormat::Rgba8Unorm),
+    );
+
+    PipelineSet {
+        module,
+        layout_finish,
+        sun_shadow,
+        local_shadow,
+        opaque,
+        skybox,
+        glass,
+        bloom_prefilter,
+        bloom_blur_h,
+        bloom_blur_v,
+        finish_pipelines,
+        bgl_shadow,
+        bgl_scene,
+        bgl_bloom_prefilter,
+        bgl_bloom_blur,
+        bgl_finish,
+        bgl_local_shadow,
+    }
+}
+
+fn create_finish_pipeline(
+    dev: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout_finish: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("finish"),
-        layout: Some(&layout_finish),
+        layout: Some(layout_finish),
         vertex: wgpu::VertexState {
-            module: &module,
+            module,
             entry_point: Some("vsFullscreen"),
             buffers: &[],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
-            module: &module,
+            module,
             entry_point: Some("fsFinish"),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -2197,23 +2498,5 @@ fn build_pipelines(dev: &wgpu::Device, materials: &[MaterialIr]) -> PipelineSet 
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
         cache: None,
-    });
-
-    PipelineSet {
-        sun_shadow,
-        local_shadow,
-        opaque,
-        skybox,
-        glass,
-        bloom_prefilter,
-        bloom_blur_h,
-        bloom_blur_v,
-        finish,
-        bgl_shadow,
-        bgl_scene,
-        bgl_bloom_prefilter,
-        bgl_bloom_blur,
-        bgl_finish,
-        bgl_local_shadow,
-    }
+    })
 }

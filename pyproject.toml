@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "spatial-studio"
 version = "0.1.0"
-description = "High-ceiling 3D/4D procedural modeling, WebGPU PBR + path-traced look-dev, and agent perception studio."
+description = "High-ceiling 3D/4D procedural modeling, client-side WebGPU PBR + path-traced look-dev, and agent perception studio."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -25,7 +25,6 @@ skydive = [
 web = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
-    "websockets>=13.0",
 ]
 
 [project.scripts]

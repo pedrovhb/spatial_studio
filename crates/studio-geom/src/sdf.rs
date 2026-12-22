@@ -5,6 +5,7 @@
 //! watertight meshes with analytical SDF normals.
 
 use glam::{Mat4, Vec2, Vec3};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::collections::HashMap;
 use studio_lang::expr::{fbm3, ridged3, value_noise3, voronoi3};
@@ -419,17 +420,18 @@ pub fn polygonize_sdf(node: &SdfNode, resolution: usize) -> Result<Mesh> {
     let gnz = nz + 1;
     let idx3 = |x: usize, y: usize, z: usize| (z * gny + y) * gnx + x;
 
-    // 1. Parallel SDF grid evaluation
-    let field: Vec<f32> = (0..(gnx * gny * gnz))
-        .into_par_iter()
-        .map(|flat| {
-            let x = flat % gnx;
-            let y = (flat / gnx) % gny;
-            let z = flat / (gnx * gny);
-            let p = min + Vec3::new(x as f32, y as f32, z as f32) * cell;
-            node.eval(p)
-        })
-        .collect();
+    // 1. Parallel (or sequential on wasm32) SDF grid evaluation
+    let eval_cell = |flat: usize| {
+        let x = flat % gnx;
+        let y = (flat / gnx) % gny;
+        let z = flat / (gnx * gny);
+        let p = min + Vec3::new(x as f32, y as f32, z as f32) * cell;
+        node.eval(p)
+    };
+    #[cfg(feature = "parallel")]
+    let field: Vec<f32> = (0..(gnx * gny * gnz)).into_par_iter().map(eval_cell).collect();
+    #[cfg(not(feature = "parallel"))]
+    let field: Vec<f32> = (0..(gnx * gny * gnz)).map(eval_cell).collect();
 
     // 2. Surface Nets vertex placement: one vertex per sign-changing cell at average edge-crossing point
     const CUBE_CORNERS: [[usize; 3]; 8] = [

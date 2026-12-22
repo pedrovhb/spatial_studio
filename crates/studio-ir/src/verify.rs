@@ -8,10 +8,14 @@
 //! 4. Structured machine-readable JSON diagnostics with ready-to-use `view(cuts=...)` specs.
 
 use glam::{Mat3, Mat4, Vec3};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 use studio_geom::bvh::{Aabb, Bvh, BvhTri};
 use studio_geom::mesh::SolidProvenance;
 use studio_geom::verify::{
@@ -534,8 +538,14 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         bvh_needed.insert(b0);
     }
     let needed_vec: Vec<usize> = bvh_needed.into_iter().collect();
+    #[cfg(feature = "parallel")]
     let built_bvhs: Vec<(usize, Bvh)> = needed_vec
         .par_iter()
+        .map(|&idx| (idx, build_instance_bvh(idx, &world.instances[idx])))
+        .collect();
+    #[cfg(not(feature = "parallel"))]
+    let built_bvhs: Vec<(usize, Bvh)> = needed_vec
+        .iter()
         .map(|&idx| (idx, build_instance_bvh(idx, &world.instances[idx])))
         .collect();
     let mut bvh_cache: Vec<Option<Bvh>> = vec![None; n];
@@ -548,26 +558,27 @@ pub fn verify_world(world: &CompiledWorld, config: &VerifyConfig) -> VerifyRepor
         max_tri_tests: config.max_pair_tri_tests,
     };
 
-    // 3. Evaluate deduplicated narrow-phase jobs in parallel via Rayon
-    let unique_outcomes: Vec<UniquePairOutcome> = unique_jobs
-        .par_iter()
-        .map(|&(ia, ib)| {
-            let bvh_a = bvh_cache[ia].as_ref().unwrap();
-            let bvh_b = bvh_cache[ib].as_ref().unwrap();
-            evaluate_overlap_pair_deterministic(
-                ia,
-                ib,
-                world,
-                bvh_a,
-                bvh_b,
-                provenances[ia],
-                provenances[ib],
-                tol_m,
-                geom_eps,
-                pair_budget,
-            )
-        })
-        .collect();
+    // 3. Evaluate deduplicated narrow-phase jobs in parallel via Rayon (or sequentially on wasm32)
+    let eval_job = |&(ia, ib): &(usize, usize)| {
+        let bvh_a = bvh_cache[ia].as_ref().unwrap();
+        let bvh_b = bvh_cache[ib].as_ref().unwrap();
+        evaluate_overlap_pair_deterministic(
+            ia,
+            ib,
+            world,
+            bvh_a,
+            bvh_b,
+            provenances[ia],
+            provenances[ib],
+            tol_m,
+            geom_eps,
+            pair_budget,
+        )
+    };
+    #[cfg(feature = "parallel")]
+    let unique_outcomes: Vec<UniquePairOutcome> = unique_jobs.par_iter().map(eval_job).collect();
+    #[cfg(not(feature = "parallel"))]
+    let unique_outcomes: Vec<UniquePairOutcome> = unique_jobs.iter().map(eval_job).collect();
 
     // Disjoint-set union over all `n` instances for connected-component grounding
     let mut dsu = Dsu::new(n);

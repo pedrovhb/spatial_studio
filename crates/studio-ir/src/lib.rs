@@ -14,7 +14,7 @@ use std::sync::Arc;
 use studio_canvas2d::Texture2d;
 use studio_geom::{Aabb, Mesh};
 
-pub use compiler::{CompileOptions, CompileStats, SceneCompiler};
+pub use compiler::{extract_asset_paths, CompileOptions, CompileStats, SceneCompiler};
 pub use material::{compile_material_with_inheritance, MaterialLayerEval};
 pub use ports::{AttachAlign, PortFrame, PortSnapKind};
 pub use query::{CameraSpec, SpaceIndex, View};

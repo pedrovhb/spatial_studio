@@ -3,16 +3,23 @@ name = "studio-ir"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon", "studio-geom/parallel"]
+
 [dependencies]
 blake3.workspace = true
 glam.workspace = true
 image.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 studio-canvas2d = { path = "../studio-canvas2d" }
-studio-geom = { path = "../studio-geom" }
+studio-geom = { path = "../studio-geom", default-features = false }
 studio-lang = { path = "../studio-lang" }
 thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time = "1"
 
 [dev-dependencies]
 serde_json.workspace = true

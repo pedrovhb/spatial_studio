@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Spatial Studio — 3D Resource Browser &amp; Hybrid Web IDE</title>
+  <title>Spatial Studio — Client-Side WebGPU 3D Browser</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body data-mobile-tab="viewport">
@@ -12,7 +12,7 @@
       <span class="brand-mark" aria-hidden="true">◈</span>
       <div class="brand-text">
         <div class="brand-title">Spatial Studio</div>
-        <div id="activeSceneLabel" class="brand-sub">3D Resource Browser · WebGPU + WebGL2</div>
+        <div id="activeSceneLabel" class="brand-sub">Client-Side WebGPU · 3D Resource Browser</div>
       </div>
     </div>
 
@@ -25,25 +25,15 @@
         <button id="nextSceneBtn" class="btn btn-sm" title="Next scene (] or J)">▶</button>
       </div>
 
-      <label class="ctrl-group hide-mobile">
-        <span>Session</span>
-        <select id="sessionSelect"></select>
-        <button id="newSessionBtn" class="btn btn-sm" title="Create new isolated session">+ New</button>
-      </label>
-
-      <button id="copyMcpBtn" class="btn btn-sm btn-ghost hide-tablet" title="Copy live HTTP JSON-RPC MCP endpoint URL">
-        MCP
-      </button>
-
-      <div id="wsBadge" class="status-pill status-connecting">
+      <div id="gpuStatusPill" class="status-pill status-connecting" title="Client WebGPU engine status">
         <span class="dot"></span>
-        <span id="wsBadgeText">Connecting</span>
+        <span id="gpuStatusText">Starting WebGPU</span>
       </div>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- LEFT PANE: 3D Resource Browser, .studio Source Editor, Agent & Replay -->
+    <!-- LEFT PANE: Auto-Discovered Resource Browser & .studio Source Editor -->
     <section class="pane pane-left" data-pane="left">
       <div class="pane-header">
         <div class="pane-tabs" role="tablist">
@@ -51,18 +41,15 @@
             Resources <span id="resourceCountBadge" class="pill-count">0</span>
           </button>
           <button class="tab-btn" data-left-tab="code" role="tab">.studio Source</button>
-          <button class="tab-btn" data-left-tab="activity" role="tab">
-            Agent <span id="eventCountBadge" class="pill-count">0</span>
-          </button>
         </div>
         <div class="pane-actions">
-          <button id="buildBtn" class="btn btn-primary btn-sm hidden" title="Compile &amp; Render (Ctrl/Cmd + Enter)">
-            Build ⏎
+          <button id="compileBtn" class="btn btn-primary btn-sm hidden" title="Compile &amp; Render (Ctrl/Cmd + Enter)">
+            Compile ⏎
           </button>
         </div>
       </div>
 
-      <!-- Resources Auto-Discovery Browser Panel (Default Active) -->
+      <!-- Resources Auto-Discovery Browser Panel -->
       <div id="leftTabResources" class="tab-panel active">
         <div class="resource-controls">
           <div class="resource-search-row">
@@ -88,7 +75,7 @@
         </div>
       </div>
 
-      <!-- Code Editor Panel -->
+      <!-- Live .studio Source Editor Panel -->
       <div id="leftTabCode" class="tab-panel">
         <div id="errorBanner" class="error-banner hidden"></div>
         <div class="editor-wrap">
@@ -99,59 +86,56 @@
             spellcheck="false"
             autocomplete="off"
             autocapitalize="off"
-            placeholder="Write .studio blocks here (const, fn, tex, mat, def, scene)..."
+            placeholder="Write .studio blocks here (const, fn, tex, image, mat, def, scene)…"
           ></textarea>
         </div>
         <div class="editor-footer">
-          <span id="editorCursor">Ln 1, Col 1</span>
-          <span class="muted">Ctrl/Cmd+Enter to build · Tab indents</span>
-        </div>
-      </div>
-
-      <!-- Agent Activity & Replay Watch Panel -->
-      <div id="leftTabActivity" class="tab-panel">
-        <div class="replay-bar">
-          <div class="replay-header">
-            <strong>Replay Watch</strong>
-            <span id="replayStatusText" class="muted">No replay loaded</span>
-          </div>
-          <div class="replay-controls">
-            <label class="btn btn-sm file-btn">
-              Load .jsonl
-              <input id="replayFileInput" type="file" accept=".jsonl,.txt" hidden />
-            </label>
-            <button id="replayPlayBtn" class="btn btn-sm">▶ Play</button>
-            <button id="replayStepBtn" class="btn btn-sm">Step</button>
-            <button id="replayResetBtn" class="btn btn-sm">Reset</button>
-            <label class="delay-label">
-              <span>ms</span>
-              <input id="replayDelayInput" type="number" value="400" min="50" max="5000" step="50" />
-            </label>
-          </div>
-        </div>
-        <div id="activityFeed" class="activity-feed">
-          <div class="empty-hint">
-            External MCP agents posting to <code>/api/sessions/&lt;id&gt;/mcp</code> or <code>/mcp</code>
-            stream live builds, edits, and camera views here.
-          </div>
+          <span id="editorCursor" class="mono">Ln 1, Col 1</span>
+          <span class="muted">Ctrl/Cmd+Enter to compile · Tab indents</span>
         </div>
       </div>
     </section>
 
-    <!-- CENTER PANE: Hybrid 3D Viewport, Custom Page Frame & 4D Timeline -->
+    <!-- CENTER PANE: Client-Side WebGPU 3D Viewport, Custom Page Frame & 4D Timeline -->
     <section class="pane pane-center" data-pane="viewport">
       <div class="viewport-toolbar">
-        <div class="mode-group scroll-x" id="modeButtons">
-          <button class="mode-btn active" data-mode="lit">Lit</button>
-          <button class="mode-btn" data-mode="clay">Clay</button>
-          <button class="mode-btn" data-mode="normal">Normal</button>
-          <button class="mode-btn" data-mode="wire">Wire</button>
-          <button class="mode-btn" data-mode="ao">AO</button>
-          <button class="mode-btn" data-mode="curv">Curv</button>
-          <button class="mode-btn" data-mode="depth">Depth</button>
-          <button class="mode-btn" data-mode="sheet">Sheet</button>
-          <button class="mode-btn" data-mode="pathtrace">Path Trace</button>
-          <button class="mode-btn mode-webgl" data-mode="webgl">WebGL2 60 FPS</button>
+        <div class="toolbar-left scroll-x">
+          <div class="mode-group" id="rendererGroup" role="group" aria-label="Renderer mode">
+            <button class="mode-btn active" data-renderer="raster" title="Real-time 60 FPS WebGPU PBR / stylized rasterizer">
+              Raster
+            </button>
+            <button class="mode-btn mode-pt" data-renderer="pathtrace" title="Progressive WebGPU compute BVH path tracer">
+              Path Trace
+            </button>
+          </div>
+
+          <label class="v2-ctrl" title="Render / AOV pass">
+            <span>Pass</span>
+            <select id="passSelect">
+              <option value="lit" selected>Lit (Final)</option>
+              <option value="clay">Clay</option>
+              <option value="wire">Wire</option>
+              <option value="albedo">Albedo</option>
+              <option value="normal">Normal</option>
+              <option value="rough">Roughness</option>
+              <option value="ao">AO</option>
+              <option value="curv">Curvature</option>
+              <option value="depth">Depth</option>
+              <option value="direct">Direct</option>
+              <option value="shadow">Shadow</option>
+              <option value="indirect">Indirect</option>
+            </select>
+          </label>
+
+          <label class="v2-ctrl" id="screenCtrlWrap" title="Select scene screen">
+            <span>Screen</span>
+            <select id="screenSelect"></select>
+          </label>
+
+          <label class="v2-ctrl hidden" id="cameraCtrlWrap" title="Select named scene camera">
+            <span>Cam</span>
+            <select id="cameraSelect"></select>
+          </label>
         </div>
 
         <div class="custom-page-actions hidden" id="customPageControls">
@@ -164,52 +148,42 @@
         </div>
       </div>
 
-      <!-- v2 / v2.1 Look-Dev, Pass, Screen, Camera & Verifier Control Strip -->
+      <!-- Secondary v2 / v2.1 Look-Dev, Background, PT & Camera Controls -->
       <div class="v2-toolbar scroll-x">
-        <label class="v2-ctrl" title="Intrinsic AOV Render Pass">
-          <span>Pass</span>
-          <select id="passSelect">
-            <option value="final" selected>Final</option>
-            <option value="albedo">Albedo</option>
-            <option value="normal">Normal</option>
-            <option value="direct">Direct</option>
-            <option value="shadow">Shadow</option>
-            <option value="indirect">Indirect</option>
+        <label class="v2-ctrl" title="Background mode override">
+          <span>BG</span>
+          <select id="bgModeSelect">
+            <option value="scene" selected>Scene</option>
+            <option value="dark">Dark</option>
+            <option value="studio">Studio</option>
+            <option value="light">Light</option>
+            <option value="hdri">HDRI</option>
           </select>
-        </label>
-
-        <label class="v2-ctrl" id="screenCtrlWrap" title="Select scene screen">
-          <span>Screen</span>
-          <select id="screenSelect"></select>
-        </label>
-
-        <label class="v2-ctrl hidden" id="cameraCtrlWrap" title="Select named scene camera">
-          <span>Cam</span>
-          <select id="cameraSelect"></select>
         </label>
 
         <button id="bloomBtn" class="btn btn-xs active" title="Toggle post-process bloom">Bloom</button>
 
         <div id="ptControls" class="pt-controls hidden">
-          <label class="v2-ctrl">
+          <label class="v2-ctrl" title="Target samples per pixel">
             <span>SPP</span>
-            <select id="sppSelect">
-              <option value="8">8</option>
-              <option value="16" selected>16</option>
+            <select id="ptSppSelect">
+              <option value="16">16</option>
               <option value="32">32</option>
-              <option value="64">64</option>
+              <option value="64" selected>64</option>
+              <option value="128">128</option>
+              <option value="256">256</option>
             </select>
           </label>
-          <label class="v2-ctrl">
-            <span>Clamp</span>
-            <select id="ptClampSelect">
-              <option value="">Auto</option>
-              <option value="6">6</option>
-              <option value="12" selected>12</option>
-              <option value="24">24</option>
+          <label class="v2-ctrl" title="Maximum ray bounce depth">
+            <span>Bounces</span>
+            <select id="ptBouncesSelect">
+              <option value="3">3</option>
+              <option value="5">5</option>
+              <option value="6" selected>6</option>
+              <option value="8">8</option>
             </select>
           </label>
-          <label class="check-inline" title="Enable edge-preserving path-trace denoiser">
+          <label class="check-inline" title="Enable GPU bilateral path-trace denoiser">
             <input id="ptDenoiseCheck" type="checkbox" checked />
             <span>Denoise</span>
           </label>
@@ -220,6 +194,7 @@
           <button id="presetFrontBtn" class="btn btn-xs" title="Front view">Front</button>
           <button id="presetTopBtn" class="btn btn-xs" title="Top view">Top</button>
           <button id="orthoBtn" class="btn btn-xs" title="Toggle orthographic camera">Ortho</button>
+          <button id="resetCamBtn" class="btn btn-xs" title="Reset camera to scene default (R)">Reset</button>
         </div>
 
         <button id="verifyBadgeBtn" class="verify-badge verify-idle" title="Click to run Verifier 2.0 spatial diagnostics">
@@ -227,27 +202,44 @@
         </button>
       </div>
 
+      <!-- Single Client WebGPU Viewport Stage -->
       <div id="viewportStage" class="viewport-stage">
-        <img id="serverFrame" class="viewport-layer" alt="WebGPU render frame" draggable="false" />
-        <canvas id="glCanvas" class="viewport-layer hidden"></canvas>
+        <canvas id="viewport" class="viewport-canvas"></canvas>
         <iframe id="customPageFrame" class="custom-page-frame hidden" title="Example custom page"></iframe>
 
+        <div id="webgpuErrorCard" class="webgpu-error-card hidden" role="alert">
+          <div class="webgpu-error-icon">⚠</div>
+          <h2 id="webgpuErrorTitle">Client-Side WebGPU Required</h2>
+          <p class="webgpu-error-desc">
+            Spatial Studio renders directly on your browser GPU via WebGPU + WebAssembly with zero server GPU load.
+            Please open this page in a WebGPU-enabled browser (Chrome 113+, Edge 113+, or Safari 18+ with WebGPU enabled).
+          </p>
+          <pre id="webgpuErrorMessage" class="webgpu-error-detail"></pre>
+        </div>
+
         <div id="pickMarker" class="pick-marker hidden"></div>
+
         <div id="viewportHud" class="viewport-hud">
-          <span id="hudBackend">WebGPU · lit</span>
+          <span id="hudBackend">WebGPU · Raster</span>
           <span id="hudTiming">—</span>
+          <span id="hudPtBadge" class="hud-pt hidden"></span>
         </div>
+
+        <div id="toastBanner" class="toast-banner hidden" role="status"></div>
+
         <div id="viewportHint" class="viewport-hint">
-          Drag / 1-Finger: Orbit · Shift/Right/2-Finger: Pan · Wheel/Pinch: Zoom · Tap: BVH Pick
+          Drag / 1-Finger: Orbit · Shift/Right/2-Finger: Pan · Wheel/Pinch: Zoom · Click/Tap: Pick
         </div>
+
         <div id="loadingOverlay" class="loading-overlay hidden">
-          <span id="loadingText">Rendering…</span>
+          <span id="loadingText">Compiling…</span>
         </div>
       </div>
 
-      <div class="timeline-bar">
-        <button id="play4dBtn" class="btn btn-sm">▶ 4D</button>
-        <input id="timeSlider" type="range" min="0" max="6" step="0.02" value="0" />
+      <!-- 4D Animation Timeline Bar -->
+      <div id="timelineBar" class="timeline-bar">
+        <button id="play4dBtn" class="btn btn-sm" title="Play / Pause 4D animation (Space)">▶ 4D</button>
+        <input id="timeSlider" type="range" min="0" max="6" step="0.02" value="0" aria-label="Animation time" />
         <span id="timeReadout" class="mono">t = 0.00s / 6.00s</span>
         <label class="check-inline">
           <input id="loop4dCheck" type="checkbox" checked />
@@ -256,11 +248,11 @@
       </div>
     </section>
 
-    <!-- RIGHT PANE: Metrics, Section Cuts, Scene Tree & Inspector -->
+    <!-- RIGHT PANE: Metrics, Exports, Section Cuts, Parts & Verifier 2.0 Inspector -->
     <section class="pane pane-right" data-pane="inspector">
       <div class="panel-section">
         <div class="section-title">
-          <span>Metrics &amp; Exports</span>
+          <span>Scene &amp; Browser Exports</span>
           <span id="screenNameBadge" class="badge">—</span>
         </div>
         <div class="metrics-grid">
@@ -277,23 +269,21 @@
             <div id="mCompile" class="metric-val mono">—</div>
           </div>
           <div class="metric-card">
-            <div class="metric-label">GPU / Cache</div>
+            <div class="metric-label">Frame / Mode</div>
             <div id="mGpu" class="metric-val mono">—</div>
           </div>
         </div>
         <div class="export-row">
-          <button class="btn btn-xs" data-export="glb">.glb</button>
-          <button class="btn btn-xs" data-export="usda">.usda</button>
-          <button class="btn btn-xs" data-export="html">.html</button>
-          <button class="btn btn-xs" data-export="png">.png</button>
-          <button class="btn btn-xs" data-export="studio">.studio</button>
-          <button class="btn btn-xs" data-export="replay">.jsonl</button>
+          <button id="exportGlbBtn" class="btn btn-xs" title="Export binary glTF 2.0 (.glb) directly in browser">.glb</button>
+          <button id="exportUsdaBtn" class="btn btn-xs" title="Export OpenUSD ASCII (.usda) directly in browser">.usda</button>
+          <button id="exportPngBtn" class="btn btn-xs" title="Save current canvas render as PNG">.png</button>
+          <button id="exportStudioBtn" class="btn btn-xs" title="Download current .studio source">.studio</button>
         </div>
       </div>
 
       <div class="panel-section">
         <div class="section-title">
-          <span>Bidirectional Section Cuts</span>
+          <span>Section Cuts</span>
           <button id="resetCutsBtn" class="btn btn-xs btn-ghost">Reset</button>
         </div>
         <div id="cutsContainer" class="cuts-grid"></div>
@@ -301,22 +291,21 @@
 
       <div class="panel-section panel-grow">
         <div class="section-title">
-          <span>Scene Hierarchy</span>
+          <span>Parts</span>
           <span id="treeCount" class="muted mono">0</span>
         </div>
-        <input id="treeSearch" class="search-input" type="search" placeholder="Filter part paths or materials…" />
+        <input id="treeSearch" class="search-input" type="search" placeholder="Filter parts or materials…" />
         <div id="sceneTree" class="scene-tree"></div>
       </div>
 
       <div class="panel-section inspector-section">
         <div class="section-title">
-          <span>BVH Pick, Measure &amp; Verify</span>
-          <div class="inline-actions">
-            <button id="runVerifyBtn" class="btn btn-xs btn-ghost">Verify</button>
-            <button id="measureRootBtn" class="btn btn-xs btn-ghost">Root</button>
-          </div>
+          <span>Verifier 2.0 &amp; BVH Pick</span>
+          <button id="runVerifyBtn" class="btn btn-xs btn-ghost">Run Verify</button>
         </div>
-        <pre id="inspectorOutput" class="inspector-output">Click or tap any object in the 3D viewport for exact BVH ray-pick, click Verify for spatial diagnostics, or select a path in Scene Hierarchy.</pre>
+        <div id="verifySummaryBar" class="verify-summary muted mono">Not verified yet</div>
+        <div id="verifyGroupsList" class="verify-groups"></div>
+        <pre id="inspectorOutput" class="inspector-output">Click or tap any object in the 3D viewport for exact BVH ray-pick, click a part to frame it, or click a Verifier 2.0 finding to inspect it.</pre>
       </div>
     </section>
   </main>

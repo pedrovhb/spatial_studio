@@ -1,5 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -489,35 +490,36 @@ pub fn bake_ao_and_curvature(mesh: &mut Mesh, ao_rays: usize) {
 
     let diag = mesh.bounds.extent().length().max(1e-4);
     let curv_scale = diag * 0.05;
-    let group_curv: Vec<f32> = (0..n_groups)
-        .into_par_iter()
-        .map(|g| {
-            let nbrs = &neighbors[g];
-            if nbrs.is_empty() {
-                return 0.0;
+    let curv_fn = |g: usize| {
+        let nbrs = &neighbors[g];
+        if nbrs.is_empty() {
+            return 0.0;
+        }
+        let p = group_pos[g];
+        let n = group_norm[g];
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for &nb in nbrs {
+            let d = group_pos[nb] - p;
+            let len_sq = d.length_squared();
+            if len_sq > 1e-12 {
+                // Normal-variation curvature (n_nb - n) · d / |d|^2 equals +1/R identically
+                // everywhere on a smooth sphere regardless of UV tessellation edge lengths.
+                let dn = group_norm[nb] - n;
+                sum += dn.dot(d) / len_sq;
+                count += 1;
             }
-            let p = group_pos[g];
-            let n = group_norm[g];
-            let mut sum = 0.0f32;
-            let mut count = 0usize;
-            for &nb in nbrs {
-                let d = group_pos[nb] - p;
-                let len_sq = d.length_squared();
-                if len_sq > 1e-12 {
-                    // Normal-variation curvature (n_nb - n) · d / |d|^2 equals +1/R identically
-                    // everywhere on a smooth sphere regardless of UV tessellation edge lengths.
-                    let dn = group_norm[nb] - n;
-                    sum += dn.dot(d) / len_sq;
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                return 0.0;
-            }
-            let raw = (sum / count as f32) * curv_scale;
-            raw.clamp(-1.0, 1.0)
-        })
-        .collect();
+        }
+        if count == 0 {
+            return 0.0;
+        }
+        let raw = (sum / count as f32) * curv_scale;
+        raw.clamp(-1.0, 1.0)
+    };
+    #[cfg(feature = "parallel")]
+    let group_curv: Vec<f32> = (0..n_groups).into_par_iter().map(curv_fn).collect();
+    #[cfg(not(feature = "parallel"))]
+    let group_curv: Vec<f32> = (0..n_groups).map(curv_fn).collect();
 
     // 2. Raytraced short-range vertex AO using our SAH BVH.
     let ao_radius = (diag * 0.25).clamp(0.02, 1.5);
@@ -526,36 +528,41 @@ pub fn bake_ao_and_curvature(mesh: &mut Mesh, ao_rays: usize) {
     let ao_baked = ao_rays > 0 && !high_poly_ao_skipped;
     let group_ao: Vec<f32> = if ao_baked {
         let bvh = Bvh::build_from_mesh(mesh);
-        (0..n_groups)
-            .into_par_iter()
-            .map(|g| {
-                let p = group_pos[g];
-                let n = group_norm[g];
-                if n.length_squared() < 1e-6 {
-                    return 1.0;
+        let ao_fn = |g: usize| {
+            let p = group_pos[g];
+            let n = group_norm[g];
+            if n.length_squared() < 1e-6 {
+                return 1.0;
+            }
+            let up = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
+            let t1 = up.cross(n).normalize();
+            let t2 = n.cross(t1);
+            let mut occluded = 0.0f32;
+            let golden = 2.399_963_2_f32;
+            let seed_rot = ((g as f32) * 1.618_034).fract() * std::f32::consts::TAU;
+            for k in 0..ao_rays {
+                let frac = (k as f32 + 0.5) / ao_rays as f32;
+                let r = frac.sqrt();
+                let theta = k as f32 * golden + seed_rot;
+                let lx = r * theta.cos();
+                let ly = r * theta.sin();
+                let lz = (1.0 - frac).max(0.0).sqrt();
+                let dir = (t1 * lx + t2 * ly + n * lz).normalize();
+                if let Some(hit) = bvh.intersect_ray(p + n * eps, dir, ao_radius) {
+                    let w = 1.0 - (hit.t / ao_radius).clamp(0.0, 1.0);
+                    occluded += w;
                 }
-                let up = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
-                let t1 = up.cross(n).normalize();
-                let t2 = n.cross(t1);
-                let mut occluded = 0.0f32;
-                let golden = 2.399_963_2_f32;
-                let seed_rot = ((g as f32) * 1.618_034).fract() * std::f32::consts::TAU;
-                for k in 0..ao_rays {
-                    let frac = (k as f32 + 0.5) / ao_rays as f32;
-                    let r = frac.sqrt();
-                    let theta = k as f32 * golden + seed_rot;
-                    let lx = r * theta.cos();
-                    let ly = r * theta.sin();
-                    let lz = (1.0 - frac).max(0.0).sqrt();
-                    let dir = (t1 * lx + t2 * ly + n * lz).normalize();
-                    if let Some(hit) = bvh.intersect_ray(p + n * eps, dir, ao_radius) {
-                        let w = 1.0 - (hit.t / ao_radius).clamp(0.0, 1.0);
-                        occluded += w;
-                    }
-                }
-                (1.0 - (occluded / ao_rays as f32) * 0.9).clamp(0.15, 1.0)
-            })
-            .collect()
+            }
+            (1.0 - (occluded / ao_rays as f32) * 0.9).clamp(0.15, 1.0)
+        };
+        #[cfg(feature = "parallel")]
+        {
+            (0..n_groups).into_par_iter().map(ao_fn).collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            (0..n_groups).map(ao_fn).collect()
+        }
     } else {
         vec![1.0; n_groups]
     };

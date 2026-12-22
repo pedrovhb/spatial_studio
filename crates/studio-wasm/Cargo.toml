@@ -1,0 +1,27 @@
+[package]
+name = "studio-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+studio-lang = { path = "../studio-lang" }
+studio-geom = { path = "../studio-geom", default-features = false }
+studio-ir = { path = "../studio-ir", default-features = false }
+studio-render = { path = "../studio-render", default-features = false }
+studio-pathtrace = { path = "../studio-pathtrace", default-features = false }
+studio-export = { path = "../studio-export", default-features = false }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+serde-wasm-bindgen = "0.6"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
+wgpu = { version = "24.0", default-features = false, features = ["webgpu", "wgsl"] }

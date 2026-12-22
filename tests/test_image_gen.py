@@ -128,12 +128,12 @@ def test_default_config_is_strictly_opt_in(monkeypatch: pytest.MonkeyPatch) -> N
     assert {t["name"] for t in skydive.tool_schemas} == {"build", "add", "edit", "view", "query"}
     assert skydive.system_prompt == SYSTEM_PROMPT
 
-    # Default FastAPI server keeps 5 tools on /mcp and reports image_gen_enabled=False
-    app = create_app(width=192, height=192, bake_ao_rays=2)
+    # Default zero-GPU FastAPI server serves client-side WebGPU with no server-side sessions
+    app = create_app()
     with TestClient(app) as client:
-        assert client.get("/api/health").json()["image_gen_enabled"] is False
-        tools_resp = client.post("/mcp", json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"}).json()
-        assert {t["name"] for t in tools_resp["result"]["tools"]} == {"build", "add", "edit", "view", "query"}
+        health = client.get("/api/health").json()
+        assert health["status"] == "ok"
+        assert health["renderer"] == "client-webgpu"
 
 
 def test_from_env_honors_opt_in_vars(monkeypatch: pytest.MonkeyPatch) -> None:

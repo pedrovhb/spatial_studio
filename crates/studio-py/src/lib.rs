@@ -702,6 +702,7 @@ impl StudioEngine {
             pass: pmode,
             radiance_clamp: clamp.unwrap_or(12.0),
             denoise: !no_denoise,
+            ..Default::default()
         };
         let _ = self.ensure_renderer()?;
         let r = self.renderer.as_ref().unwrap();

@@ -4,22 +4,130 @@
 //! and 2x2 locked-primary demodulated stylized rendering with Sobel ink outlines.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec2, Vec3, Vec4};
+#[cfg(not(target_arch = "wasm32"))]
+use glam::{Vec2, Vec4};
+use glam::Vec3;
+#[cfg(not(target_arch = "wasm32"))]
 use image::{ImageBuffer, Rgb, RgbImage};
 use std::collections::HashMap;
 use std::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
-use studio_ir::{query::camera_axes, CompiledWorld, MaterialIr, ResponseIr, ResponseMode, SpaceIndex, View};
+#[cfg(not(target_arch = "wasm32"))]
+use studio_ir::{ResponseIr, ResponseMode};
+use studio_ir::{query::camera_axes, CompiledWorld, MaterialIr, SpaceIndex, View};
 use studio_render::{
     build_gpu_materials, pack_mat_params, pack_mesh_stats, upload_envmap_texture, GpuContext,
     GpuResponseUniforms, PassMode, COMMON_WGSL,
 };
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 use wgpu::util::DeviceExt;
 
 const PT_WGSL_TEMPLATE: &str = include_str!("pathtrace.wgsl");
+#[cfg(not(target_arch = "wasm32"))]
 const DEFORM_WGSL_TEMPLATE: &str = include_str!("deform.wgsl");
 const MAX_PT_LIGHTS: usize = 32;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_STRIP_BYTES: usize = 32 * 1024 * 1024; // Well below WebGPU 128 MiB storage binding limit
+
+/// Fullscreen zero-readback tonemap + bilateral denoise + sRGB present shader for progressive PT.
+const PT_PRESENT_WGSL: &str = r#"
+struct PresentParams {
+    dims_pass_denoise: vec4u, // x = width, y = height, z = pass_mode, w = denoise (0|1)
+}
+
+@group(0) @binding(0) var<uniform> params: PresentParams;
+@group(0) @binding(1) var<storage, read> accum: array<vec4f>;
+
+@vertex fn vsPresent(@builtin(vertex_index) id: u32) -> @builtin(position) vec4f {
+    let xy = vec2f(f32((id << 1u) & 2u), f32(id & 2u));
+    return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn sanitize3(v: vec3f) -> vec3f {
+    let x = select(0.0, v.x, v.x == v.x && abs(v.x) < 1e20);
+    let y = select(0.0, v.y, v.y == v.y && abs(v.y) < 1e20);
+    let z = select(0.0, v.z, v.z == v.z && abs(v.z) < 1e20);
+    return vec3f(x, y, z);
+}
+
+fn luma3(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+fn loadPixel(x: i32, y: i32, w: i32, h: i32) -> vec3f {
+    let cx = clamp(x, 0, w - 1);
+    let cy = clamp(y, 0, h - 1);
+    let v = accum[u32(cy) * u32(w) + u32(cx)];
+    let denom = max(v.w, 1.0);
+    return sanitize3(v.rgb / denom);
+}
+
+fn agxTonemap(x: vec3f) -> vec3f {
+    let c = max(sanitize3(x), vec3f(0.0));
+    let m0 = vec3f(0.84247906, 0.07843360, 0.07922375);
+    let m1 = vec3f(0.04232824, 0.87846864, 0.07916613);
+    let m2 = vec3f(0.04237565, 0.07843360, 0.87914297);
+    let v = vec3f(dot(m0, c), dot(m1, c), dot(m2, c));
+    let vc = max(v, vec3f(1e-5));
+    let lv = clamp((log2(vc) + 12.47393) / 16.5, vec3f(0.0), vec3f(1.0));
+    let v2 = lv * lv;
+    let v4 = v2 * v2;
+    let sig = 15.5 * v4 * v2 - 40.14 * v4 * lv + 31.96 * v4 - 6.868 * v2 * lv
+            + 0.4298 * v2 + 0.1191 * lv - vec3f(0.00232);
+    let i0 = vec3f(1.19687900, -0.09802088, -0.09902974);
+    let i1 = vec3f(-0.05289685, 1.15190313, -0.09896118);
+    let i2 = vec3f(-0.05297163, -0.09804345, 1.15107367);
+    return clamp(vec3f(dot(i0, sig), dot(i1, sig), dot(i2, sig)), vec3f(0.0), vec3f(1.0));
+}
+
+fn linearToSrgb(c: vec3f) -> vec3f {
+    let cl = clamp(sanitize3(c), vec3f(0.0), vec3f(1.0));
+    return pow(max(cl, vec3f(1e-6)), vec3f(1.0 / 2.2));
+}
+
+@fragment fn fsPresent(@builtin(position) pt: vec4f) -> @location(0) vec4f {
+    let w = i32(params.dims_pass_denoise.x);
+    let h = i32(params.dims_pass_denoise.y);
+    let pass_mode = params.dims_pass_denoise.z;
+    let denoise = params.dims_pass_denoise.w;
+    let x = clamp(i32(pt.x), 0, w - 1);
+    let y = clamp(i32(pt.y), 0, h - 1);
+
+    let c0 = loadPixel(x, y, w, h);
+
+    if (pass_mode == 1u) {
+        return vec4f(linearToSrgb(clamp(c0, vec3f(0.0), vec3f(1.0))), 1.0);
+    }
+    if (pass_mode == 2u || pass_mode == 4u) {
+        return vec4f(clamp(c0, vec3f(0.0), vec3f(1.0)), 1.0);
+    }
+
+    var col = c0;
+    if (denoise != 0u) {
+        let l0 = max(luma3(c0), 0.0);
+        let sigma2 = 0.004 + 0.018 * l0 * l0;
+        var sum = c0;
+        var wsum = 1.0;
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) { continue; }
+                let c1 = loadPixel(x + dx, y + dy, w, h);
+                let d = c1 - c0;
+                let diff = dot(d, d);
+                let spatial = select(0.40, 0.25, dx != 0 && dy != 0);
+                let wt = exp(-diff / sigma2) * spatial;
+                sum += c1 * wt;
+                wsum += wt;
+            }
+        }
+        col = sum / wsum;
+    }
+
+    return vec4f(linearToSrgb(agxTonemap(col)), 1.0);
+}
+"#;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PathTraceConfig {
@@ -29,6 +137,10 @@ pub struct PathTraceConfig {
     pub radiance_clamp: f32,
     /// Enable post-trace edge-stopping bilateral denoiser (default true).
     pub denoise: bool,
+    /// Optional background sky color override (linear RGB).
+    pub bg_color: Option<[f32; 3]>,
+    /// Optional override for showing the HDRI environment map in the background.
+    pub env_bg: Option<bool>,
 }
 
 impl Default for PathTraceConfig {
@@ -38,8 +150,19 @@ impl Default for PathTraceConfig {
             pass: PassMode::Final,
             radiance_clamp: 12.0,
             denoise: true,
+            bg_color: None,
+            env_bg: None,
         }
     }
+}
+
+/// Result returned by each incremental progressive path-trace step.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct ProgressiveStepResult {
+    pub accumulated_spp: u32,
+    pub target_spp: u32,
+    pub done: bool,
+    pub step_ms: f64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +231,7 @@ struct GpuPtFrame {
     lights: [GpuPtLight; MAX_PT_LIGHTS],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuDeformFrame {
@@ -118,6 +242,7 @@ struct GpuDeformFrame {
     time_params: [f32; 4],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuDeformVertIn {
@@ -126,6 +251,7 @@ struct GpuDeformVertIn {
     uv_inst: [f32; 4],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuDeformInst {
@@ -135,6 +261,7 @@ struct GpuDeformInst {
     meta: [u32; 4],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuDeformVertOut {
@@ -142,21 +269,112 @@ struct GpuDeformVertOut {
     world_nrm: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuPresentParams {
+    dims_pass_denoise: [u32; 4],
+}
+
 struct PtPipelines {
     module: wgpu::ShaderModule,
     standard: Option<wgpu::ComputePipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
     stylized: Option<wgpu::ComputePipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
     deform: Option<wgpu::ComputePipeline>,
+}
+
+struct CachedPtScene {
+    ir_hash: String,
+    nbuf: wgpu::Buffer,
+    tbuf: wgpu::Buffer,
+    abuf: wgpu::Buffer,
+    mbuf: wgpu::Buffer,
+    mpbuf: wgpu::Buffer,
+    msbuf: wgpu::Buffer,
+    tex_view: wgpu::TextureView,
+    env_view: wgpu::TextureView,
+    tex_linear_mask: [u32; 4],
+    has_envmap: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct ProgressiveKey {
+    ir_hash: String,
+    width: u32,
+    height: u32,
+    eye: [u32; 3],
+    target: [u32; 3],
+    fov: u32,
+    span: u32,
+    cut_min: [u32; 3],
+    cut_max: [u32; 3],
+    pass: u32,
+    bounces: u32,
+    rad_clamp: u32,
+    bg_color: Option<[u32; 3]>,
+    env_bg: Option<bool>,
+}
+
+impl ProgressiveKey {
+    fn from_params(
+        ir_hash: &str,
+        width: u32,
+        height: u32,
+        view: View,
+        bounces: u32,
+        config: PathTraceConfig,
+    ) -> Self {
+        let f3 = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        Self {
+            ir_hash: ir_hash.to_string(),
+            width,
+            height,
+            eye: f3(view.eye),
+            target: f3(view.target),
+            fov: view.fov.to_bits(),
+            span: view.span.to_bits(),
+            cut_min: f3(config.cuts.0),
+            cut_max: f3(config.cuts.1),
+            pass: config.pass as u32,
+            bounces,
+            rad_clamp: config.radiance_clamp.to_bits(),
+            bg_color: config
+                .bg_color
+                .map(|c| [c[0].to_bits(), c[1].to_bits(), c[2].to_bits()]),
+            env_bg: config.env_bg,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProgressivePtState {
+    scene: Option<CachedPtScene>,
+    key: Option<ProgressiveKey>,
+    width: u32,
+    height: u32,
+    accum_buf: Option<wgpu::Buffer>,
+    frame_buf: Option<wgpu::Buffer>,
+    present_buf: Option<wgpu::Buffer>,
+    accumulated_spp: u32,
+    needs_clear: bool,
 }
 
 pub struct PathTracer {
     bgl: wgpu::BindGroupLayout,
     pl: wgpu::PipelineLayout,
+    #[cfg(not(target_arch = "wasm32"))]
     deform_bgl: wgpu::BindGroupLayout,
+    #[cfg(not(target_arch = "wasm32"))]
     deform_pl: wgpu::PipelineLayout,
+    present_bgl: wgpu::BindGroupLayout,
+    present_pl: wgpu::PipelineLayout,
+    present_module: wgpu::ShaderModule,
+    present_pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     tex_sampler: wgpu::Sampler,
     env_sampler: wgpu::Sampler,
     pipelines: Mutex<HashMap<String, PtPipelines>>,
+    progressive: Mutex<ProgressivePtState>,
 }
 
 impl PathTracer {
@@ -263,6 +481,7 @@ impl PathTracer {
             push_constant_ranges: &[],
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         let deform_bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pt-deform-bgl"),
             entries: &[
@@ -292,25 +511,117 @@ impl PathTracer {
             ],
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         let deform_pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pt-deform-pl"),
             bind_group_layouts: &[&deform_bgl],
             push_constant_ranges: &[],
         });
 
+        let present_bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pt-present-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let present_pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pt-present-pl"),
+            bind_group_layouts: &[&present_bgl],
+            push_constant_ranges: &[],
+        });
+        let present_module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pt-present-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(PT_PRESENT_WGSL.into()),
+        });
+
         Self {
             bgl,
             pl,
+            #[cfg(not(target_arch = "wasm32"))]
             deform_bgl,
+            #[cfg(not(target_arch = "wasm32"))]
             deform_pl,
+            present_bgl,
+            present_pl,
+            present_module,
+            present_pipelines: Mutex::new(HashMap::new()),
             tex_sampler,
             env_sampler,
             pipelines: Mutex::new(HashMap::new()),
+            progressive: Mutex::new(ProgressivePtState::default()),
         }
     }
 
     pub fn pipeline_cache_len(&self) -> usize {
         self.pipelines.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Reset progressive accumulation sample count (keeps cached scene BVH/material buffers).
+    pub fn reset_accumulation(&self) {
+        if let Ok(mut st) = self.progressive.lock() {
+            st.accumulated_spp = 0;
+            st.needs_clear = true;
+        }
+    }
+
+    /// Drop cached scene buffers and reset progressive accumulation (call on scene recompile).
+    pub fn clear_scene_cache(&self) {
+        if let Ok(mut st) = self.progressive.lock() {
+            st.scene = None;
+            st.key = None;
+            st.accumulated_spp = 0;
+            st.needs_clear = true;
+        }
+    }
+
+    fn ensure_present_pipeline(&self, dev: &wgpu::Device, format: wgpu::TextureFormat) {
+        let mut cache = self.present_pipelines.lock().unwrap();
+        cache.entry(format).or_insert_with(|| {
+            dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("pt-present-pipe"),
+                layout: Some(&self.present_pl),
+                vertex: wgpu::VertexState {
+                    module: &self.present_module,
+                    entry_point: Some("vsPresent"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.present_module,
+                    entry_point: Some("fsPresent"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        });
     }
 
     fn ensure_pipeline(&self, dev: &wgpu::Device, world: &CompiledWorld, need_stylized: bool) -> String {
@@ -322,11 +633,8 @@ impl PathTracer {
                 label: Some("pathtrace-dynamic-wgsl"),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
-            let has_deform = world
-                .materials
-                .iter()
-                .any(|m| !m.deform_wgsl_body.is_empty());
-            let deform = if has_deform {
+            #[cfg(not(target_arch = "wasm32"))]
+            let deform = if world.materials.iter().any(|m| !m.deform_wgsl_body.is_empty()) {
                 let dsrc = build_deform_wgsl(&world.materials);
                 let dmod = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("pathtrace-deform-wgsl"),
@@ -346,10 +654,13 @@ impl PathTracer {
             PtPipelines {
                 module,
                 standard: None,
+                #[cfg(not(target_arch = "wasm32"))]
                 stylized: None,
+                #[cfg(not(target_arch = "wasm32"))]
                 deform,
             }
         });
+        #[cfg(not(target_arch = "wasm32"))]
         if need_stylized {
             if entry.stylized.is_none() {
                 entry.stylized = Some(dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -361,7 +672,10 @@ impl PathTracer {
                     cache: None,
                 }));
             }
-        } else if entry.standard.is_none() {
+            return key;
+        }
+        let _ = need_stylized;
+        if entry.standard.is_none() {
             entry.standard = Some(dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("pt-compute-main"),
                 layout: Some(&self.pl),
@@ -374,7 +688,289 @@ impl PathTracer {
         key
     }
 
+    /// Trace `samples_per_step` incremental path-trace samples into a persistent GPU accumulation
+    /// buffer and blit directly to `target_view` (`target_format`) with ZERO CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_to_view(
+        &self,
+        ctx: &GpuContext,
+        world: &CompiledWorld,
+        space: &SpaceIndex,
+        view: View,
+        width: u32,
+        height: u32,
+        samples_per_step: u32,
+        target_spp: u32,
+        bounces: u32,
+        config: PathTraceConfig,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<ProgressiveStepResult, PathTraceError> {
+        let t0 = Instant::now();
+        let dev = &ctx.device;
+        let width = width.max(1);
+        let height = height.max(1);
+        let pass = config.pass;
+        let max_bounces = bounces.clamp(1, 8);
+        let eff_target_spp = match pass {
+            PassMode::Albedo | PassMode::Normal => target_spp.clamp(1, 4),
+            _ => target_spp.clamp(1, 512),
+        };
+        let step_spp = samples_per_step.clamp(1, 16);
+
+        let pipe_key = self.ensure_pipeline(dev, world, false);
+        self.ensure_present_pipeline(dev, target_format);
+
+        let mut st = self.progressive.lock().unwrap();
+
+        // 1. Upload/cache scene BVH, triangle attributes, materials, textures, and HDRI envmap per ir_hash
+        if st.scene.as_ref().map(|s| s.ir_hash.as_str()) != Some(world.ir_hash.as_str()) {
+            st.scene = Some(upload_pt_scene(dev, &ctx.queue, world, &space.bvh));
+            st.accumulated_spp = 0;
+            st.needs_clear = true;
+        }
+
+        // 2. Allocate or resize persistent GPU accumulation & uniform buffers
+        let out_bytes = (width as u64) * (height as u64) * 16;
+        if st.accum_buf.is_none() || st.width != width || st.height != height {
+            st.accum_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pt-prog-accum"),
+                size: out_bytes.max(16),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            st.width = width;
+            st.height = height;
+            st.accumulated_spp = 0;
+            st.needs_clear = true;
+        }
+        if st.frame_buf.is_none() {
+            st.frame_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pt-prog-frame"),
+                size: std::mem::size_of::<GpuPtFrame>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if st.present_buf.is_none() {
+            st.present_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pt-prog-present"),
+                size: std::mem::size_of::<GpuPresentParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+
+        // 3. Detect camera / config changes -> GPU-side buffer clear
+        let key = ProgressiveKey::from_params(&world.ir_hash, width, height, view, max_bounces, config);
+        if st.key.as_ref() != Some(&key) {
+            st.key = Some(key);
+            st.accumulated_spp = 0;
+            st.needs_clear = true;
+        }
+
+        let remaining = eff_target_spp.saturating_sub(st.accumulated_spp);
+        let cur_batch = remaining.min(step_spp);
+        let sample_offset = st.accumulated_spp;
+        let do_clear = st.needs_clear;
+
+        let scene = st.scene.as_ref().unwrap();
+        let accum_buf = st.accum_buf.as_ref().unwrap();
+        let frame_buf = st.frame_buf.as_ref().unwrap();
+        let present_buf = st.present_buf.as_ref().unwrap();
+
+        let (right, up, back) = camera_axes(view.eye - view.target);
+        let tan_half_fov = if view.fov > 0.0 {
+            (view.fov.to_radians() * 0.5).tan()
+        } else {
+            0.0
+        };
+        let mut gpu_lights = [GpuPtLight::zeroed(); MAX_PT_LIGHTS];
+        for (i, l) in world.lights.iter().take(MAX_PT_LIGHTS).enumerate() {
+            gpu_lights[i] = GpuPtLight {
+                pos_radius: [l.position[0], l.position[1], l.position[2], l.radius],
+                col_power: [l.color[0], l.color[1], l.color[2], l.power],
+            };
+        }
+        let (cut_min, cut_max) = config.cuts;
+        let rad_clamp = if config.radiance_clamp > 0.0 {
+            config.radiance_clamp
+        } else {
+            12.0
+        };
+        let sky_col = config.bg_color.unwrap_or(world.sky.color);
+        let env_bg = config.env_bg.unwrap_or(world.sky.env_bg);
+
+        let frame = GpuPtFrame {
+            eye: [view.eye.x, view.eye.y, view.eye.z, if world.sky.studio_ibl { 1.0 } else { 0.0 }],
+            cam_right: [right.x, right.y, right.z, 0.0],
+            cam_up: [up.x, up.y, up.z, 0.0],
+            cam_back: [back.x, back.y, back.z, 0.0],
+            sun_dir_strength: [
+                world.sky.sun_dir[0],
+                world.sky.sun_dir[1],
+                world.sky.sun_dir[2],
+                world.sky.sun_strength,
+            ],
+            sun_color_ambient: [
+                world.sky.sun_color[0],
+                world.sky.sun_color[1],
+                world.sky.sun_color[2],
+                world.sky.ambient,
+            ],
+            sky_studio: [
+                sky_col[0],
+                sky_col[1],
+                sky_col[2],
+                if world.sky.studio_ibl { 1.0 } else { 0.0 },
+            ],
+            env_meta: [
+                if scene.has_envmap { 1.0 } else { 0.0 },
+                world.sky.env_exposure,
+                world.sky.env_rot.to_radians(),
+                if env_bg { 1.0 } else { 0.0 },
+            ],
+            tex_linear_mask: scene.tex_linear_mask,
+            cut_min: [cut_min.x, cut_min.y, cut_min.z, rad_clamp],
+            cut_max: [cut_max.x, cut_max.y, cut_max.z, world.lights.len().min(MAX_PT_LIGHTS) as f32],
+            time_params: [world.time, pass as u32 as f32, width as f32, height as f32],
+            dims_spp_bounces: [width, height, eff_target_spp, max_bounces],
+            batch_params: [sample_offset, cur_batch, 0, 0],
+            lens_params: [tan_half_fov, view.span, width as f32 / height as f32, 1.0],
+            response: GpuResponseUniforms::from_ir(&world.response),
+            lights: gpu_lights,
+        };
+        ctx.queue.write_buffer(frame_buf, 0, bytemuck::bytes_of(&frame));
+
+        let present_params = GpuPresentParams {
+            dims_pass_denoise: [width, height, pass as u32, u32::from(config.denoise)],
+        };
+        ctx.queue
+            .write_buffer(present_buf, 0, bytemuck::bytes_of(&present_params));
+
+        let pt_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pt-prog-bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: scene.nbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: scene.tbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: scene.abuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: scene.mbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: scene.mpbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: scene.msbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: accum_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&scene.tex_view) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&scene.env_view) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
+            ],
+        });
+        let present_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pt-present-bg"),
+            layout: &self.present_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: present_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: accum_buf.as_entire_binding() },
+            ],
+        });
+
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pt-prog-enc"),
+        });
+        if do_clear {
+            enc.clear_buffer(accum_buf, 0, None);
+        }
+        if cur_batch > 0 {
+            let pcache = self.pipelines.lock().unwrap();
+            let pipe = pcache.get(&pipe_key).unwrap().standard.as_ref().unwrap();
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pt-prog-compute"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(pipe);
+            cpass.set_bind_group(0, &pt_bg, &[]);
+            cpass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
+        }
+        {
+            let pres_cache = self.present_pipelines.lock().unwrap();
+            let pres_pipe = pres_cache.get(&target_format).unwrap();
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pt-prog-present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            rpass.set_pipeline(pres_pipe);
+            rpass.set_bind_group(0, &present_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+        ctx.queue.submit(Some(enc.finish()));
+
+        st.needs_clear = false;
+        st.accumulated_spp = st.accumulated_spp.saturating_add(cur_batch);
+        let accumulated_spp = st.accumulated_spp;
+        let done = accumulated_spp >= eff_target_spp;
+
+        Ok(ProgressiveStepResult {
+            accumulated_spp,
+            target_spp: eff_target_spp,
+            done,
+            step_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Trace `samples_per_step` incremental path-trace samples and present directly to a
+    /// `wgpu::Surface` with ZERO CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_to_surface(
+        &self,
+        ctx: &GpuContext,
+        world: &CompiledWorld,
+        space: &SpaceIndex,
+        view: View,
+        width: u32,
+        height: u32,
+        samples_per_step: u32,
+        target_spp: u32,
+        bounces: u32,
+        config: PathTraceConfig,
+        surface: &wgpu::Surface<'_>,
+        surface_format: wgpu::TextureFormat,
+    ) -> Result<ProgressiveStepResult, PathTraceError> {
+        let frame = surface
+            .get_current_texture()
+            .map_err(|e| PathTraceError::Other(format!("surface acquire failed: {e}")))?;
+        let surface_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let res = self.step_to_view(
+            ctx,
+            world,
+            space,
+            view,
+            width,
+            height,
+            samples_per_step,
+            target_spp,
+            bounces,
+            config,
+            &surface_view,
+            surface_format,
+        )?;
+        frame.present();
+        Ok(res)
+    }
+
     /// Path-trace `world` at `(width, height)` with `spp` samples per pixel and `bounces` max depth.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn render(
         &self,
         ctx: &GpuContext,
@@ -400,6 +996,7 @@ impl PathTracer {
     }
 
     /// Path-trace `world` with explicit section cuts and intrinsic AOV `PassMode`.
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_options(
         &self,
@@ -432,6 +1029,7 @@ impl PathTracer {
     }
 
     /// Path-trace `world` with full `PathTraceConfig` (cuts, AOV pass, radiance clamp, denoiser toggle).
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_config(
         &self,
@@ -1006,6 +1604,7 @@ impl PathTracer {
         Ok((img, t0.elapsed().as_secs_f64() * 1000.0))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     fn deform_bvh_if_needed(
         &self,
@@ -1171,6 +1770,227 @@ impl PathTracer {
     }
 }
 
+fn upload_pt_scene(
+    dev: &wgpu::Device,
+    queue: &wgpu::Queue,
+    world: &CompiledWorld,
+    active_bvh: &studio_geom::Bvh,
+) -> CachedPtScene {
+    let gpu_mats = build_gpu_materials(&world.materials);
+    let gpu_mat_params = pack_mat_params(world);
+    let gpu_mesh_stats = pack_mesh_stats(world);
+
+    let tex_w = world
+        .textures
+        .iter()
+        .map(|t| t.width)
+        .max()
+        .unwrap_or(16)
+        .clamp(16, 1024);
+    let tex_h = world
+        .textures
+        .iter()
+        .map(|t| t.height)
+        .max()
+        .unwrap_or(16)
+        .clamp(16, 1024);
+    let layers = (world.textures.len().max(1) as u32).max(2);
+    let tex_array = dev.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pt-canvas2d-array"),
+        size: wgpu::Extent3d {
+            width: tex_w,
+            height: tex_h,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut tex_linear_mask = [0u32; 4];
+    if world.textures.is_empty() {
+        let white = vec![255u8; (tex_w * tex_h * 4) as usize];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex_array,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &white,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(tex_w * 4),
+                rows_per_image: Some(tex_h),
+            },
+            wgpu::Extent3d {
+                width: tex_w,
+                height: tex_h,
+                depth_or_array_layers: 1,
+            },
+        );
+    } else {
+        for (layer, tex) in world.textures.iter().enumerate() {
+            if tex.is_linear && layer < 128 {
+                tex_linear_mask[layer >> 5] |= 1u32 << (layer & 31);
+            }
+            let data = if tex.width == tex_w && tex.height == tex_h {
+                tex.rgba.clone()
+            } else {
+                let src = image::RgbaImage::from_raw(tex.width, tex.height, tex.rgba.clone()).unwrap();
+                image::imageops::resize(&src, tex_w, tex_h, image::imageops::FilterType::Triangle)
+                    .into_raw()
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex_array,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(tex_w * 4),
+                    rows_per_image: Some(tex_h),
+                },
+                wgpu::Extent3d {
+                    width: tex_w,
+                    height: tex_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    let tex_view = tex_array.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let (env_view, has_envmap) = upload_envmap_texture(dev, queue, world.envmap.as_deref());
+
+    let mut gpu_tris = Vec::with_capacity(active_bvh.prim_indices.len().max(1));
+    let mut gpu_attrs = Vec::with_capacity(active_bvh.prim_indices.len().max(1));
+    for &pi in &active_bvh.prim_indices {
+        let t = active_bvh.tris[pi as usize];
+        let inst = &world.instances[t.item_index as usize];
+        let mat_id = inst.material_id;
+        let mesh_id = inst.mesh_id;
+        let mat = &world.materials[mat_id as usize];
+        let ink_u32 = u32::from(inst.ink_enabled && mat.ink_enabled);
+        let e1 = t.v1 - t.v0;
+        let e2 = t.v2 - t.v0;
+        gpu_tris.push(GpuPtTri {
+            v0_mat: [t.v0.x, t.v0.y, t.v0.z, f32::from_bits(mat_id)],
+            e1_pad: [e1.x, e1.y, e1.z, f32::from_bits(t.item_index)],
+            e2_pad: [e2.x, e2.y, e2.z, f32::from_bits(ink_u32)],
+            n0_pad: [t.n0.x, t.n0.y, t.n0.z, 0.0],
+            n1_pad: [t.n1.x, t.n1.y, t.n1.z, 0.0],
+            n2_pad: [t.n2.x, t.n2.y, t.n2.z, 0.0],
+            uv0_uv1: [t.uv0.x, t.uv0.y, t.uv1.x, t.uv1.y],
+            uv2_pad: [t.uv2.x, t.uv2.y, 0.0, 0.0],
+        });
+        let (l0, ao0, c0, l1, ao1, c1, l2, ao2, c2) =
+            if let Some(mesh) = world.meshes.get(mesh_id as usize) {
+                let bi = (t.tri_index as usize) * 3;
+                if bi + 2 < mesh.indices.len() {
+                    let i0 = mesh.indices[bi] as usize;
+                    let i1 = mesh.indices[bi + 1] as usize;
+                    let i2 = mesh.indices[bi + 2] as usize;
+                    if i0 < mesh.vertices.len()
+                        && i1 < mesh.vertices.len()
+                        && i2 < mesh.vertices.len()
+                    {
+                        let v0 = mesh.vertices[i0];
+                        let v1 = mesh.vertices[i1];
+                        let v2 = mesh.vertices[i2];
+                        (
+                            v0.pos, v0.ao, v0.curv, v1.pos, v1.ao, v1.curv, v2.pos, v2.ao, v2.curv,
+                        )
+                    } else {
+                        ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
+                    }
+                } else {
+                    ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
+                }
+            } else {
+                ([0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0, [0.0; 3], 1.0, 0.0)
+            };
+        gpu_attrs.push(GpuPtTriAttr {
+            l0_ao0: [l0[0], l0[1], l0[2], ao0],
+            l1_ao1: [l1[0], l1[1], l1[2], ao1],
+            l2_ao2: [l2[0], l2[1], l2[2], ao2],
+            curv_mesh: [c0, c1, c2, f32::from_bits(mesh_id)],
+        });
+    }
+    if gpu_tris.is_empty() {
+        gpu_tris.push(GpuPtTri::zeroed());
+        gpu_attrs.push(GpuPtTriAttr::zeroed());
+    }
+
+    let mut gpu_nodes: Vec<GpuBvhNode> = active_bvh
+        .nodes
+        .iter()
+        .map(|n| GpuBvhNode {
+            min_left: [n.min[0], n.min[1], n.min[2], f32::from_bits(n.left_or_first)],
+            max_cnt: [n.max[0], n.max[1], n.max[2], f32::from_bits(n.count)],
+        })
+        .collect();
+    if gpu_nodes.is_empty() {
+        gpu_nodes.push(GpuBvhNode::zeroed());
+    }
+
+    let nbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pt-nodes"),
+        contents: bytemuck::cast_slice(&gpu_nodes),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let tbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pt-tris"),
+        contents: bytemuck::cast_slice(&gpu_tris),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let abuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pt-tri-attrs"),
+        contents: bytemuck::cast_slice(&gpu_attrs),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let mbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pt-mats"),
+        contents: bytemuck::cast_slice(&gpu_mats),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let mpbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pt-mat-params"),
+        contents: bytemuck::cast_slice(&gpu_mat_params),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let msbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pt-mesh-stats"),
+        contents: bytemuck::cast_slice(&gpu_mesh_stats),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+
+    CachedPtScene {
+        ir_hash: world.ir_hash.clone(),
+        nbuf,
+        tbuf,
+        abuf,
+        mbuf,
+        mpbuf,
+        msbuf,
+        tex_view,
+        env_view,
+        tex_linear_mask,
+        has_envmap,
+    }
+}
+
 fn build_pathtrace_wgsl(materials: &[MaterialIr]) -> String {
     let mut cases = String::new();
     let mut shadow_cases = String::new();
@@ -1188,50 +2008,60 @@ fn build_pathtrace_wgsl(materials: &[MaterialIr]) -> String {
         .replace("// SHADOW_MATERIAL_CASES", &shadow_cases)
 }
 
-fn build_deform_wgsl(materials: &[MaterialIr]) -> String {
-    let mut deform_cases = String::new();
-    for m in materials {
-        if !m.deform_wgsl_body.is_empty() {
-            deform_cases.push_str(&format!(
-                "        case {}u: {{\n{}\n        }}\n",
-                m.id, m.deform_wgsl_body
-            ));
+#[cfg(not(target_arch = "wasm32"))]
+use native_post::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_post {
+    use super::*;
+
+    pub(super) fn build_deform_wgsl(materials: &[MaterialIr]) -> String {
+        let mut deform_cases = String::new();
+        for m in materials {
+            if !m.deform_wgsl_body.is_empty() {
+                deform_cases.push_str(&format!(
+                    "        case {}u: {{\n{}\n        }}\n",
+                    m.id, m.deform_wgsl_body
+                ));
+            }
         }
+        format!("{COMMON_WGSL}\n{DEFORM_WGSL_TEMPLATE}").replace("// DEFORM_CASES", &deform_cases)
     }
-    format!("{COMMON_WGSL}\n{DEFORM_WGSL_TEMPLATE}").replace("// DEFORM_CASES", &deform_cases)
-}
 
-fn readback_vec4(dev: &wgpu::Device, read_buf: &wgpu::Buffer) -> Result<Vec<Vec4>, PathTraceError> {
-    let slice = read_buf.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    dev.poll(wgpu::Maintain::Wait);
-    rx.recv()
-        .map_err(|e| PathTraceError::Other(e.to_string()))?
-        .map_err(|e| PathTraceError::Other(format!("{e:?}")))?;
-    let out = {
-        let mapped = slice.get_mapped_range();
-        let raw: &[Vec4] = bytemuck::cast_slice(&mapped);
-        raw.to_vec()
-    };
-    read_buf.unmap();
-    Ok(out)
-}
+    pub(super) fn readback_vec4(
+        dev: &wgpu::Device,
+        read_buf: &wgpu::Buffer,
+    ) -> Result<Vec<Vec4>, PathTraceError> {
+        let slice = read_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        dev.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| PathTraceError::Other(e.to_string()))?
+            .map_err(|e| PathTraceError::Other(format!("{e:?}")))?;
+        let out = {
+            let mapped = slice.get_mapped_range();
+            let raw: &[Vec4] = bytemuck::cast_slice(&mapped);
+            raw.to_vec()
+        };
+        read_buf.unmap();
+        Ok(out)
+    }
 
-fn push_srgb(rgb: &mut Vec<u8>, c: Vec3) {
-    let cl = sanitize3(c).clamp(Vec3::ZERO, Vec3::ONE);
-    let to_u8 = |v: f32| -> u8 {
-        let g = if v > 1e-6 { v.powf(1.0 / 2.2) } else { 0.0 };
-        (g.clamp(0.0, 1.0) * 255.0).round() as u8
-    };
-    rgb.push(to_u8(cl.x));
-    rgb.push(to_u8(cl.y));
-    rgb.push(to_u8(cl.z));
-}
+    pub(super) fn push_srgb(rgb: &mut Vec<u8>, c: Vec3) {
+        let cl = sanitize3(c).clamp(Vec3::ZERO, Vec3::ONE);
+        let to_u8 = |v: f32| -> u8 {
+            let g = if v > 1e-6 { v.powf(1.0 / 2.2) } else { 0.0 };
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        rgb.push(to_u8(cl.x));
+        rgb.push(to_u8(cl.y));
+        rgb.push(to_u8(cl.z));
+    }
 
-fn sanitize3(v: Vec3) -> Vec3 {
+    pub(super) fn sanitize3(v: Vec3) -> Vec3 {
     Vec3::new(
         if v.x.is_finite() && v.x.abs() < 1e20 { v.x } else { 0.0 },
         if v.y.is_finite() && v.y.abs() < 1e20 { v.y } else { 0.0 },
@@ -1282,7 +2112,7 @@ fn quantize_band(val: f32, bands: f32, soft: f32) -> f32 {
 
 /// Exact CPU mirror of `common.wgsl::evalResponse` (pre-albedo demodulated response).
 #[allow(clippy::too_many_arguments)]
-fn eval_response_cpu(
+pub(super) fn eval_response_cpu(
     resp: &ResponseIr,
     albedo: Vec3,
     metal: f32,
@@ -1382,7 +2212,7 @@ fn eval_response_cpu(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_ink_edge_cpu(
+pub(super) fn eval_ink_edge_cpu(
     resp: &ResponseIr,
     emit_depth: &[Vec4],
     gbuf: &[Vec4],
@@ -1458,7 +2288,7 @@ fn eval_ink_edge_cpu(
     max_depth_e.max(max_norm_e.max(max_id_e)).clamp(0.0, 1.0)
 }
 
-fn guided_bilateral_denoise(
+pub(super) fn guided_bilateral_denoise(
     src: &[Vec3],
     emit_depth: &[Vec4],
     gbuf: &[Vec4],
@@ -1518,7 +2348,7 @@ fn guided_bilateral_denoise(
     cur
 }
 
-fn bilateral_denoise(src: &[Vec3], w: usize, h: usize) -> Vec<Vec3> {
+pub(super) fn bilateral_denoise(src: &[Vec3], w: usize, h: usize) -> Vec<Vec3> {
     let mut out = vec![Vec3::ZERO; w * h];
     for y in 0..h {
         for x in 0..w {
@@ -1548,7 +2378,7 @@ fn bilateral_denoise(src: &[Vec3], w: usize, h: usize) -> Vec<Vec3> {
     out
 }
 
-fn agx_tonemap(x: Vec3) -> Vec3 {
+pub(super) fn agx_tonemap(x: Vec3) -> Vec3 {
     let c = sanitize3(x).max(Vec3::ZERO);
     let m0 = Vec3::new(0.84247906, 0.07843360, 0.07922375);
     let m1 = Vec3::new(0.04232824, 0.87846864, 0.07916613);
@@ -1571,3 +2401,5 @@ fn agx_tonemap(x: Vec3) -> Vec3 {
     let i2 = Vec3::new(-0.05297163, -0.09804345, 1.15107367);
     Vec3::new(i0.dot(sig), i1.dot(sig), i2.dot(sig)).clamp(Vec3::ZERO, Vec3::ONE)
 }
+}
+

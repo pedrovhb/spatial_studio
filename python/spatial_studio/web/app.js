@@ -1,413 +1,1162 @@
-import { GlbOrbitViewer } from "/static/gl_viewer.js";
+/**
+ * Spatial Studio — Client-Side WebGPU 3D Browser & Live .studio IDE
+ *
+ * Single rendering engine architecture (KISS):
+ * - 100% client-side WebGPU via `/static/wasm/studio_wasm.js` (`StudioEngine`, `extract_assets`).
+ * - Zero server GPU rendering, zero WebSocket PNG streaming, zero WebGL2 fallback.
+ * - Auto-discovers `.studio` scenes, companion assets, and custom pages via the zero-GPU server.
+ */
+
+import init, { StudioEngine, extract_assets } from "/static/wasm/studio_wasm.js";
 
 const $ = (id) => document.getElementById(id);
 
+const PREFERRED_SCENES = [
+  "v2_surveyor_lookdev.studio",
+  "b1_organic_sculpt.studio",
+  "b3_apothecary_workbench.studio",
+];
+
+const CUT_SPECS = [
+  { key: "maxX", label: "+X", axis: 0, side: "max" },
+  { key: "minX", label: "-X", axis: 0, side: "min" },
+  { key: "maxY", label: "+Y", axis: 1, side: "max" },
+  { key: "minY", label: "-Y", axis: 1, side: "min" },
+  { key: "maxZ", label: "+Z", axis: 2, side: "max" },
+  { key: "minZ", label: "-Z", axis: 2, side: "min" },
+];
+
 const state = {
-  sessionId: "default",
-  ws: null,
-  reconnectTimer: null,
-  mode: "lit",
-  activePass: "final",
-  activeScreen: "",
-  screens: [],
-  cameras: [],
-  activeCamera: "",
-  noBloom: false,
-  verifySummary: null,
+  engine: null,
+  gpuReady: false,
+  wasmReady: false,
+
+  // Catalog
+  roots: [],
+  categories: [],
+  resources: [],
+  activeCategory: "All",
+  searchQuery: "",
+  previewCache: new Map(), // resourceId -> dataURL captured client-side
+
+  // Active scene
   activeResourceId: null,
-  customPageOpen: false,
+  activeResource: null,
+  activeSource: "",
+  loadedAssetsForId: null,
+  loadedAssetPaths: new Set(),
+  meta: null,
+  parts: [],
+  selectedPartPath: null,
+  verifyReport: null,
 
-  // Auto-discovered resource catalog state
-  catalog: {
-    roots: [],
-    categories: [],
-    resources: [],
-    total: 0,
-  },
-  filterCategory: "All",
-  filterQuery: "",
+  // View & Renderer state
+  renderer: "raster", // "raster" | "pathtrace"
+  pass: "lit",
+  bgMode: "scene",
+  bloom: true,
+  ptTargetSpp: 64,
+  ptBounces: 6,
+  ptDenoise: true,
+  ptRafId: 0,
+  ptLastStepMs: 0,
 
+  // Camera orbit
   camera: {
-    eye: [2.5, 1.8, 2.5],
-    target: [0, 0.5, 0],
+    yaw: 35,
+    pitch: 22,
+    distance: 3.0,
+    target: [0, 0, 0],
     fov: 45,
     ortho: false,
-    span: 2.0,
-    time: 0,
-    duration: 6,
-    fps: 24,
-    bounds_min: [-1, -1, -1],
-    bounds_max: [1, 1, 1],
-    cuts_min: [-1e6, -1e6, -1e6],
-    cuts_max: [1e6, 1e6, 1e6],
+    cameraName: null,
   },
-  cutsUi: {
-    "+x": { enabled: false, value: 0 },
-    "-x": { enabled: false, value: 0 },
-    "+y": { enabled: false, value: 0 },
-    "-y": { enabled: false, value: 0 },
-    "+z": { enabled: false, value: 0 },
-    "-z": { enabled: false, value: 0 },
-  },
-  tree: [],
-  selectedPath: null,
-  geometryRevision: -1,
-  loadedGlbRevision: -1,
-  editorDirty: false,
-  playing4d: false,
-  play4dRaf: null,
-  play4dLastTs: 0,
-  glViewer: null,
-  thumbObserver: null,
 
-  // Unified pointer & multi-touch state for server WebGPU viewport
-  pointers: new Map(),
-  drag: {
-    active: false,
-    mode: "orbit",
-    startX: 0,
-    startY: 0,
-    lastX: 0,
-    lastY: 0,
-    lastPinchDist: 0,
-    lastMidX: 0,
-    lastMidY: 0,
-    moved: false,
-    pendingSend: false,
+  // Bidirectional section cuts
+  cuts: {
+    maxX: { enabled: false, value: 1.0 },
+    minX: { enabled: false, value: -1.0 },
+    maxY: { enabled: false, value: 1.0 },
+    minY: { enabled: false, value: -1.0 },
+    maxZ: { enabled: false, value: 1.0 },
+    minZ: { enabled: false, value: -1.0 },
   },
+
+  // 4D Timeline
+  time: 0,
+  timeMax: 6.0,
+  fps: 24,
+  playing4d: false,
+  play4dRafId: 0,
+  play4dLastTs: 0,
+
+  // Interaction & UI state
+  isInteracting: false,
+  wheelTimer: 0,
+  toastTimer: 0,
+  customPageOpen: false,
+  leftTab: "resources",
+  mobileTab: "viewport",
+  loadSeq: 0,
 };
 
 // ---- Helpers ----
 
-function escapeHtml(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
 }
 
-function encodePathSegments(relPath) {
-  return String(relPath)
+function encodePath(path) {
+  return String(path)
     .split("/")
-    .map((seg) => encodeURIComponent(seg))
+    .map((s) => encodeURIComponent(s))
     .join("/");
 }
 
-function formatBytes(n) {
-  const num = Number(n || 0);
-  if (num < 1024) return `${num} B`;
-  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
-  return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+function fmtBytes(n) {
+  if (!Number.isFinite(n)) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function setLoading(show, text = "Rendering…") {
-  const el = $("loadingOverlay");
+function fmtVec(arr, digits = 3) {
+  if (!Array.isArray(arr) || arr.length < 3) return "—";
+  return `(${Number(arr[0]).toFixed(digits)}, ${Number(arr[1]).toFixed(digits)}, ${Number(arr[2]).toFixed(digits)})`;
+}
+
+function setGpuStatus(kind, text) {
+  const pill = $("gpuStatusPill");
+  pill.className = `status-pill status-${kind}`;
+  $("gpuStatusText").textContent = text;
+}
+
+function setLoading(on, text = "Compiling…") {
   $("loadingText").textContent = text;
-  el.classList.toggle("hidden", !show);
+  $("loadingOverlay").classList.toggle("hidden", !on);
 }
 
-function showError(msg) {
-  const b = $("errorBanner");
+function showToast(message, variant = "warn", durationMs = 4500) {
+  const el = $("toastBanner");
+  el.textContent = message;
+  el.className = `toast-banner toast-${variant}`;
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    el.classList.add("hidden");
+  }, durationMs);
+}
+
+function showWebGpuError(title, detail) {
+  $("webgpuErrorTitle").textContent = title;
+  $("webgpuErrorMessage").textContent = String(detail || "Unknown WebGPU initialization error.");
+  $("webgpuErrorCard").classList.remove("hidden");
+  setGpuStatus("err", "WebGPU Unavailable");
+}
+
+function setEditorError(msg) {
+  const banner = $("errorBanner");
   if (!msg) {
-    b.classList.add("hidden");
-    b.textContent = "";
+    banner.textContent = "";
+    banner.classList.add("hidden");
   } else {
-    b.textContent = msg;
-    b.classList.remove("hidden");
+    banner.textContent = msg;
+    banner.classList.remove("hidden");
   }
 }
 
-function setWsStatus(kind, label) {
-  const badge = $("wsBadge");
-  badge.className = `status-pill status-${kind}`;
-  $("wsBadgeText").textContent = label;
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function sendWs(payload) {
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-    state.ws.send(JSON.stringify(payload));
+function activeStem() {
+  if (state.activeResource && state.activeResource.stem) {
+    return state.activeResource.stem.replace(/[^a-zA-Z0-9._-]/g, "_");
+  }
+  return "spatial_studio_scene";
+}
+
+// ---- Canvas Sizing (Physical Pixels) ----
+
+function syncCanvasSize() {
+  const canvas = $("viewport");
+  const stage = $("viewportStage");
+  if (!canvas || !stage) return false;
+  const rect = stage.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return false;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pw = Math.max(1, Math.round(rect.width * dpr));
+  const ph = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw;
+    canvas.height = ph;
+    if (state.engine) {
+      state.engine.resize(pw, ph);
+    }
     return true;
   }
   return false;
 }
 
-async function apiJson(url, opts = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
-  });
-  if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(`${res.status}: ${txt}`);
-  }
-  return res.json();
+// ---- Camera & Frame Parameters ----
+
+function sceneRadius() {
+  const r = state.meta && state.meta.bounds && Number(state.meta.bounds.radius);
+  return Number.isFinite(r) && r > 0.01 ? r : 1.0;
 }
 
-function isTypingInInput(target) {
-  if (!target) return false;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+function applyOrbitCamera(orb) {
+  if (!orb) return;
+  state.camera.yaw = Number(orb.yaw ?? 35);
+  state.camera.pitch = clamp(Number(orb.pitch ?? 22), -89.0, 89.0);
+  state.camera.distance = Math.max(0.05, Number(orb.distance ?? 3.0));
+  state.camera.target = Array.isArray(orb.target) ? orb.target.slice(0, 3).map(Number) : [0, 0, 0];
+  state.camera.fov = Number(orb.fov ?? 45);
 }
 
-// ---- Mobile Tab Navigation ----
-
-function setMobileTab(tab) {
-  document.body.dataset.mobileTab = tab;
-  document.querySelectorAll("[data-mobile-nav]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.mobileNav === tab);
-  });
-  if (tab === "resources") {
-    switchLeftTab("resources");
-  } else if (tab === "code") {
-    switchLeftTab("code");
-  }
-}
-
-function initMobileNav() {
-  document.querySelectorAll("[data-mobile-nav]").forEach((btn) => {
-    btn.addEventListener("click", () => setMobileTab(btn.dataset.mobileNav));
-  });
-}
-
-// ---- Left Tabs ----
-
-function switchLeftTab(target) {
-  document.querySelectorAll("[data-left-tab]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.leftTab === target);
-  });
-  $("leftTabResources").classList.toggle("active", target === "resources");
-  $("leftTabCode").classList.toggle("active", target === "code");
-  $("leftTabActivity").classList.toggle("active", target === "activity");
-  $("buildBtn").classList.toggle("hidden", target !== "code");
-}
-
-function initLeftTabs() {
-  document.querySelectorAll("[data-left-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => switchLeftTab(btn.dataset.leftTab));
-  });
-}
-
-// ---- Lazy Thumbnail Observer ----
-
-function ensureThumbObserver() {
-  if (state.thumbObserver) return state.thumbObserver;
-  if ("IntersectionObserver" in window) {
-    state.thumbObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const img = entry.target;
-          const src = img.dataset.thumbSrc;
-          if (src && !img.src) {
-            img.src = src;
-          }
-          state.thumbObserver.unobserve(img);
-        }
-      },
-      { rootMargin: "180px" }
-    );
-  }
-  return state.thumbObserver;
-}
-
-// ---- Resource Auto-Discovery Browser & Visual Gallery ----
-
-async function refreshResources({ silent = false } = {}) {
-  try {
-    const data = await apiJson("/api/resources");
-    state.catalog = data;
-    $("resourceCountBadge").textContent = String(data.total || 0);
-    const roots = data.roots || [];
-    const rootPill = $("rootsBadge");
-    rootPill.textContent = `${roots.length} ${roots.length === 1 ? "dir" : "dirs"}`;
-    rootPill.title = roots.map((r) => `${r.label}: ${r.path}`).join("\n");
-
-    renderCategoryPills();
-    renderResourceCards();
-    if (!$("galleryOverlay").classList.contains("hidden")) {
-      renderGalleryGrid();
+function buildCutBounds() {
+  const cutMin = [-1e6, -1e6, -1e6];
+  const cutMax = [1e6, 1e6, 1e6];
+  let anyActive = false;
+  for (const spec of CUT_SPECS) {
+    const c = state.cuts[spec.key];
+    if (c && c.enabled) {
+      anyActive = true;
+      if (spec.side === "min") cutMin[spec.axis] = c.value;
+      else cutMax[spec.axis] = c.value;
     }
-    syncActiveResourceChrome();
-  } catch (err) {
-    if (!silent) showError(`Resource scan error: ${err}`);
+  }
+  return anyActive ? { cut_min: cutMin, cut_max: cutMax } : {};
+}
+
+function buildFrameParams(extra = {}) {
+  return {
+    yaw: state.camera.yaw,
+    pitch: state.camera.pitch,
+    distance: state.camera.distance,
+    target: state.camera.target,
+    fov: state.camera.fov,
+    ortho: state.camera.ortho,
+    pass: state.pass,
+    bloom: state.bloom,
+    bg_mode: state.bgMode,
+    ...buildCutBounds(),
+    ...extra,
+  };
+}
+
+function buildPathtraceParams(samplesPerStep = 1) {
+  return buildFrameParams({
+    samples_per_step: samplesPerStep,
+    target_spp: state.ptTargetSpp,
+    bounces: state.ptBounces,
+    denoise: state.ptDenoise,
+  });
+}
+
+// ---- Rendering & Progressive Path Tracing ----
+
+function capturePreviewThumbnail(resourceId) {
+  if (!resourceId || state.isInteracting || state.playing4d || state.customPageOpen) return;
+  const canvas = $("viewport");
+  if (!canvas || canvas.width < 2 || canvas.height < 2) return;
+  try {
+    let dataUrl = canvas.toDataURL("image/webp", 0.75);
+    if (!dataUrl || !dataUrl.startsWith("data:image/")) {
+      dataUrl = canvas.toDataURL("image/png");
+    }
+    if (dataUrl && dataUrl.length > 256) {
+      state.previewCache.set(resourceId, dataUrl);
+      updatePreviewImagesInDom(resourceId, dataUrl);
+    }
+  } catch (_) {
+    // Some browsers disallow toDataURL on certain swapchain configs; ignore cleanly
   }
 }
 
-function getFilteredResources(queryOverride = null) {
-  const q = (queryOverride !== null ? queryOverride : state.filterQuery).trim().toLowerCase();
-  const cat = state.filterCategory;
-  return (state.catalog.resources || []).filter((r) => {
-    if (cat && cat !== "All" && r.category !== cat) return false;
-    if (!q) return true;
+function updatePreviewImagesInDom(resourceId, dataUrl) {
+  const cards = document.querySelectorAll(".resource-card");
+  for (const card of cards) {
+    if (card.dataset.resId !== resourceId) continue;
+    const img = card.querySelector("img.card-thumb");
+    const ph = card.querySelector(".card-thumb-placeholder");
+    if (img) {
+      img.src = dataUrl;
+      img.classList.remove("hidden");
+    }
+    if (ph) ph.classList.add("hidden");
+  }
+}
+
+function stopPathtraceLoop() {
+  if (state.ptRafId) {
+    cancelAnimationFrame(state.ptRafId);
+    state.ptRafId = 0;
+  }
+}
+
+function updateHud(label, timingText, ptText = "") {
+  $("hudBackend").textContent = label;
+  $("hudTiming").textContent = timingText;
+  const ptEl = $("hudPtBadge");
+  if (ptText) {
+    ptEl.textContent = ptText;
+    ptEl.classList.remove("hidden");
+  } else {
+    ptEl.textContent = "";
+    ptEl.classList.add("hidden");
+  }
+}
+
+function renderRasterFrame({ captureThumb = false } = {}) {
+  if (!state.engine || !state.meta || state.customPageOpen) return;
+  syncCanvasSize();
+  try {
+    const t0 = performance.now();
+    state.engine.render_frame(JSON.stringify(buildFrameParams()));
+    const dt = performance.now() - t0;
+    const modeTag = state.meta.response_mode && state.meta.response_mode !== "pbr"
+      ? `${state.meta.response_mode}/${state.pass}`
+      : state.pass;
+    updateHud(
+      `WebGPU · Raster (${modeTag})`,
+      `${dt.toFixed(1)} ms`,
+      state.renderer === "pathtrace" ? "PT paused (orbit)" : "",
+    );
+    $("mGpu").textContent = `${dt.toFixed(1)} ms`;
+    if (captureThumb && state.activeResourceId) {
+      capturePreviewThumbnail(state.activeResourceId);
+    }
+  } catch (err) {
+    showToast(`Render error: ${err}`, "err");
+  }
+}
+
+function pathtraceTick() {
+  state.ptRafId = 0;
+  if (!state.engine || !state.meta || state.renderer !== "pathtrace") return;
+  if (state.isInteracting || state.playing4d || state.customPageOpen) return;
+
+  syncCanvasSize();
+  try {
+    const samplesPerStep = state.ptLastStepMs > 38 ? 1 : 2;
+    const step = state.engine.pathtrace_step(JSON.stringify(buildPathtraceParams(samplesPerStep)));
+    state.ptLastStepMs = Number(step.step_ms || 0);
+    const ptStatus = step.done
+      ? `PT ${step.accumulated_spp}/${step.target_spp} spp ✓`
+      : `PT ${step.accumulated_spp}/${step.target_spp} spp`;
+    updateHud(`WebGPU · Path Trace (${state.pass})`, `${state.ptLastStepMs.toFixed(1)} ms`, ptStatus);
+    $("mGpu").textContent = `${step.accumulated_spp}/${step.target_spp} spp`;
+
+    if (step.done || step.accumulated_spp <= samplesPerStep) {
+      if (state.activeResourceId) capturePreviewThumbnail(state.activeResourceId);
+    }
+    if (!step.done && state.renderer === "pathtrace" && !state.isInteracting && !state.playing4d) {
+      state.ptRafId = requestAnimationFrame(pathtraceTick);
+    }
+  } catch (err) {
+    stopPathtraceLoop();
+    showToast(`Path trace error: ${err}`, "err");
+  }
+}
+
+function requestRender({ resetPt = true, captureThumb = false } = {}) {
+  if (!state.engine || !state.meta) return;
+  if (state.renderer === "pathtrace") {
+    if (resetPt) {
+      state.engine.reset_pathtrace();
+      state.ptLastStepMs = 0;
+    }
+    if (state.isInteracting || state.playing4d) {
+      stopPathtraceLoop();
+      renderRasterFrame({ captureThumb: false });
+    } else if (!state.customPageOpen) {
+      stopPathtraceLoop();
+      state.ptRafId = requestAnimationFrame(pathtraceTick);
+    }
+  } else {
+    stopPathtraceLoop();
+    renderRasterFrame({ captureThumb });
+  }
+}
+
+// ---- Asset Preloading & Scene Compilation ----
+
+async function preloadAssetsForSource(resourceId, source, { forceReload = false } = {}) {
+  if (!state.engine) return { loaded: 0, missing: [] };
+  let assetPaths = [];
+  try {
+    assetPaths = extract_assets(source) || [];
+  } catch (err) {
+    console.warn("extract_assets warning:", err);
+  }
+
+  const sameRes = !forceReload && state.loadedAssetsForId === resourceId;
+  const needed = sameRes
+    ? assetPaths.filter((p) => !state.loadedAssetPaths.has(p))
+    : assetPaths;
+
+  if (!sameRes) {
+    state.engine.clear_assets();
+    state.loadedAssetPaths.clear();
+    state.loadedAssetsForId = resourceId;
+  }
+  if (!needed.length || !resourceId) {
+    return { loaded: assetPaths.length, missing: [] };
+  }
+
+  const missing = [];
+  await Promise.all(
+    needed.map(async (relPath) => {
+      try {
+        const url = `/api/resources/asset/${encodePath(resourceId)}?path=${encodeURIComponent(relPath)}`;
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          missing.push(`${relPath} (${resp.status})`);
+          return;
+        }
+        const buf = await resp.arrayBuffer();
+        state.engine.set_asset(relPath, new Uint8Array(buf));
+        state.loadedAssetPaths.add(relPath);
+      } catch (err) {
+        missing.push(`${relPath} (${err.message || err})`);
+      }
+    }),
+  );
+  return { loaded: assetPaths.length - missing.length, missing };
+}
+
+function syncControlsFromMeta(meta) {
+  if (!meta) return;
+
+  $("screenNameBadge").textContent = meta.active_screen || "—";
+  $("mParts").textContent = Number(meta.parts ?? 0).toLocaleString();
+  $("mTris").textContent = Number(meta.triangles ?? 0).toLocaleString();
+  $("mCompile").textContent = `${Number(meta.compile_ms ?? 0).toFixed(1)} ms`;
+
+  // Screens dropdown
+  const screenSel = $("screenSelect");
+  const screens = Array.isArray(meta.screens) ? meta.screens : [];
+  screenSel.innerHTML = "";
+  for (const sc of screens) {
+    const opt = document.createElement("option");
+    opt.value = sc;
+    opt.textContent = sc;
+    if (sc === meta.active_screen) opt.selected = true;
+    screenSel.appendChild(opt);
+  }
+  $("screenCtrlWrap").classList.toggle("hidden", screens.length <= 1);
+
+  // Named cameras dropdown
+  const camSel = $("cameraSelect");
+  const cams = Array.isArray(meta.cameras) ? meta.cameras : [];
+  camSel.innerHTML = "";
+  for (const cname of cams) {
+    const opt = document.createElement("option");
+    opt.value = cname;
+    opt.textContent = cname;
+    if (cname === meta.active_camera) opt.selected = true;
+    camSel.appendChild(opt);
+  }
+  $("cameraCtrlWrap").classList.toggle("hidden", cams.length <= 1);
+
+  // Timeline bounds
+  const tr = Array.isArray(meta.time_range) && meta.time_range.length >= 2 ? meta.time_range : [0, 6];
+  state.timeMax = Math.max(0.1, Number(tr[1]) || 6.0);
+  state.fps = Number(meta.fps) || 24;
+  state.time = Number(meta.time) || 0;
+  const slider = $("timeSlider");
+  slider.min = String(Number(tr[0]) || 0);
+  slider.max = String(state.timeMax);
+  slider.value = String(state.time);
+  $("loop4dCheck").checked = meta.looping !== false;
+  updateTimeReadout();
+
+  // Section cuts bounds
+  initSectionCutsFromBounds(meta.bounds);
+
+  // Warnings toast
+  if (Array.isArray(meta.warnings) && meta.warnings.length > 0) {
+    showToast(`Scene warning: ${meta.warnings[0]}`, "warn", 5000);
+  }
+}
+
+function compileAndRender({
+  source,
+  screen = null,
+  time = 0,
+  resetCamera = true,
+  captureThumb = true,
+} = {}) {
+  if (!state.engine) return false;
+  stop4dPlayback();
+  stopPathtraceLoop();
+  setEditorError("");
+
+  try {
+    const meta = state.engine.compile(source, screen, time);
+    state.meta = meta;
+    state.activeSource = source;
+    syncControlsFromMeta(meta);
+
+    if (resetCamera) {
+      state.camera.ortho = false;
+      state.camera.cameraName = meta.active_camera || null;
+      $("orthoBtn").classList.remove("active");
+      applyOrbitCamera(state.engine.default_camera(state.camera.cameraName));
+    }
+
+    // Hide pick marker on recompile
+    $("pickMarker").classList.add("hidden");
+
+    // Populate parts list
+    state.parts = state.engine.list_parts() || [];
+    renderPartsTree();
+
+    // Render first frame immediately before running background verify
+    requestRender({ resetPt: true, captureThumb });
+
+    // Schedule Verifier 2.0 right after first paint so scene feels instant
+    const seq = state.loadSeq;
+    setTimeout(() => {
+      if (seq === state.loadSeq && state.engine && state.meta) {
+        runVerifier({ focusInspector: false });
+      }
+    }, 16);
+
+    return true;
+  } catch (err) {
+    const msg = String(err);
+    setEditorError(msg);
+    showToast(`Compile error: ${msg.split("\n")[0]}`, "err", 6000);
+    return false;
+  }
+}
+
+async function loadSceneResource(resourceId, { requestedScreen = null, switchToViewport = true } = {}) {
+  const seq = ++state.loadSeq;
+  stop4dPlayback();
+  stopPathtraceLoop();
+  setLoading(true, "Loading scene…");
+
+  try {
+    const resp = await fetch(`/api/resources/source/${encodePath(resourceId)}`);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+    }
+    const doc = await resp.json();
+    if (seq !== state.loadSeq) return;
+
+    state.activeResourceId = doc.id;
+    state.activeResource = doc;
+    state.activeSource = doc.source;
+
+    // Update editor & topbar immediately (works even if WebGPU is unavailable)
+    $("codeEditor").value = doc.source;
+    updateLineNumbers();
+    $("activeSceneLabel").textContent = `${doc.title || doc.name} · ${doc.id}`;
+    syncCustomPageUi(doc);
+    highlightActiveResourceCard();
+
+    if (switchToViewport && window.innerWidth <= 768) {
+      setMobileTab("viewport");
+    }
+
+    // Update URL query param cleanly without reload
+    const url = new URL(window.location.href);
+    url.searchParams.set("resource", doc.id);
+    window.history.replaceState({}, "", url.toString());
+
+    if (!state.gpuReady || !state.engine) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true, "Preloading assets…");
+    const assetResult = await preloadAssetsForSource(doc.id, doc.source, { forceReload: true });
+    if (seq !== state.loadSeq) return;
+    if (assetResult.missing.length > 0) {
+      showToast(`Missing companion asset(s): ${assetResult.missing.join(", ")}`, "warn", 6000);
+    }
+
+    setLoading(true, "Compiling WebGPU scene…");
+    compileAndRender({
+      source: doc.source,
+      screen: requestedScreen || doc.default_screen || null,
+      time: 0,
+      resetCamera: true,
+      captureThumb: true,
+    });
+  } catch (err) {
+    showToast(`Failed to load '${resourceId}': ${err.message || err}`, "err", 6000);
+  } finally {
+    if (seq === state.loadSeq) setLoading(false);
+  }
+}
+
+// ---- Section Cuts ----
+
+function initSectionCutsFromBounds(bounds) {
+  const min = (bounds && bounds.min) || [-1, -1, -1];
+  const max = (bounds && bounds.max) || [1, 1, 1];
+  const pad = Math.max(0.05, ((bounds && bounds.radius) || 1.0) * 0.12);
+  const lo = [min[0] - pad, min[1] - pad, min[2] - pad];
+  const hi = [max[0] + pad, max[1] + pad, max[2] + pad];
+
+  const container = $("cutsContainer");
+  container.innerHTML = "";
+  for (const spec of CUT_SPECS) {
+    const a = spec.axis;
+    const defaultVal = spec.side === "max" ? hi[a] : lo[a];
+    state.cuts[spec.key] = { enabled: false, value: defaultVal, lo: lo[a], hi: hi[a] };
+
+    const row = document.createElement("div");
+    row.className = "cut-row";
+
+    const label = document.createElement("label");
+    label.className = "cut-toggle";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = false;
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(spec.label));
+
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.className = "cut-slider";
+    slider.min = lo[a].toFixed(3);
+    slider.max = hi[a].toFixed(3);
+    slider.step = Math.max(0.002, (hi[a] - lo[a]) / 240).toFixed(4);
+    slider.value = defaultVal.toFixed(3);
+
+    const valEl = document.createElement("span");
+    valEl.className = "cut-val";
+    valEl.textContent = "off";
+
+    cb.addEventListener("change", () => {
+      state.cuts[spec.key].enabled = cb.checked;
+      valEl.textContent = cb.checked ? `${Number(slider.value).toFixed(2)}` : "off";
+      requestRender({ resetPt: true });
+    });
+
+    slider.addEventListener("input", () => {
+      const v = Number(slider.value);
+      state.cuts[spec.key].value = v;
+      if (!cb.checked) {
+        cb.checked = true;
+        state.cuts[spec.key].enabled = true;
+      }
+      valEl.textContent = v.toFixed(2);
+      state.isInteracting = true;
+      requestRender({ resetPt: true });
+    });
+
+    slider.addEventListener("change", () => {
+      state.isInteracting = false;
+      requestRender({ resetPt: true });
+    });
+
+    row.append(label, slider, valEl);
+    container.appendChild(row);
+  }
+}
+
+function resetSectionCuts() {
+  if (state.meta && state.meta.bounds) {
+    initSectionCutsFromBounds(state.meta.bounds);
+    requestRender({ resetPt: true });
+  }
+}
+
+// ---- Parts List & Verifier 2.0 ----
+
+function renderPartsTree() {
+  const query = ($("treeSearch").value || "").trim().toLowerCase();
+  const list = $("sceneTree");
+  list.innerHTML = "";
+
+  const filtered = state.parts.filter(
+    (p) =>
+      !query ||
+      (p.path && p.path.toLowerCase().includes(query)) ||
+      (p.material && p.material.toLowerCase().includes(query)),
+  );
+
+  $("treeCount").textContent = String(filtered.length);
+  if (!filtered.length) {
+    list.innerHTML = '<div class="empty-hint">No matching parts.</div>';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const part of filtered.slice(0, 400)) {
+    const row = document.createElement("div");
+    row.className = `tree-row${state.selectedPartPath === part.path ? " selected" : ""}`;
+    row.dataset.partPath = part.path;
+
+    const pathEl = document.createElement("span");
+    pathEl.className = "tree-path";
+    pathEl.textContent = part.path;
+    pathEl.title = part.path;
+
+    const metaEl = document.createElement("span");
+    metaEl.className = "tree-meta mono";
+    metaEl.textContent = `${part.material} · ${Number(part.triangles || 0).toLocaleString()}△`;
+
+    row.append(pathEl, metaEl);
+    row.addEventListener("click", () => focusPart(part));
+    frag.appendChild(row);
+  }
+  list.appendChild(frag);
+}
+
+function focusPart(part) {
+  state.selectedPartPath = part.path;
+  renderPartsTree();
+  if (part.bounds && Array.isArray(part.bounds.center)) {
+    const sz = part.bounds.size || [0.4, 0.4, 0.4];
+    const diag = Math.hypot(sz[0], sz[1], sz[2]);
+    state.camera.target = part.bounds.center.slice(0, 3);
+    state.camera.distance = clamp(Math.max(diag * 1.9, 0.22), 0.1, sceneRadius() * 8);
+    requestRender({ resetPt: true });
+  }
+  $("inspectorOutput").textContent = [
+    `Part: ${part.path}`,
+    `Material: ${part.material}  |  Triangles: ${Number(part.triangles || 0).toLocaleString()}`,
+    `Center: ${fmtVec(part.bounds && part.bounds.center)}`,
+    `Size:   ${fmtVec(part.bounds && part.bounds.size)}`,
+  ].join("\n");
+}
+
+function runVerifier({ focusInspector = true } = {}) {
+  if (!state.engine || !state.meta) return;
+  try {
+    const rep = state.engine.verify();
+    state.verifyReport = rep;
+
+    const overlaps = Number(rep.overlaps || 0);
+    const floating = Number(rep.floating || 0);
+    const gaps = Number(rep.near_miss_gaps || 0);
+    const badge = $("verifyBadgeBtn");
+
+    if (overlaps === 0 && floating === 0) {
+      badge.className = "verify-badge verify-clean";
+      badge.textContent = gaps > 0 ? `✓ Clean (${gaps} gaps)` : "✓ Verify Clean";
+    } else {
+      badge.className = "verify-badge verify-warn";
+      badge.textContent = `⚠ ${overlaps} ovl · ${floating} flt`;
+    }
+
+    $("verifySummaryBar").textContent =
+      `Checked ${rep.parts_checked} parts in ${Number(rep.verify_ms || 0).toFixed(1)} ms · ` +
+      `${overlaps} overlaps · ${floating} floating · ${gaps} near-miss gaps` +
+      (rep.budget_capped ? " (capped)" : "");
+
+    const groupsEl = $("verifyGroupsList");
+    groupsEl.innerHTML = "";
+    const groups = Array.isArray(rep.groups) ? rep.groups : [];
+    if (groups.length === 0) {
+      const okDiv = document.createElement("div");
+      okDiv.className = "muted";
+      okDiv.textContent = "Zero spatial defects detected.";
+      groupsEl.appendChild(okDiv);
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const g of groups.slice(0, 40)) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "finding-btn";
+        const kindStr = String(g.kind || "").toLowerCase();
+        const kindClass = kindStr.includes("overlap")
+          ? "kind-overlap"
+          : kindStr.includes("float")
+            ? "kind-floating"
+            : "kind-gap";
+
+        const top = document.createElement("div");
+        top.className = "finding-top";
+        const tag = document.createElement("span");
+        tag.className = `finding-kind ${kindClass}`;
+        tag.textContent = g.kind;
+        const metric = document.createElement("span");
+        metric.textContent = `${Number(g.worst_mm || 0).toFixed(1)} mm ×${g.count}`;
+        top.append(tag, metric);
+
+        const partsLine = document.createElement("div");
+        partsLine.className = "finding-parts";
+        partsLine.textContent = g.part_b ? `${g.part_a} ↔ ${g.part_b}` : g.part_a;
+        partsLine.title = partsLine.textContent;
+
+        btn.append(top, partsLine);
+        btn.addEventListener("click", () => focusVerifyFinding(g));
+        frag.appendChild(btn);
+      }
+      groupsEl.appendChild(frag);
+    }
+
+    if (focusInspector) {
+      $("inspectorOutput").textContent =
+        groups.length === 0
+          ? `Verifier 2.0 clean on '${rep.screen}' (${rep.parts_checked} parts, ${Number(rep.verify_ms || 0).toFixed(1)} ms).`
+          : groups
+              .slice(0, 8)
+              .map(
+                (g) =>
+                  `[${g.kind}] ${g.part_a}${g.part_b ? ` <-> ${g.part_b}` : ""} · ${Number(g.worst_mm).toFixed(1)} mm (×${g.count})`,
+              )
+              .join("\n");
+      if (window.innerWidth <= 768) {
+        setMobileTab("inspector");
+      }
+    }
+  } catch (err) {
+    showToast(`Verifier error: ${err}`, "err");
+  }
+}
+
+function focusVerifyFinding(g) {
+  if (Array.isArray(g.point) && g.point.length >= 3) {
+    state.camera.target = g.point.slice(0, 3).map(Number);
+    state.camera.distance = clamp(sceneRadius() * 0.65, 0.22, sceneRadius() * 1.8);
+    if (window.innerWidth <= 768) {
+      setMobileTab("viewport");
+    }
+    requestRender({ resetPt: true });
+  }
+  $("inspectorOutput").textContent = [
+    `Finding: ${g.kind} (${g.severity}) · worst ${Number(g.worst_mm || 0).toFixed(2)} mm (×${g.count})`,
+    `Part A:  ${g.part_a}`,
+    g.part_b ? `Part B:  ${g.part_b}` : null,
+    `Point:   ${fmtVec(g.point)}`,
+    g.suggested_cut ? `Cut:     ${g.suggested_cut}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+// ---- 4D Timeline ----
+
+function updateTimeReadout() {
+  $("timeReadout").textContent = `t = ${state.time.toFixed(2)}s / ${state.timeMax.toFixed(2)}s`;
+}
+
+function setAnimationTime(t) {
+  state.time = clamp(Number(t) || 0, 0, state.timeMax);
+  $("timeSlider").value = String(state.time);
+  updateTimeReadout();
+  if (!state.engine || !state.meta) return;
+  try {
+    const tmeta = state.engine.set_time(state.time);
+    $("mParts").textContent = Number(tmeta.parts ?? state.meta.parts).toLocaleString();
+    $("mTris").textContent = Number(tmeta.triangles ?? state.meta.triangles).toLocaleString();
+    requestRender({ resetPt: true });
+  } catch (err) {
+    stop4dPlayback();
+    showToast(`Animation frame error: ${err}`, "err");
+  }
+}
+
+function stop4dPlayback() {
+  state.playing4d = false;
+  if (state.play4dRafId) {
+    cancelAnimationFrame(state.play4dRafId);
+    state.play4dRafId = 0;
+  }
+  $("play4dBtn").textContent = "▶ 4D";
+  $("play4dBtn").classList.remove("active");
+}
+
+function start4dPlayback() {
+  if (!state.engine || !state.meta) return;
+  state.playing4d = true;
+  state.play4dLastTs = performance.now();
+  $("play4dBtn").textContent = "❚❚ 4D";
+  $("play4dBtn").classList.add("active");
+  stopPathtraceLoop();
+
+  const tick = (now) => {
+    if (!state.playing4d) return;
+    const dt = Math.min(0.1, (now - state.play4dLastTs) / 1000);
+    state.play4dLastTs = now;
+    let nextT = state.time + dt;
+    if (nextT >= state.timeMax) {
+      if ($("loop4dCheck").checked) {
+        nextT = nextT % state.timeMax;
+      } else {
+        setAnimationTime(state.timeMax);
+        stop4dPlayback();
+        requestRender({ resetPt: true });
+        return;
+      }
+    }
+    setAnimationTime(nextT);
+    state.play4dRafId = requestAnimationFrame(tick);
+  };
+  state.play4dRafId = requestAnimationFrame(tick);
+}
+
+// ---- Resource Catalog, Sidebar & Full-Screen Gallery ----
+
+async function fetchCatalog({ rescanToast = false } = {}) {
+  try {
+    const resp = await fetch("/api/resources");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    state.roots = data.roots || [];
+    state.categories = data.categories || [];
+    state.resources = data.resources || [];
+
+    const total = state.resources.length;
+    $("resourceCountBadge").textContent = String(total);
+    $("rootsBadge").textContent = `${state.roots.length} ${state.roots.length === 1 ? "dir" : "dirs"}`;
+    $("rootsBadge").title = state.roots.map((r) => `${r.label}: ${r.path}`).join("\n");
+
+    renderCategoryPills($("categoryPills"));
+    renderCategoryPills($("galleryCategoryPills"));
+    renderResourceViews();
+    if (rescanToast) {
+      showToast(`Catalog refreshed: ${total} resources across ${state.roots.length} root(s).`, "ok", 2500);
+    }
+  } catch (err) {
+    showToast(`Failed to scan resources: ${err.message || err}`, "err");
+  }
+}
+
+function getFilteredResources() {
+  const needle = (state.searchQuery || "").trim().toLowerCase();
+  return state.resources.filter((r) => {
+    if (state.activeCategory !== "All" && r.category !== state.activeCategory) return false;
+    if (!needle) return true;
     return (
-      r.id.toLowerCase().includes(q) ||
-      r.title.toLowerCase().includes(q) ||
-      (r.description || "").toLowerCase().includes(q) ||
-      (r.category || "").toLowerCase().includes(q) ||
-      (r.folder || "").toLowerCase().includes(q) ||
-      (r.screens || []).some((s) => s.toLowerCase().includes(q))
+      r.id.toLowerCase().includes(needle) ||
+      r.title.toLowerCase().includes(needle) ||
+      (r.description && r.description.toLowerCase().includes(needle)) ||
+      r.category.toLowerCase().includes(needle) ||
+      (r.folder && r.folder.toLowerCase().includes(needle))
     );
   });
 }
 
 function getSceneResources() {
-  const filtered = getFilteredResources().filter((r) => r.kind === "scene");
-  if (filtered.length) return filtered;
-  return (state.catalog.resources || []).filter((r) => r.kind === "scene");
+  return getFilteredResources().filter((r) => r.kind === "scene");
 }
 
-function renderCategoryPillsInto(container) {
+function renderCategoryPills(container) {
   container.innerHTML = "";
-  const allCount = state.catalog.total || 0;
-  const cats = [{ name: "All", count: allCount }, ...(state.catalog.categories || [])];
-  for (const c of cats) {
+  const allCount = state.resources.length;
+  const items = [{ name: "All", count: allCount }, ...state.categories];
+  for (const cat of items) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "cat-pill" + (state.filterCategory === c.name ? " active" : "");
-    btn.innerHTML = `${escapeHtml(c.name)} <span class="cat-n">${c.count}</span>`;
+    btn.className = `cat-pill${state.activeCategory === cat.name ? " active" : ""}`;
+    btn.innerHTML = `<span>${escapeHtml(cat.name)}</span><span class="cat-n">${cat.count}</span>`;
     btn.addEventListener("click", () => {
-      state.filterCategory = c.name;
-      renderCategoryPills();
-      renderResourceCards();
-      if (!$("galleryOverlay").classList.contains("hidden")) {
-        renderGalleryGrid();
-      }
+      state.activeCategory = cat.name;
+      renderCategoryPills($("categoryPills"));
+      renderCategoryPills($("galleryCategoryPills"));
+      renderResourceViews();
     });
     container.appendChild(btn);
   }
 }
 
-function renderCategoryPills() {
-  renderCategoryPillsInto($("categoryPills"));
-  renderCategoryPillsInto($("galleryCategoryPills"));
+function escapeHtml(s) {
+  return String(s)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
-function buildResourceCardElement(res, { inGallery = false } = {}) {
+function createResourceCard(item, { closeGalleryOnClick = false } = {}) {
   const card = document.createElement("article");
-  card.className = "resource-card" + (res.id === state.activeResourceId ? " active" : "");
-  card.dataset.resourceId = res.id;
+  card.className = `resource-card${state.activeResourceId === item.id ? " active" : ""}`;
+  card.dataset.resId = item.id;
 
-  const canThumb = res.kind === "scene" || res.kind === "image";
-  const thumbUrl = `/api/resources/thumb/${encodePathSegments(res.id)}?m=${Math.floor(res.mtime || 0)}`;
-  const badges = [];
-  if (res.custom_page) badges.push('<span class="micro-badge badge-page">Custom Page</span>');
-  if (res.has_animation) badges.push('<span class="micro-badge badge-anim">4D</span>');
-  if (res.screens && res.screens.length > 1) {
-    badges.push(`<span class="micro-badge">${res.screens.length} screens</span>`);
-  }
-  if (res.kind !== "scene") {
-    badges.push(`<span class="micro-badge badge-kind">${escapeHtml(res.kind.toUpperCase())}</span>`);
-  }
+  const thumbWrap = document.createElement("div");
+  thumbWrap.className = "card-thumb-wrap";
 
-  const statText =
-    res.kind === "scene" && res.lines
-      ? `${res.lines}L · ${formatBytes(res.bytes)}`
-      : formatBytes(res.bytes);
+  const img = document.createElement("img");
+  img.className = "card-thumb";
+  img.alt = item.title;
+  img.loading = "lazy";
 
-  const fallbackIcon = res.kind === "image" ? "🖼" : res.kind === "mesh" ? "◇" : "◈";
-  card.innerHTML = `
-    <div class="card-thumb-wrap${canThumb ? "" : " failed"}">
-      ${canThumb ? `<img class="card-thumb" alt="${escapeHtml(res.title)} preview" data-thumb-src="${thumbUrl}" />` : ""}
-      <div class="card-thumb-fallback">
-        <span style="font-size:20px">${fallbackIcon}</span>
-        <span>${escapeHtml(res.kind === "scene" ? "3D Preview" : res.kind.toUpperCase())}</span>
-      </div>
-      <div class="card-overlay-badges">
-        <span class="card-cat-badge">${escapeHtml(res.category)}</span>
-        <div class="card-right-badges">${badges.join("")}</div>
-      </div>
-    </div>
-    <div class="card-body">
-      <div class="card-title-row">
-        <div class="card-title" title="${escapeHtml(res.title)}">${escapeHtml(res.title)}</div>
-        <div class="card-stats">${escapeHtml(statText)}</div>
-      </div>
-      <div class="card-path" title="${escapeHtml(res.id)}">${escapeHtml(res.id)}</div>
-      ${res.description ? `<div class="card-desc">${escapeHtml(res.description)}</div>` : ""}
-    </div>
-  `;
+  const ph = document.createElement("div");
+  ph.className = "card-thumb-placeholder";
 
-  if (canThumb) {
-    const img = card.querySelector(".card-thumb");
-    const wrap = card.querySelector(".card-thumb-wrap");
-    img.addEventListener("load", () => wrap.classList.add("loaded"));
-    img.addEventListener("error", () => wrap.classList.add("failed"));
-    const obs = ensureThumbObserver();
-    if (obs) obs.observe(img);
-    else img.src = thumbUrl;
+  if (item.kind === "image") {
+    img.src = `/api/resources/file/${encodePath(item.id)}`;
+    ph.classList.add("hidden");
+  } else if (state.previewCache.has(item.id)) {
+    img.src = state.previewCache.get(item.id);
+    ph.classList.add("hidden");
+  } else {
+    img.classList.add("hidden");
+    const glyph = item.kind === "mesh" ? "◇" : "◈";
+    const sub = item.kind === "scene"
+      ? `${item.screens && item.screens.length ? item.screens.length : 1} screen${item.screens && item.screens.length > 1 ? "s" : ""}`
+      : item.kind.toUpperCase();
+    ph.innerHTML = `<span class="ph-glyph">${glyph}</span><span>${escapeHtml(sub)}</span>`;
   }
 
+  const badges = document.createElement("div");
+  badges.className = "card-overlay-badges";
+  const leftB = document.createElement("span");
+  leftB.className = "card-cat-badge";
+  leftB.textContent = item.category;
+
+  const rightB = document.createElement("div");
+  rightB.className = "card-right-badges";
+  if (item.custom_page) {
+    const pb = document.createElement("span");
+    pb.className = "micro-badge badge-page";
+    pb.textContent = "Custom Page";
+    rightB.appendChild(pb);
+  }
+  if (item.has_animation) {
+    const ab = document.createElement("span");
+    ab.className = "micro-badge badge-anim";
+    ab.textContent = "4D";
+    rightB.appendChild(ab);
+  }
+  if (item.kind !== "scene") {
+    const kb = document.createElement("span");
+    kb.className = "micro-badge badge-kind";
+    kb.textContent = item.kind.toUpperCase();
+    rightB.appendChild(kb);
+  }
+  badges.append(leftB, rightB);
+  thumbWrap.append(img, ph, badges);
+
+  const body = document.createElement("div");
+  body.className = "card-body";
+
+  const titleRow = document.createElement("div");
+  titleRow.className = "card-title-row";
+  const titleEl = document.createElement("div");
+  titleEl.className = "card-title";
+  titleEl.textContent = item.title;
+  titleEl.title = item.title;
+  const statsEl = document.createElement("div");
+  statsEl.className = "card-stats";
+  statsEl.textContent = item.lines ? `${item.lines}L` : fmtBytes(item.bytes);
+  titleRow.append(titleEl, statsEl);
+
+  const pathEl = document.createElement("div");
+  pathEl.className = "card-path";
+  pathEl.textContent = item.id;
+  pathEl.title = item.id;
+
+  body.append(titleRow, pathEl);
+  if (item.description) {
+    const descEl = document.createElement("div");
+    descEl.className = "card-desc";
+    descEl.textContent = item.description;
+    body.appendChild(descEl);
+  }
+
+  card.append(thumbWrap, body);
   card.addEventListener("click", () => {
-    if (inGallery) closeGallery();
-    handleResourceSelect(res);
+    if (closeGalleryOnClick) closeGallery();
+    if (item.kind === "scene") {
+      if (state.customPageOpen) closeCustomPage();
+      loadSceneResource(item.id);
+    } else {
+      openAssetLightbox(item);
+    }
   });
-
   return card;
 }
 
-function renderResourceCards() {
+function renderResourceViews() {
+  const filtered = getFilteredResources();
+  $("filteredCountText").textContent = `${filtered.length} item${filtered.length === 1 ? "" : "s"}`;
+  $("gallerySummary").textContent = `${filtered.length} of ${state.resources.length} resources`;
+
   const list = $("resourceList");
-  const items = getFilteredResources();
-  $("filteredCountText").textContent = `${items.length} / ${state.catalog.total || 0}`;
   list.innerHTML = "";
-  if (!items.length) {
-    list.innerHTML = '<div class="empty-hint">No matching resources found. Try clearing your filter or clicking ↻ Refresh.</div>';
-    return;
+  if (!filtered.length) {
+    list.innerHTML = '<div class="empty-hint">No matching resources found.</div>';
+  } else {
+    const frag = document.createDocumentFragment();
+    for (const item of filtered) {
+      frag.appendChild(createResourceCard(item, { closeGalleryOnClick: false }));
+    }
+    list.appendChild(frag);
   }
-  const frag = document.createDocumentFragment();
-  for (const r of items) {
-    frag.appendChild(buildResourceCardElement(r, { inGallery: false }));
+
+  if (!$("galleryOverlay").classList.contains("hidden")) {
+    renderGalleryGrid(filtered);
   }
-  list.appendChild(frag);
 }
 
-function renderGalleryGrid() {
+function renderGalleryGrid(filtered = getFilteredResources()) {
   const grid = $("galleryGrid");
-  const items = getFilteredResources($("gallerySearch").value);
-  $("gallerySummary").textContent = `${items.length} of ${state.catalog.total || 0} resources across ${(state.catalog.roots || []).length} director${(state.catalog.roots || []).length === 1 ? "y" : "ies"}`;
   grid.innerHTML = "";
-  if (!items.length) {
-    grid.innerHTML = '<div class="empty-hint">No resources match this filter.</div>';
+  if (!filtered.length) {
+    grid.innerHTML = '<div class="empty-hint">No matching resources in gallery.</div>';
     return;
   }
   const frag = document.createDocumentFragment();
-  for (const r of items) {
-    frag.appendChild(buildResourceCardElement(r, { inGallery: true }));
+  for (const item of filtered) {
+    frag.appendChild(createResourceCard(item, { closeGalleryOnClick: true }));
   }
   grid.appendChild(frag);
 }
 
+function highlightActiveResourceCard() {
+  document.querySelectorAll(".resource-card").forEach((card) => {
+    card.classList.toggle("active", card.dataset.resId === state.activeResourceId);
+  });
+}
+
+function stepScene(delta) {
+  const scenes = getSceneResources();
+  if (!scenes.length) return;
+  const idx = scenes.findIndex((s) => s.id === state.activeResourceId);
+  const nextIdx = idx < 0 ? 0 : (idx + delta + scenes.length) % scenes.length;
+  if (state.customPageOpen) closeCustomPage();
+  loadSceneResource(scenes[nextIdx].id);
+}
+
+// ---- Modals: Gallery & Companion Asset Lightbox ----
+
 function openGallery() {
-  $("gallerySearch").value = state.filterQuery;
   $("galleryOverlay").classList.remove("hidden");
-  renderCategoryPills();
+  $("gallerySearch").value = state.searchQuery;
   renderGalleryGrid();
+  $("gallerySearch").focus();
 }
 
 function closeGallery() {
   $("galleryOverlay").classList.add("hidden");
 }
 
-function openAssetLightbox(res) {
-  const url = `/api/resources/file/${encodePathSegments(res.id)}`;
-  $("lightboxTitle").textContent = res.title;
-  $("lightboxSub").textContent = res.id;
-  const dl = $("lightboxDownload");
-  dl.href = url;
-  dl.download = res.name;
+function openAssetLightbox(item) {
+  const fileUrl = `/api/resources/file/${encodePath(item.id)}`;
+  $("lightboxTitle").textContent = item.title;
+  $("lightboxSub").textContent = item.id;
+  $("lightboxDownload").href = fileUrl;
+  $("lightboxDownload").download = item.name;
+  $("lightboxMeta").textContent = `${item.kind.toUpperCase()} · ${item.category} · ${fmtBytes(item.bytes)}`;
 
   const img = $("lightboxImg");
   const fb = $("lightboxFallback");
-  if (res.kind === "image") {
+  if (item.kind === "image") {
+    img.src = fileUrl;
     img.classList.remove("hidden");
     fb.classList.add("hidden");
-    img.onload = () => {
-      $("lightboxMeta").textContent = `${img.naturalWidth} × ${img.naturalHeight} px · ${formatBytes(res.bytes)} · ${res.category}`;
-    };
-    img.src = url;
-    $("lightboxMeta").textContent = `Loading image… · ${formatBytes(res.bytes)}`;
   } else {
     img.classList.add("hidden");
+    fb.textContent = `Binary/text ${item.kind} asset (${fmtBytes(item.bytes)}). Click Download to inspect locally.`;
     fb.classList.remove("hidden");
-    fb.textContent = `3D mesh asset (${res.name}, ${formatBytes(res.bytes)}). Use Download above to inspect locally.`;
-    $("lightboxMeta").textContent = `${res.kind.toUpperCase()} · ${formatBytes(res.bytes)} · ${res.category}`;
   }
   $("assetLightbox").classList.remove("hidden");
 }
@@ -416,1258 +1165,632 @@ function closeAssetLightbox() {
   $("assetLightbox").classList.add("hidden");
 }
 
-async function handleResourceSelect(res) {
-  if (res.kind !== "scene") {
-    openAssetLightbox(res);
+// ---- Per-Example Custom Pages ----
+
+function syncCustomPageUi(doc) {
+  const cp = doc && doc.custom_page;
+  const controls = $("customPageControls");
+  if (!cp || !cp.url) {
+    controls.classList.add("hidden");
+    closeCustomPage();
     return;
   }
-  await loadResourceById(res.id);
+  controls.classList.remove("hidden");
+  const sep = cp.url.includes("?") ? "&" : "?";
+  $("openCustomPageLink").href = `${cp.url}${sep}resource=${encodeURIComponent(doc.id)}`;
 }
-
-async function loadResourceById(resourceId, screen = null) {
-  if (!resourceId) return;
-  showError("");
-  closeCustomPage();
-  state.editorDirty = false;
-  setLoading(true, `Loading ${resourceId}…`);
-
-  // On mobile, jump straight to 3D viewport when choosing a scene
-  if (window.matchMedia("(max-width: 768px)").matches) {
-    setMobileTab("viewport");
-  }
-
-  try {
-    const res = await apiJson(`/api/sessions/${encodeURIComponent(state.sessionId)}/load_resource`, {
-      method: "POST",
-      body: JSON.stringify(screen ? { id: resourceId, screen } : { id: resourceId }),
-    });
-    if (!res.ok) {
-      setLoading(false);
-      showError(res.text || "Failed to load scene");
-      return;
-    }
-    if (res.state) applyState(res.state);
-    if (res.frame) applyFrame(res.frame);
-    if (state.mode === "webgl") {
-      await ensureGlbLoaded();
-    }
-  } catch (err) {
-    setLoading(false);
-    showError(String(err));
-  }
-}
-
-function stepScene(delta) {
-  const scenes = getSceneResources();
-  if (!scenes.length) return;
-  const idx = scenes.findIndex((r) => r.id === state.activeResourceId);
-  const nextIdx = idx < 0 ? 0 : (idx + delta + scenes.length) % scenes.length;
-  loadResourceById(scenes[nextIdx].id);
-}
-
-function findActiveResourceMeta() {
-  if (!state.activeResourceId) return null;
-  return (state.catalog.resources || []).find((r) => r.id === state.activeResourceId) || null;
-}
-
-function syncActiveResourceChrome() {
-  const meta = findActiveResourceMeta();
-  const label = $("activeSceneLabel");
-  if (meta) {
-    label.textContent = `${meta.title} · ${meta.id}`;
-  } else if (state.activeScreen) {
-    label.textContent = `Screen: ${state.activeScreen}`;
-  } else {
-    label.textContent = "3D Resource Browser · WebGPU + WebGL2";
-  }
-
-  // Highlight active card in sidebar & gallery
-  document.querySelectorAll(".resource-card").forEach((el) => {
-    const isAct = el.dataset.resourceId === state.activeResourceId;
-    el.classList.toggle("active", isAct);
-    if (isAct && el.closest("#resourceList")) {
-      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    }
-  });
-
-  // Update Custom Page controls
-  const wrap = $("customPageControls");
-  if (meta && meta.custom_page && meta.custom_page.url) {
-    wrap.classList.remove("hidden");
-    const pageUrl = `${meta.custom_page.url}?session=${encodeURIComponent(state.sessionId)}&resource=${encodeURIComponent(meta.id)}`;
-    $("openCustomPageLink").href = pageUrl;
-  } else {
-    wrap.classList.add("hidden");
-    if (state.customPageOpen) closeCustomPage();
-  }
-}
-
-// ---- Per-Example Custom Page Toggle ----
 
 function openCustomPage() {
-  const meta = findActiveResourceMeta();
-  if (!meta || !meta.custom_page) return;
-  state.customPageOpen = true;
-  if (state.mode === "webgl" && state.glViewer) state.glViewer.stop();
-  const iframe = $("customPageFrame");
-  const url = `${meta.custom_page.url}?session=${encodeURIComponent(state.sessionId)}&resource=${encodeURIComponent(meta.id)}&embedded=1`;
-  iframe.src = url;
-  iframe.classList.remove("hidden");
+  const doc = state.activeResource;
+  if (!doc || !doc.custom_page) return;
+  stop4dPlayback();
+  stopPathtraceLoop();
+  const sep = doc.custom_page.url.includes("?") ? "&" : "?";
+  $("customPageFrame").src = `${doc.custom_page.url}${sep}resource=${encodeURIComponent(doc.id)}&embedded=1`;
+  $("customPageFrame").classList.remove("hidden");
   $("toggleCustomPageBtn").classList.add("active");
-  $("toggleCustomPageBtn").textContent = "◀ Back to 3D";
+  $("toggleCustomPageBtn").textContent = "✕ Close Page";
+  state.customPageOpen = true;
 }
 
 function closeCustomPage() {
+  if (!state.customPageOpen) return;
   state.customPageOpen = false;
-  const iframe = $("customPageFrame");
-  iframe.classList.add("hidden");
-  iframe.removeAttribute("src");
+  $("customPageFrame").classList.add("hidden");
+  $("customPageFrame").src = "about:blank";
   $("toggleCustomPageBtn").classList.remove("active");
   $("toggleCustomPageBtn").textContent = "◈ Custom Page";
-  if (state.mode === "webgl" && state.glViewer) state.glViewer.start();
+  requestRender({ resetPt: false });
 }
 
-// ---- Editor Line Numbers & Keybindings ----
+// ---- Tabs & Mobile Navigation ----
 
-function syncLineNumbers() {
+function setLeftTab(tab) {
+  state.leftTab = tab;
+  document.querySelectorAll("[data-left-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.leftTab === tab);
+  });
+  $("leftTabResources").classList.toggle("active", tab === "resources");
+  $("leftTabCode").classList.toggle("active", tab === "code");
+  $("compileBtn").classList.toggle("hidden", tab !== "code");
+}
+
+function setMobileTab(tab) {
+  state.mobileTab = tab;
+  document.body.dataset.mobileTab = tab;
+  document.querySelectorAll(".mobile-tab").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mobileNav === tab);
+  });
+  if (tab === "resources") setLeftTab("resources");
+  else if (tab === "code") setLeftTab("code");
+  else if (tab === "viewport") {
+    requestAnimationFrame(() => {
+      syncCanvasSize();
+      requestRender({ resetPt: false });
+    });
+  }
+}
+
+// ---- Code Editor Helpers ----
+
+function updateLineNumbers() {
   const ed = $("codeEditor");
-  const lines = ed.value.split("\n").length;
-  let out = "";
-  for (let i = 1; i <= lines; i++) out += i + "\n";
-  $("lineNumbers").textContent = out;
+  const count = Math.max(1, ed.value.split("\n").length);
+  const nums = [];
+  for (let i = 1; i <= count; i++) nums.push(i);
+  $("lineNumbers").textContent = nums.join("\n");
 }
 
-function updateCursorReadout() {
+function updateEditorCursor() {
   const ed = $("codeEditor");
-  const pos = ed.selectionStart || 0;
-  const before = ed.value.slice(0, pos);
-  const parts = before.split("\n");
-  $("editorCursor").textContent = `Ln ${parts.length}, Col ${parts[parts.length - 1].length + 1}`;
+  const upTo = ed.value.slice(0, ed.selectionStart);
+  const lines = upTo.split("\n");
+  $("editorCursor").textContent = `Ln ${lines.length}, Col ${lines[lines.length - 1].length + 1}`;
 }
 
-function initEditor() {
-  const ed = $("codeEditor");
-  const ln = $("lineNumbers");
-  ed.addEventListener("input", () => {
-    state.editorDirty = true;
-    syncLineNumbers();
-    updateCursorReadout();
-  });
-  ed.addEventListener("scroll", () => {
-    ln.scrollTop = ed.scrollTop;
-  });
-  ed.addEventListener("keyup", updateCursorReadout);
-  ed.addEventListener("click", updateCursorReadout);
-  ed.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-      e.preventDefault();
-      triggerBuild();
-      return;
-    }
-    if (e.key === "Tab") {
-      e.preventDefault();
-      const s = ed.selectionStart;
-      const end = ed.selectionEnd;
-      ed.value = ed.value.slice(0, s) + "  " + ed.value.slice(end);
-      ed.selectionStart = ed.selectionEnd = s + 2;
-      syncLineNumbers();
-    }
-  });
-  $("buildBtn").addEventListener("click", triggerBuild);
-}
-
-function triggerBuild() {
-  const code = $("codeEditor").value;
-  if (!code.trim()) return;
-  showError("");
-  setLoading(true, "Compiling & rendering…");
-  state.editorDirty = false;
-  if (!sendWs({ type: "build", code })) {
-    apiJson(`/api/sessions/${encodeURIComponent(state.sessionId)}/build`, {
-      method: "POST",
-      body: JSON.stringify({ code, render: true }),
-    })
-      .then((res) => {
-        setLoading(false);
-        if (!res.ok) showError(res.text);
-        else {
-          if (res.state) applyState(res.state);
-          if (res.frame) applyFrame(res.frame);
-        }
-      })
-      .catch((err) => {
-        setLoading(false);
-        showError(String(err));
-      });
-  }
-}
-
-// ---- Bidirectional Section Cuts ----
-
-const CUT_KEYS = ["+x", "-x", "+y", "-y", "+z", "-z"];
-
-function buildCutsUi() {
-  const container = $("cutsContainer");
-  container.innerHTML = "";
-  for (const key of CUT_KEYS) {
-    const row = document.createElement("div");
-    row.className = "cut-row";
-    row.innerHTML = `
-      <label class="cut-toggle">
-        <input type="checkbox" data-cut-check="${key}" />
-        <span>${key.toUpperCase()}</span>
-      </label>
-      <input class="cut-slider" type="range" step="0.01" min="-2" max="2" value="0" data-cut-range="${key}" disabled />
-      <span class="cut-val" data-cut-val="${key}">off</span>
-    `;
-    container.appendChild(row);
-
-    const chk = row.querySelector(`[data-cut-check="${key}"]`);
-    const rng = row.querySelector(`[data-cut-range="${key}"]`);
-    const valEl = row.querySelector(`[data-cut-val="${key}"]`);
-
-    chk.addEventListener("change", () => {
-      state.cutsUi[key].enabled = chk.checked;
-      rng.disabled = !chk.checked;
-      valEl.textContent = chk.checked ? Number(rng.value).toFixed(2) : "off";
-      pushCuts(false);
-    });
-    rng.addEventListener("input", () => {
-      state.cutsUi[key].value = parseFloat(rng.value);
-      valEl.textContent = state.cutsUi[key].value.toFixed(2);
-      pushCuts(true);
-    });
-    rng.addEventListener("change", () => {
-      state.cutsUi[key].value = parseFloat(rng.value);
-      pushCuts(false);
-    });
-  }
-
-  $("resetCutsBtn").addEventListener("click", () => {
-    for (const key of CUT_KEYS) {
-      state.cutsUi[key].enabled = false;
-      const chk = container.querySelector(`[data-cut-check="${key}"]`);
-      const rng = container.querySelector(`[data-cut-range="${key}"]`);
-      const valEl = container.querySelector(`[data-cut-val="${key}"]`);
-      if (chk) chk.checked = false;
-      if (rng) rng.disabled = true;
-      if (valEl) valEl.textContent = "off";
-    }
-    pushCuts(false);
-  });
-}
-
-function updateCutBounds(bmin, bmax) {
-  if (!bmin || !bmax) return;
-  const container = $("cutsContainer");
-  const axes = { x: 0, y: 1, z: 2 };
-  for (const key of CUT_KEYS) {
-    const ax = axes[key[1]];
-    const lo = Number(bmin[ax]);
-    const hi = Number(bmax[ax]);
-    const pad = Math.max(0.1, (hi - lo) * 0.1);
-    const rng = container.querySelector(`[data-cut-range="${key}"]`);
-    if (!rng) continue;
-    rng.min = (lo - pad).toFixed(3);
-    rng.max = (hi + pad).toFixed(3);
-    rng.step = Math.max(0.005, (hi - lo) / 160).toFixed(4);
-    if (!state.cutsUi[key].enabled) {
-      const mid = (lo + hi) * 0.5;
-      rng.value = mid.toFixed(3);
-      state.cutsUi[key].value = mid;
-    }
-  }
-}
-
-function getCutVectors() {
-  const cmin = [-1e6, -1e6, -1e6];
-  const cmax = [1e6, 1e6, 1e6];
-  const map = { x: 0, y: 1, z: 2 };
-  for (const key of CUT_KEYS) {
-    const cfg = state.cutsUi[key];
-    if (!cfg.enabled) continue;
-    const ax = map[key[1]];
-    if (key[0] === "+") cmax[ax] = cfg.value;
-    else cmin[ax] = cfg.value;
-  }
-  return { cmin, cmax };
-}
-
-function pushCuts(interactive) {
-  const { cmin, cmax } = getCutVectors();
-  if (state.glViewer) state.glViewer.setCuts(cmin, cmax);
-  if (state.mode !== "webgl") {
-    sendWs({
-      type: "cuts",
-      cuts: cmax,
-      cuts_min: cmin,
-      interactive,
-    });
-  }
-}
-
-// ---- Hybrid Viewport (WebGPU Server + WebGL2 Client) ----
-
-async function ensureGlbLoaded() {
-  if (!state.glViewer) {
-    state.glViewer = new GlbOrbitViewer($("glCanvas"), {
-      onCameraChange: (cam) => {
-        state.camera.eye = cam.eye;
-        state.camera.target = cam.target;
-        state.camera.fov = cam.fov;
-        state.camera.ortho = cam.ortho;
-        state.camera.span = cam.span;
-      },
-      onFps: (fps) => {
-        if (state.mode === "webgl") {
-          $("hudTiming").textContent = `${fps} FPS (local WebGL2)`;
-        }
-      },
-    });
-  }
-  if (state.loadedGlbRevision !== state.geometryRevision) {
-    setLoading(true, "Loading .glb into WebGL2…");
-    try {
-      const res = await fetch(
-        `/api/sessions/${encodeURIComponent(state.sessionId)}/export/glb?rev=${state.geometryRevision}`
-      );
-      if (!res.ok) throw new Error(`GLB fetch failed (${res.status})`);
-      const buf = await res.arrayBuffer();
-      await state.glViewer.loadGlb(buf);
-      state.loadedGlbRevision = state.geometryRevision;
-    } finally {
-      setLoading(false);
-    }
-  }
-  const { cmin, cmax } = getCutVectors();
-  state.glViewer.setCamera(state.camera);
-  state.glViewer.setCuts(cmin, cmax);
-}
-
-function triggerPathTrace() {
-  const spp = parseInt($("sppSelect").value, 10) || 16;
-  const clampRaw = $("ptClampSelect").value;
-  const clamp = clampRaw ? parseFloat(clampRaw) : null;
-  const no_denoise = !$("ptDenoiseCheck").checked;
-  setLoading(true, `Path tracing (${spp} spp)…`);
-  sendWs({
-    type: "mode",
-    mode: "pathtrace",
-    spp,
-    bounces: 5,
-    width: 512,
-    height: 512,
-    pass: state.activePass,
-    clamp,
-    no_denoise,
-    no_bloom: state.noBloom,
-  });
-}
-
-async function setViewportMode(nextMode) {
-  if (state.customPageOpen) closeCustomPage();
-  const prevMode = state.mode;
-  state.mode = nextMode;
-
-  document.querySelectorAll("#modeButtons .mode-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.mode === nextMode);
-  });
-  $("ptControls").classList.toggle("hidden", nextMode !== "pathtrace");
-
-  if (nextMode === "webgl") {
-    $("serverFrame").classList.add("hidden");
-    $("glCanvas").classList.remove("hidden");
-    $("pickMarker").classList.add("hidden");
-    $("hudBackend").textContent = "WebGL2 · 60 FPS Orbit";
-    try {
-      await ensureGlbLoaded();
-      state.glViewer.start();
-    } catch (err) {
-      showError(`WebGL2 load error: ${err}`);
-      await setViewportMode("lit");
-    }
+async function compileFromEditor() {
+  if (!state.gpuReady || !state.engine) {
+    showToast("Client WebGPU is not initialized.", "err");
     return;
   }
-
-  // Switching back from WebGL2 to WebGPU: sync camera pose first
-  if (prevMode === "webgl" && state.glViewer) {
-    state.glViewer.stop();
-    const cam = state.glViewer.getCamera();
-    state.camera.eye = cam.eye;
-    state.camera.target = cam.target;
-    state.camera.fov = cam.fov;
-    state.camera.ortho = cam.ortho;
-    sendWs({
-      type: "camera",
-      eye: cam.eye,
-      target: cam.target,
-      fov: cam.fov,
-      ortho: cam.ortho,
-      interactive: false,
-    });
-  }
-
-  $("glCanvas").classList.add("hidden");
-  $("serverFrame").classList.remove("hidden");
-
-  if (nextMode === "pathtrace") {
-    triggerPathTrace();
-  } else {
-    setLoading(true, `Switching to ${nextMode}…`);
-    sendWs({ type: "mode", mode: nextMode });
-  }
-}
-
-// ---- Server-Rendered Interactive Orbit / Pan / Multi-Touch Pinch / Zoom / Pick ----
-
-function orbitServerCamera(dx, dy) {
-  const eye = state.camera.eye || [2, 1.5, 2];
-  const tgt = state.camera.target || [0, 0.5, 0];
-  const off = [eye[0] - tgt[0], eye[1] - tgt[1], eye[2] - tgt[2]];
-  const r = Math.hypot(off[0], off[1], off[2]) || 1;
-  const theta = Math.atan2(off[0], off[2]) - dx * 0.008;
-  const phi = Math.max(-1.48, Math.min(1.48, Math.asin(Math.max(-0.999, Math.min(0.999, off[1] / r))) + dy * 0.008));
-  state.camera.eye = [
-    tgt[0] + r * Math.cos(phi) * Math.sin(theta),
-    tgt[1] + r * Math.sin(phi),
-    tgt[2] + r * Math.cos(phi) * Math.cos(theta),
-  ];
-}
-
-function panServerCamera(dx, dy) {
-  const eye = state.camera.eye || [2, 1.5, 2];
-  const tgt = state.camera.target || [0, 0.5, 0];
-  const off = [eye[0] - tgt[0], eye[1] - tgt[1], eye[2] - tgt[2]];
-  const dist = Math.hypot(off[0], off[1], off[2]) || 1;
-  const z = [off[0] / dist, off[1] / dist, off[2] / dist];
-  const rx = z[2], ry = 0, rz = -z[0];
-  const rl = Math.hypot(rx, ry, rz) || 1;
-  const right = [rx / rl, ry / rl, rz / rl];
-  const camUp = [
-    z[1] * right[2] - z[2] * right[1],
-    z[2] * right[0] - z[0] * right[2],
-    z[0] * right[1] - z[1] * right[0],
-  ];
-  const speed = dist * 0.002;
-  for (let i = 0; i < 3; i++) {
-    const d = (-dx * right[i] + dy * camUp[i]) * speed;
-    state.camera.eye[i] += d;
-    state.camera.target[i] += d;
-  }
-}
-
-function zoomServerCamera(factor) {
-  const eye = state.camera.eye || [2, 1.5, 2];
-  const tgt = state.camera.target || [0, 0.5, 0];
-  const off = [eye[0] - tgt[0], eye[1] - tgt[1], eye[2] - tgt[2]];
-  const dist = Math.hypot(off[0], off[1], off[2]) || 1;
-  const nextDist = Math.max(0.05, Math.min(250, dist * factor));
-  const scale = nextDist / dist;
-  state.camera.eye = [tgt[0] + off[0] * scale, tgt[1] + off[1] * scale, tgt[2] + off[2] * scale];
-}
-
-function scheduleServerCameraPush(interactive) {
-  if (interactive) {
-    if (state.drag.pendingSend) return;
-    state.drag.pendingSend = true;
-    requestAnimationFrame(() => {
-      state.drag.pendingSend = false;
-      sendWs({
-        type: "camera",
-        eye: state.camera.eye,
-        target: state.camera.target,
-        fov: state.camera.fov || 45,
-        ortho: Boolean(state.camera.ortho),
-        interactive: true,
-        quality: 80,
-      });
-    });
-  } else {
-    sendWs({
-      type: "camera",
-      eye: state.camera.eye,
-      target: state.camera.target,
-      fov: state.camera.fov || 45,
-      ortho: Boolean(state.camera.ortho),
-      interactive: false,
-    });
-  }
-}
-
-function initServerViewportInteraction() {
-  const img = $("serverFrame");
-  const stage = $("viewportStage");
-
-  stage.addEventListener("contextmenu", (e) => e.preventDefault());
-
-  img.addEventListener("pointerdown", (e) => {
-    if (state.mode === "webgl" || state.customPageOpen) return;
-    try {
-      img.setPointerCapture(e.pointerId);
-    } catch {}
-    state.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (state.pointers.size === 1) {
-      state.drag.active = true;
-      state.drag.mode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
-      state.drag.startX = state.drag.lastX = e.clientX;
-      state.drag.startY = state.drag.lastY = e.clientY;
-      state.drag.moved = false;
-    } else if (state.pointers.size === 2) {
-      state.drag.active = true;
-      state.drag.mode = "pinch";
-      state.drag.moved = true;
-      const pts = Array.from(state.pointers.values());
-      state.drag.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-      state.drag.lastMidX = (pts[0].x + pts[1].x) * 0.5;
-      state.drag.lastMidY = (pts[0].y + pts[1].y) * 0.5;
+  const src = $("codeEditor").value;
+  setLoading(true, "Compiling edited source…");
+  try {
+    if (state.activeResourceId) {
+      await preloadAssetsForSource(state.activeResourceId, src, { forceReload: false });
     }
+    const curScreen = $("screenSelect").value || null;
+    const ok = compileAndRender({
+      source: src,
+      screen: curScreen,
+      time: state.time,
+      resetCamera: false,
+      captureThumb: true,
+    });
+    if (ok) showToast("Compiled cleanly on client WebGPU.", "ok", 2200);
+  } finally {
+    setLoading(false);
+  }
+}
+
+// ---- Mouse & Multi-Touch Viewport Controls ----
+
+function attachViewportGestures() {
+  const stage = $("viewportStage");
+  const canvas = $("viewport");
+  const pointers = new Map();
+  let downPos = null;
+  let downTime = 0;
+  let moved = false;
+  let dragButton = 0;
+  let pinchDist = 0;
+  let pinchMid = null;
+
+  function panByPixels(dx, dy) {
+    const rect = canvas.getBoundingClientRect();
+    const yr = (state.camera.yaw * Math.PI) / 180;
+    const pr = (state.camera.pitch * Math.PI) / 180;
+    const fx = -Math.sin(yr) * Math.cos(pr);
+    const fy = -Math.sin(pr);
+    const fz = -Math.cos(yr) * Math.cos(pr);
+    const rx = Math.cos(yr);
+    const rz = -Math.sin(yr);
+    const ux = -rz * fy;
+    const uy = rz * fx - rx * fz;
+    const uz = rx * fy;
+    const scale =
+      (2 * state.camera.distance * Math.tan((state.camera.fov * Math.PI) / 360)) /
+      Math.max(rect.height, 1);
+    state.camera.target[0] += (-dx * rx + dy * ux) * scale;
+    state.camera.target[1] += dy * uy * scale;
+    state.camera.target[2] += (-dx * rz + dy * uz) * scale;
+  }
+
+  function doPick(clientX, clientY) {
+    if (!state.engine || !state.meta) return;
+    const rect = canvas.getBoundingClientRect();
+    const nx = (clientX - rect.left) / Math.max(rect.width, 1);
+    const ny = (clientY - rect.top) / Math.max(rect.height, 1);
+    const hit = state.engine.pick(nx, ny, JSON.stringify(buildFrameParams()));
+    const marker = $("pickMarker");
+    if (hit && hit.hit) {
+      marker.style.left = `${clientX - rect.left}px`;
+      marker.style.top = `${clientY - rect.top}px`;
+      marker.classList.remove("hidden");
+      state.selectedPartPath = hit.part || null;
+      renderPartsTree();
+      $("inspectorOutput").textContent = [
+        `BVH Pick Hit: ${hit.part || "(unnamed)"}`,
+        `Material:     ${hit.material || "default"}`,
+        `World Pos:    ${fmtVec(hit.world_pos)}`,
+        `Normal:       ${fmtVec(hit.normal)}`,
+        `Distance:     ${Number(hit.distance || 0).toFixed(3)} m`,
+      ].join("\n");
+      showToast(`Picked ${hit.part || "part"} (${hit.material || "default"})`, "ok", 2200);
+    } else {
+      marker.classList.add("hidden");
+      $("inspectorOutput").textContent = "BVH Pick: background (no geometry hit).";
+    }
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (state.customPageOpen || !state.engine) return;
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 1) {
+      downPos = { x: e.clientX, y: e.clientY };
+      downTime = performance.now();
+      moved = false;
+      dragButton = e.button;
+      pinchDist = 0;
+      pinchMid = null;
+    } else if (pointers.size === 2) {
+      moved = true;
+      const pts = Array.from(pointers.values());
+      pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      pinchMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+    }
+    state.isInteracting = true;
   });
 
-  img.addEventListener("pointermove", (e) => {
-    if (!state.drag.active || state.mode === "webgl" || !state.pointers.has(e.pointerId)) return;
-    state.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!pointers.has(e.pointerId) || !state.engine) return;
+    const prev = pointers.get(e.pointerId);
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    if (state.pointers.size >= 2) {
-      const pts = Array.from(state.pointers.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-      const midX = (pts[0].x + pts[1].x) * 0.5;
-      const midY = (pts[0].y + pts[1].y) * 0.5;
-      if (state.drag.lastPinchDist > 0) {
-        const factor = Math.max(0.5, Math.min(2.0, state.drag.lastPinchDist / dist));
-        zoomServerCamera(factor);
+    if (pointers.size === 1) {
+      if (downPos && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) {
+        moved = true;
       }
-      panServerCamera(midX - state.drag.lastMidX, midY - state.drag.lastMidY);
-      state.drag.lastPinchDist = dist;
-      state.drag.lastMidX = midX;
-      state.drag.lastMidY = midY;
-      state.drag.moved = true;
-      scheduleServerCameraPush(true);
-      return;
+      if (dragButton === 2 || dragButton === 1 || e.shiftKey) {
+        panByPixels(dx, dy);
+      } else {
+        state.camera.yaw -= dx * 0.42;
+        state.camera.pitch = clamp(state.camera.pitch + dy * 0.38, -89.0, 89.0);
+      }
+      requestRender({ resetPt: true });
+    } else if (pointers.size === 2) {
+      const pts = Array.from(pointers.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+      if (pinchDist > 4 && dist > 4) {
+        const r = sceneRadius();
+        state.camera.distance = clamp(
+          state.camera.distance * (pinchDist / dist),
+          Math.max(0.05, r * 0.1),
+          Math.max(50, r * 30),
+        );
+      }
+      if (pinchMid) {
+        panByPixels(mid.x - pinchMid.x, mid.y - pinchMid.y);
+      }
+      pinchDist = dist;
+      pinchMid = mid;
+      requestRender({ resetPt: true });
     }
-
-    const dx = e.clientX - state.drag.lastX;
-    const dy = e.clientY - state.drag.lastY;
-    state.drag.lastX = e.clientX;
-    state.drag.lastY = e.clientY;
-    if (Math.hypot(e.clientX - state.drag.startX, e.clientY - state.drag.startY) > 5) {
-      state.drag.moved = true;
-    }
-    if (!state.drag.moved) return;
-    if (state.drag.mode === "orbit") orbitServerCamera(dx, dy);
-    else if (state.drag.mode === "pan") panServerCamera(dx, dy);
-    scheduleServerCameraPush(true);
   });
 
   const endPointer = (e) => {
-    if (!state.pointers.has(e.pointerId)) return;
-    state.pointers.delete(e.pointerId);
-
-    if (state.pointers.size === 1) {
-      const [rem] = state.pointers.values();
-      state.drag.mode = "orbit";
-      state.drag.lastX = rem.x;
-      state.drag.lastY = rem.y;
-      return;
+    const wasSingle = pointers.size === 1;
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) {
+      pinchDist = 0;
+      pinchMid = null;
     }
-
-    if (!state.drag.active || state.mode === "webgl") return;
-    state.drag.active = false;
-    state.drag.lastPinchDist = 0;
-
-    if (state.drag.moved) {
-      scheduleServerCameraPush(false);
-    } else if (e && e.type === "pointerup") {
-      // Single click/tap -> exact BVH pixel ray pick
-      const rect = img.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const u = (e.clientX - rect.left) / rect.width;
-        const v = (e.clientY - rect.top) / rect.height;
-        const px = u * (state.camera.width || img.naturalWidth || 768);
-        const py = v * (state.camera.height || img.naturalHeight || 768);
-        const stageRect = stage.getBoundingClientRect();
-        const marker = $("pickMarker");
-        marker.style.left = `${e.clientX - stageRect.left}px`;
-        marker.style.top = `${e.clientY - stageRect.top}px`;
-        marker.classList.remove("hidden");
-        sendWs({ type: "pick", px, py });
+    if (pointers.size === 0) {
+      const elapsed = performance.now() - downTime;
+      state.isInteracting = false;
+      if (wasSingle && !moved && elapsed < 360 && dragButton === 0) {
+        doPick(e.clientX, e.clientY);
+      } else {
+        requestRender({ resetPt: true, captureThumb: false });
       }
     }
   };
-  img.addEventListener("pointerup", endPointer);
-  img.addEventListener("pointercancel", endPointer);
+
+  canvas.addEventListener("pointerup", endPointer);
+  canvas.addEventListener("pointercancel", endPointer);
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   stage.addEventListener(
     "wheel",
     (e) => {
-      if (state.mode === "webgl" || state.customPageOpen) return;
+      if (state.customPageOpen || !state.engine) return;
       e.preventDefault();
-      zoomServerCamera(Math.exp(e.deltaY * 0.0012));
-      scheduleServerCameraPush(false);
+      const r = sceneRadius();
+      const factor = Math.exp(e.deltaY * 0.0012);
+      state.camera.distance = clamp(
+        state.camera.distance * factor,
+        Math.max(0.05, r * 0.1),
+        Math.max(50, r * 30),
+      );
+      state.isInteracting = true;
+      requestRender({ resetPt: true });
+      if (state.wheelTimer) clearTimeout(state.wheelTimer);
+      state.wheelTimer = setTimeout(() => {
+        state.isInteracting = false;
+        requestRender({ resetPt: true });
+      }, 180);
     },
-    { passive: false }
+    { passive: false },
   );
 }
 
-// ---- Applying Server State & Frames ----
+// ---- Wire UI Events ----
 
-function updateVerifyBadge(summary) {
-  const btn = $("verifyBadgeBtn");
-  state.verifySummary = summary || null;
-  if (!summary) {
-    btn.className = "verify-badge verify-idle";
-    btn.textContent = "Verify";
-    return;
-  }
-  const ov = Number(summary.overlaps || 0);
-  const fl = Number(summary.floating || 0);
-  const gaps = Number(summary.near_miss_gaps || 0);
-  if (ov === 0 && fl === 0) {
-    btn.className = "verify-badge verify-clean";
-    btn.textContent = gaps > 0 ? `✓ Clean (${gaps} gaps)` : "✓ Clean";
-  } else {
-    btn.className = "verify-badge verify-warn";
-    btn.textContent = `⚠ ${ov} ov · ${fl} flt`;
-  }
-  btn.title = `Verifier 2.0: ${ov} overlaps, ${fl} floating, ${gaps} near-miss gaps (click for details)`;
-}
-
-function syncV2Selectors() {
-  // Pass selector
-  const passSel = $("passSelect");
-  if (passSel.value !== state.activePass) {
-    passSel.value = state.activePass || "final";
-  }
-
-  // Screen selector
-  const scSel = $("screenSelect");
-  const screens = state.screens || [];
-  scSel.innerHTML = "";
-  for (const sc of screens) {
-    const opt = document.createElement("option");
-    opt.value = sc;
-    opt.textContent = sc;
-    if (sc === state.activeScreen) opt.selected = true;
-    scSel.appendChild(opt);
-  }
-  $("screenCtrlWrap").classList.toggle("hidden", screens.length === 0);
-
-  // Named camera selector
-  const camWrap = $("cameraCtrlWrap");
-  const camSel = $("cameraSelect");
-  const cams = state.cameras || [];
-  camSel.innerHTML = "";
-  if (cams.length > 0) {
-    const defOpt = document.createElement("option");
-    defOpt.value = "";
-    defOpt.textContent = "Default";
-    if (!state.activeCamera) defOpt.selected = true;
-    camSel.appendChild(defOpt);
-    for (const c of cams) {
-      const opt = document.createElement("option");
-      opt.value = c;
-      opt.textContent = c;
-      if (c === state.activeCamera) opt.selected = true;
-      camSel.appendChild(opt);
-    }
-    camWrap.classList.remove("hidden");
-  } else {
-    camWrap.classList.add("hidden");
-  }
-
-  // Bloom toggle
-  const bloomBtn = $("bloomBtn");
-  bloomBtn.classList.toggle("active", !state.noBloom);
-  bloomBtn.textContent = state.noBloom ? "Bloom: Off" : "Bloom";
-}
-
-function applyFrame(msg) {
-  setLoading(false);
-  if (msg.geometry_revision !== undefined) {
-    state.geometryRevision = msg.geometry_revision;
-  }
-  if (msg.camera) {
-    Object.assign(state.camera, msg.camera);
-    $("orthoBtn").classList.toggle("active", Boolean(state.camera.ortho));
-    if (msg.camera.pass) {
-      state.activePass = msg.camera.pass;
-      $("passSelect").value = state.activePass;
-    }
-    updateTimelineFromCamera();
-  }
-  if (msg.stats) {
-    updateMetrics(msg.stats);
-    if (msg.stats.verify_overlaps !== undefined) {
-      updateVerifyBadge({
-        overlaps: msg.stats.verify_overlaps,
-        floating: msg.stats.verify_floating,
-        near_miss_gaps: msg.stats.verify_near_miss_gaps,
-        budget_capped_pairs: msg.stats.verify_budget_capped_pairs,
-      });
-    }
-  }
-  if (msg.data) {
-    const mime = msg.format === "jpeg" || msg.format === "jpg" ? "image/jpeg" : "image/png";
-    $("serverFrame").src = `data:${mime};base64,${msg.data}`;
-  }
-  if (state.mode !== "webgl") {
-    const passTag = state.activePass && state.activePass !== "final" ? ` · pass:${state.activePass}` : "";
-    $("hudBackend").textContent = `WebGPU · ${msg.mode || state.mode}${passTag} (${msg.format || "png"})`;
-    const gpuMs = msg.stats && msg.stats.gpu_ms !== undefined ? `${Number(msg.stats.gpu_ms).toFixed(1)} ms` : "—";
-    $("hudTiming").textContent = gpuMs;
-  } else if (state.loadedGlbRevision !== state.geometryRevision) {
-    ensureGlbLoaded().catch(() => {});
-  }
-}
-
-function updateMetrics(stats) {
-  if (!stats) return;
-  if (stats.screen) $("screenNameBadge").textContent = stats.screen;
-  if (stats.parts !== undefined) $("mParts").textContent = Number(stats.parts).toLocaleString();
-  if (stats.triangles !== undefined) $("mTris").textContent = Number(stats.triangles).toLocaleString();
-  if (stats.compile_ms !== undefined) $("mCompile").textContent = `${Number(stats.compile_ms).toFixed(1)} ms`;
-  if (stats.gpu_ms !== undefined || stats.mesh_cache_hits !== undefined) {
-    const gpu = stats.gpu_ms !== undefined ? `${Number(stats.gpu_ms).toFixed(1)}ms` : "—";
-    const hits = stats.mesh_cache_hits ?? 0;
-    const total = hits + (stats.mesh_cache_misses ?? 0);
-    $("mGpu").textContent = `${gpu} · ${hits}/${total}`;
-  }
-}
-
-function applyState(snap) {
-  if (!snap) return;
-  state.geometryRevision = snap.geometry_revision ?? state.geometryRevision;
-  state.activeScreen = snap.screen || "";
-  state.screens = snap.screens || (snap.screen ? [snap.screen] : []);
-  state.cameras = snap.cameras || [];
-  state.activeCamera = snap.active_camera || "";
-  state.activePass = snap.active_pass || "final";
-  state.noBloom = Boolean(snap.no_bloom);
-  if (snap.active_resource_id !== undefined) {
-    state.activeResourceId = snap.active_resource_id;
-  }
-
-  if (snap.camera) {
-    Object.assign(state.camera, snap.camera);
-    updateCutBounds(snap.camera.bounds_min, snap.camera.bounds_max);
-    updateTimelineFromCamera();
-  }
-  if (snap.stats) updateMetrics(snap.stats);
-  if (snap.screen) $("screenNameBadge").textContent = snap.screen;
-  if (snap.verify_summary !== undefined) updateVerifyBadge(snap.verify_summary);
-
-  syncV2Selectors();
-  syncActiveResourceChrome();
-
-  // Update code editor unless user is actively typing unsaved edits
-  if (snap.source !== undefined && !state.editorDirty) {
-    const ed = $("codeEditor");
-    if (ed.value !== snap.source) {
-      ed.value = snap.source;
-      syncLineNumbers();
-    }
-  }
-
-  state.tree = snap.tree || [];
-  renderSceneTree();
-
-  if (snap.events) renderActivityFeed(snap.events);
-  if (snap.replay) updateReplayUi(snap.replay);
-}
-
-// ---- Scene Hierarchy Tree ----
-
-function renderSceneTree() {
-  const q = ($("treeSearch").value || "").trim().toLowerCase();
-  const container = $("sceneTree");
-  const rows = state.tree.filter((item) => {
-    if (!q) return true;
-    return item.path.toLowerCase().includes(q) || (item.material || "").toLowerCase().includes(q);
-  });
-  $("treeCount").textContent = `${rows.length}/${state.tree.length}`;
-
-  const frag = document.createDocumentFragment();
-  const cap = Math.min(rows.length, 400);
-  for (let i = 0; i < cap; i++) {
-    const item = rows[i];
-    const div = document.createElement("div");
-    div.className = "tree-row" + (item.path === state.selectedPath ? " selected" : "");
-    div.title = `${item.path}\nClick: measure · Double-click: focus camera`;
-    div.innerHTML = `
-      <span class="tree-path">${escapeHtml(item.path)}</span>
-      <span class="tree-meta">${escapeHtml(item.material)} · ${item.triangles}t</span>
-    `;
-    div.addEventListener("click", () => {
-      state.selectedPath = item.path;
-      renderSceneTree();
-      sendWs({ type: "measure", path: item.path });
-    });
-    div.addEventListener("dblclick", () => {
-      state.selectedPath = item.path;
-      sendWs({ type: "focus", path: item.path });
-      if (window.matchMedia("(max-width: 768px)").matches) {
-        setMobileTab("viewport");
-      }
-    });
-    frag.appendChild(div);
-  }
-  container.innerHTML = "";
-  container.appendChild(frag);
-}
-
-// ---- Activity Feed & Replay Controls ----
-
-function renderActivityFeed(events) {
-  $("eventCountBadge").textContent = String(events.length);
-  const feed = $("activityFeed");
-  if (!events.length) return;
-  feed.innerHTML = "";
-  for (let i = events.length - 1; i >= 0; i--) {
-    feed.appendChild(makeEventCard(events[i]));
-  }
-}
-
-function prependEvent(evt) {
-  const feed = $("activityFeed");
-  const hint = feed.querySelector(".empty-hint");
-  if (hint) hint.remove();
-  feed.prepend(makeEventCard(evt));
-  const cur = parseInt($("eventCountBadge").textContent || "0", 10);
-  $("eventCountBadge").textContent = String(cur + 1);
-}
-
-function makeEventCard(evt) {
-  const card = document.createElement("div");
-  card.className = "event-card" + (evt.ok ? "" : " event-err");
-  const ts = new Date((evt.timestamp || Date.now() / 1000) * 1000).toLocaleTimeString();
-  card.innerHTML = `
-    <div class="event-top">
-      <span class="origin-tag origin-${escapeHtml(evt.origin || "ui")}">${escapeHtml(evt.origin || "ui")}</span>
-      <span class="event-tool">${escapeHtml(evt.tool)}</span>
-      <span class="event-time">${ts}</span>
-    </div>
-    <div class="event-args">${escapeHtml(evt.args_summary || "")}</div>
-    <div class="event-text">${escapeHtml((evt.text || "").slice(0, 220))}</div>
-  `;
-  return card;
-}
-
-function updateReplayUi(replay) {
-  if (!replay) return;
-  const txt = replay.total
-    ? `${replay.source || "replay"} · ${replay.cursor}/${replay.total}`
-    : "No replay loaded";
-  $("replayStatusText").textContent = txt;
-  $("replayPlayBtn").textContent = replay.playing ? "⏸ Pause" : "▶ Play";
-  $("replayPlayBtn").dataset.playing = replay.playing ? "1" : "0";
-}
-
-function initReplayControls() {
-  $("replayFileInput").addEventListener("change", async (e) => {
-    const file = e.target.files && e.target.files[0];
-    if (!file) return;
-    const text = await file.text();
-    const res = await apiJson(`/api/sessions/${encodeURIComponent(state.sessionId)}/replay/load`, {
-      method: "POST",
-      body: JSON.stringify({ jsonl: text, name: file.name }),
-    });
-    updateReplayUi(res.replay);
+function wireUiEvents() {
+  // Left tabs
+  document.querySelectorAll("[data-left-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setLeftTab(btn.dataset.leftTab));
   });
 
-  $("replayStepBtn").addEventListener("click", async () => {
-    const res = await apiJson(`/api/sessions/${encodeURIComponent(state.sessionId)}/replay/step`, {
-      method: "POST",
-      body: JSON.stringify({ count: 1 }),
-    });
-    updateReplayUi(res.replay);
+  // Mobile bottom tabs
+  document.querySelectorAll(".mobile-tab").forEach((btn) => {
+    btn.addEventListener("click", () => setMobileTab(btn.dataset.mobileNav));
   });
 
-  $("replayPlayBtn").addEventListener("click", async () => {
-    const playing = $("replayPlayBtn").dataset.playing === "1";
-    const endpoint = playing ? "stop" : "play";
-    const delay_ms = parseInt($("replayDelayInput").value, 10) || 400;
-    const res = await apiJson(`/api/sessions/${encodeURIComponent(state.sessionId)}/replay/${endpoint}`, {
-      method: "POST",
-      body: playing ? undefined : JSON.stringify({ delay_ms }),
-    });
-    updateReplayUi(res.replay);
-  });
-
-  $("replayResetBtn").addEventListener("click", async () => {
-    const res = await apiJson(`/api/sessions/${encodeURIComponent(state.sessionId)}/replay/reset`, {
-      method: "POST",
-    });
-    updateReplayUi(res.replay);
-  });
-}
-
-// ---- 4D Timeline ----
-
-function updateTimelineFromCamera() {
-  const dur = Math.max(0.1, Number(state.camera.duration || 6.0));
-  const t = Number(state.camera.time || 0.0);
-  const slider = $("timeSlider");
-  slider.max = dur.toFixed(2);
-  slider.value = t.toFixed(2);
-  $("timeReadout").textContent = `t = ${t.toFixed(2)}s / ${dur.toFixed(2)}s`;
-}
-
-function initTimeline() {
-  const slider = $("timeSlider");
-  slider.addEventListener("input", () => {
-    const t = parseFloat(slider.value);
-    state.camera.time = t;
-    $("timeReadout").textContent = `t = ${t.toFixed(2)}s / ${Number(state.camera.duration || 6).toFixed(2)}s`;
-    sendWs({ type: "time", time: t, interactive: true });
-  });
-  slider.addEventListener("change", () => {
-    sendWs({ type: "time", time: parseFloat(slider.value), interactive: false });
-  });
-
-  $("play4dBtn").addEventListener("click", () => {
-    state.playing4d = !state.playing4d;
-    $("play4dBtn").textContent = state.playing4d ? "⏸ 4D" : "▶ 4D";
-    if (state.playing4d) {
-      state.play4dLastTs = performance.now();
-      let accum = 0;
-      const step = (now) => {
-        if (!state.playing4d) return;
-        const dt = (now - state.play4dLastTs) / 1000;
-        state.play4dLastTs = now;
-        accum += dt;
-        if (accum >= 0.125) {
-          const dur = Math.max(0.1, Number(state.camera.duration || 6));
-          let nextT = Number(state.camera.time || 0) + accum;
-          accum = 0;
-          if (nextT > dur) {
-            if ($("loop4dCheck").checked) nextT = nextT % dur;
-            else {
-              nextT = dur;
-              state.playing4d = false;
-              $("play4dBtn").textContent = "▶ 4D";
-            }
-          }
-          state.camera.time = nextT;
-          updateTimelineFromCamera();
-          sendWs({ type: "time", time: nextT, interactive: state.playing4d });
-        }
-        state.play4dRaf = requestAnimationFrame(step);
-      };
-      state.play4dRaf = requestAnimationFrame(step);
-    } else if (state.play4dRaf) {
-      cancelAnimationFrame(state.play4dRaf);
-      sendWs({ type: "time", time: Number(state.camera.time || 0), interactive: false });
-    }
-  });
-}
-
-// ---- WebSocket Connection ----
-
-function connectWs(sid) {
-  if (state.ws) {
-    state.ws.onclose = null;
-    state.ws.close();
-  }
-  clearTimeout(state.reconnectTimer);
-  state.sessionId = sid;
-  state.loadedGlbRevision = -1;
-  state.editorDirty = false;
-  setWsStatus("connecting", "Connecting");
-
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws/${encodeURIComponent(sid)}`);
-  state.ws = ws;
-
-  ws.onopen = () => {
-    setWsStatus("ok", `Live · ${sid}`);
-  };
-  ws.onclose = () => {
-    setWsStatus("err", "Disconnected");
-    state.reconnectTimer = setTimeout(() => connectWs(state.sessionId), 1500);
-  };
-  ws.onerror = () => {
-    setWsStatus("err", "WS Error");
-  };
-  ws.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.type === "state") {
-      applyState(msg.state);
-    } else if (msg.type === "frame") {
-      applyFrame(msg);
-    } else if (msg.type === "tool_event") {
-      prependEvent(msg.event);
-    } else if (msg.type === "pick") {
-      $("inspectorOutput").textContent = msg.text;
-    } else if (msg.type === "measure") {
-      $("inspectorOutput").textContent = msg.text;
-    } else if (msg.type === "verify") {
-      $("inspectorOutput").textContent = msg.text;
-      if (msg.report) {
-        updateVerifyBadge({
-          overlaps: msg.report.overlaps,
-          floating: msg.report.floating,
-          near_miss_gaps: msg.report.near_miss_gaps,
-          budget_capped_pairs: msg.report.budget_capped_pairs,
-        });
-      }
-      if (window.matchMedia("(max-width: 768px)").matches) {
-        setMobileTab("inspector");
-      }
-    } else if (msg.type === "replay_status") {
-      updateReplayUi(msg.replay);
-    } else if (msg.type === "error") {
-      setLoading(false);
-      showError(`[${msg.context || "error"}] ${msg.message}`);
-    }
-  };
-}
-
-// ---- Sessions, Toolbars, Keyboard Shortcuts & Modals ----
-
-async function refreshSessions() {
-  const sessData = await apiJson("/api/sessions");
-  const sessSel = $("sessionSelect");
-  sessSel.innerHTML = "";
-  const sessions = sessData.sessions || [];
-  if (!sessions.some((s) => s.session_id === state.sessionId)) {
-    sessions.unshift({ session_id: state.sessionId });
-  }
-  for (const s of sessions) {
-    const opt = document.createElement("option");
-    opt.value = s.session_id;
-    opt.textContent = s.session_id;
-    if (s.session_id === state.sessionId) opt.selected = true;
-    sessSel.appendChild(opt);
-  }
-}
-
-function initToolbarAndControls() {
-  // Render modes
-  document.querySelectorAll("#modeButtons .mode-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setViewportMode(btn.dataset.mode));
-  });
-
-  // Path trace options
-  $("sppSelect").addEventListener("change", () => {
-    if (state.mode === "pathtrace") triggerPathTrace();
-  });
-  $("ptClampSelect").addEventListener("change", () => {
-    if (state.mode === "pathtrace") triggerPathTrace();
-  });
-  $("ptDenoiseCheck").addEventListener("change", () => {
-    if (state.mode === "pathtrace") triggerPathTrace();
-  });
-
-  // v2 / v2.1 Pass, Screen, Camera, Bloom, Verifier
-  $("passSelect").addEventListener("change", () => {
-    const p = $("passSelect").value;
-    state.activePass = p;
-    if (state.mode === "webgl") setViewportMode("lit");
-    if (state.mode === "pathtrace") {
-      triggerPathTrace();
-    } else {
-      setLoading(true, `Pass: ${p}…`);
-      sendWs({ type: "pass", pass: p });
-    }
-  });
-
-  $("screenSelect").addEventListener("change", () => {
-    const sc = $("screenSelect").value;
-    if (!sc) return;
-    if (state.customPageOpen) closeCustomPage();
-    setLoading(true, `Screen: ${sc}…`);
-    sendWs({ type: "screen", screen: sc });
-  });
-
-  $("cameraSelect").addEventListener("change", () => {
-    const cam = $("cameraSelect").value;
-    if (state.mode === "webgl") setViewportMode("lit");
-    setLoading(true, cam ? `Camera: ${cam}…` : "Default camera…");
-    sendWs({ type: "camera_name", camera: cam });
-  });
-
-  $("bloomBtn").addEventListener("click", () => {
-    state.noBloom = !state.noBloom;
-    syncV2Selectors();
-    if (state.mode === "pathtrace") {
-      triggerPathTrace();
-    } else {
-      sendWs({ type: "bloom", no_bloom: state.noBloom });
-    }
-  });
-
-  const triggerVerify = () => {
-    $("inspectorOutput").textContent = "Running Verifier 2.0…";
-    sendWs({ type: "verify" });
-  };
-  $("verifyBadgeBtn").addEventListener("click", triggerVerify);
-  $("runVerifyBtn").addEventListener("click", triggerVerify);
-
-  // Custom page toggle
-  $("toggleCustomPageBtn").addEventListener("click", () => {
-    if (state.customPageOpen) closeCustomPage();
-    else openCustomPage();
-  });
-
-  // Camera presets
-  $("presetIsoBtn").addEventListener("click", () => {
-    if (state.customPageOpen) closeCustomPage();
-    if (state.mode === "webgl") setViewportMode("lit");
-    sendWs({ type: "camera", az: 35, el: 22, ortho: false, interactive: false });
-  });
-  $("presetFrontBtn").addEventListener("click", () => {
-    if (state.customPageOpen) closeCustomPage();
-    if (state.mode === "webgl") setViewportMode("lit");
-    sendWs({ type: "camera", az: 0, el: 8, ortho: false, interactive: false });
-  });
-  $("presetTopBtn").addEventListener("click", () => {
-    if (state.customPageOpen) closeCustomPage();
-    if (state.mode === "webgl") setViewportMode("lit");
-    sendWs({ type: "camera", az: 0, el: 85, ortho: true, interactive: false });
-  });
-  $("orthoBtn").addEventListener("click", () => {
-    const next = !state.camera.ortho;
-    state.camera.ortho = next;
-    $("orthoBtn").classList.toggle("active", next);
-    if (state.mode === "webgl" && state.glViewer) {
-      state.glViewer.setCamera(state.camera);
-    } else {
-      sendWs({
-        type: "camera",
-        eye: state.camera.eye,
-        target: state.camera.target,
-        fov: state.camera.fov || 45,
-        ortho: next,
-        interactive: false,
-      });
-    }
-  });
-
-  // Resource browser controls
-  $("resourceSearch").addEventListener("input", (e) => {
-    state.filterQuery = e.target.value;
-    renderResourceCards();
-  });
-  $("refreshResourcesBtn").addEventListener("click", () => refreshResources());
-
-  // Topbar scene stepper & Gallery
+  // Topbar scene stepper & gallery
   $("prevSceneBtn").addEventListener("click", () => stepScene(-1));
   $("nextSceneBtn").addEventListener("click", () => stepScene(1));
   $("galleryBtn").addEventListener("click", openGallery);
   $("closeGalleryBtn").addEventListener("click", closeGallery);
-  $("galleryRefreshBtn").addEventListener("click", () => refreshResources());
-  $("gallerySearch").addEventListener("input", () => {
-    state.filterQuery = $("gallerySearch").value;
-    $("resourceSearch").value = state.filterQuery;
-    renderGalleryGrid();
-    renderResourceCards();
-  });
   $("galleryOverlay").addEventListener("click", (e) => {
     if (e.target === $("galleryOverlay")) closeGallery();
   });
 
-  // Asset Lightbox
+  // Asset lightbox
   $("closeLightboxBtn").addEventListener("click", closeAssetLightbox);
   $("assetLightbox").addEventListener("click", (e) => {
     if (e.target === $("assetLightbox")) closeAssetLightbox();
   });
 
-  // Session controls
-  $("sessionSelect").addEventListener("change", () => {
-    connectWs($("sessionSelect").value);
+  // Search & refresh
+  $("resourceSearch").addEventListener("input", (e) => {
+    state.searchQuery = e.target.value;
+    $("gallerySearch").value = state.searchQuery;
+    renderResourceViews();
   });
-
-  $("newSessionBtn").addEventListener("click", async () => {
-    const name = prompt("New session ID (e.g. agent-2):", `s${Date.now().toString().slice(-4)}`);
-    if (!name) return;
-    await apiJson("/api/sessions", {
-      method: "POST",
-      body: JSON.stringify({ session_id: name.trim() }),
-    });
-    await refreshSessions();
-    $("sessionSelect").value = name.trim();
-    connectWs(name.trim());
+  $("gallerySearch").addEventListener("input", (e) => {
+    state.searchQuery = e.target.value;
+    $("resourceSearch").value = state.searchQuery;
+    renderResourceViews();
   });
+  $("refreshResourcesBtn").addEventListener("click", () => fetchCatalog({ rescanToast: true }));
+  $("galleryRefreshBtn").addEventListener("click", () => fetchCatalog({ rescanToast: true }));
 
-  $("copyMcpBtn").addEventListener("click", async () => {
-    const url = `${location.origin}/api/sessions/${encodeURIComponent(state.sessionId)}/mcp`;
-    try {
-      await navigator.clipboard.writeText(url);
-      $("copyMcpBtn").textContent = "MCP ✓";
-      setTimeout(() => ($("copyMcpBtn").textContent = "MCP"), 1600);
-    } catch {
-      prompt("Live HTTP JSON-RPC MCP endpoint:", url);
-    }
+  // Editor events
+  const ed = $("codeEditor");
+  ed.addEventListener("input", () => {
+    updateLineNumbers();
+    updateEditorCursor();
   });
-
-  $("treeSearch").addEventListener("input", renderSceneTree);
-  $("measureRootBtn").addEventListener("click", () => sendWs({ type: "measure", path: "" }));
-
-  document.querySelectorAll("[data-export]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const fmt = btn.dataset.export;
-      const url = `/api/sessions/${encodeURIComponent(state.sessionId)}/export/${encodeURIComponent(fmt)}`;
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${state.sessionId}.${fmt === "replay" ? "replay.jsonl" : fmt}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    });
+  ed.addEventListener("scroll", () => {
+    $("lineNumbers").scrollTop = ed.scrollTop;
   });
-
-  // Global keyboard shortcuts (G = gallery, [ / K = prev scene, ] / J = next scene, Esc = close modal/page)
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      if (!$("assetLightbox").classList.contains("hidden")) {
-        closeAssetLightbox();
-      } else if (!$("galleryOverlay").classList.contains("hidden")) {
-        closeGallery();
-      } else if (state.customPageOpen) {
-        closeCustomPage();
-      }
+  ed.addEventListener("keyup", updateEditorCursor);
+  ed.addEventListener("click", updateEditorCursor);
+  ed.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      compileFromEditor();
       return;
     }
-    if (e.ctrlKey || e.metaKey || e.altKey || isTypingInInput(e.target)) return;
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const start = ed.selectionStart;
+      const end = ed.selectionEnd;
+      ed.value = ed.value.slice(0, start) + "  " + ed.value.slice(end);
+      ed.selectionStart = ed.selectionEnd = start + 2;
+      updateLineNumbers();
+      updateEditorCursor();
+    }
+  });
+  $("compileBtn").addEventListener("click", compileFromEditor);
+
+  // Renderer mode switcher (Raster vs Path Trace)
+  $("rendererGroup").querySelectorAll("[data-renderer]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.renderer;
+      state.renderer = mode;
+      $("rendererGroup")
+        .querySelectorAll("[data-renderer]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      $("ptControls").classList.toggle("hidden", mode !== "pathtrace");
+      requestRender({ resetPt: true });
+    });
+  });
+
+  // Pass, Screen, Named Camera, BG, Bloom, PT controls
+  $("passSelect").addEventListener("change", (e) => {
+    state.pass = e.target.value;
+    requestRender({ resetPt: true });
+  });
+
+  $("screenSelect").addEventListener("change", (e) => {
+    const sc = e.target.value;
+    compileAndRender({
+      source: $("codeEditor").value || state.activeSource,
+      screen: sc,
+      time: state.time,
+      resetCamera: true,
+      captureThumb: true,
+    });
+  });
+
+  $("cameraSelect").addEventListener("change", (e) => {
+    if (!state.engine) return;
+    const cname = e.target.value;
+    state.camera.cameraName = cname;
+    state.camera.ortho = false;
+    $("orthoBtn").classList.remove("active");
+    applyOrbitCamera(state.engine.default_camera(cname));
+    requestRender({ resetPt: true });
+  });
+
+  $("bgModeSelect").addEventListener("change", (e) => {
+    state.bgMode = e.target.value;
+    requestRender({ resetPt: true });
+  });
+
+  $("bloomBtn").addEventListener("click", () => {
+    state.bloom = !state.bloom;
+    $("bloomBtn").classList.toggle("active", state.bloom);
+    requestRender({ resetPt: true });
+  });
+
+  $("ptSppSelect").addEventListener("change", (e) => {
+    state.ptTargetSpp = Number(e.target.value) || 64;
+    requestRender({ resetPt: true });
+  });
+
+  $("ptBouncesSelect").addEventListener("change", (e) => {
+    state.ptBounces = Number(e.target.value) || 6;
+    requestRender({ resetPt: true });
+  });
+
+  $("ptDenoiseCheck").addEventListener("change", (e) => {
+    state.ptDenoise = e.target.checked;
+    requestRender({ resetPt: true });
+  });
+
+  // Camera presets & Reset
+  $("presetIsoBtn").addEventListener("click", () => {
+    state.camera.yaw = 35;
+    state.camera.pitch = 24;
+    state.camera.ortho = false;
+    $("orthoBtn").classList.remove("active");
+    requestRender({ resetPt: true });
+  });
+  $("presetFrontBtn").addEventListener("click", () => {
+    state.camera.yaw = 0;
+    state.camera.pitch = 8;
+    requestRender({ resetPt: true });
+  });
+  $("presetTopBtn").addEventListener("click", () => {
+    state.camera.yaw = 0;
+    state.camera.pitch = 84;
+    requestRender({ resetPt: true });
+  });
+  $("orthoBtn").addEventListener("click", () => {
+    state.camera.ortho = !state.camera.ortho;
+    $("orthoBtn").classList.toggle("active", state.camera.ortho);
+    requestRender({ resetPt: true });
+  });
+  $("resetCamBtn").addEventListener("click", () => {
+    if (!state.engine) return;
+    state.camera.ortho = false;
+    $("orthoBtn").classList.remove("active");
+    applyOrbitCamera(state.engine.default_camera(state.camera.cameraName));
+    requestRender({ resetPt: true });
+  });
+
+  // Verifier buttons
+  $("verifyBadgeBtn").addEventListener("click", () => runVerifier({ focusInspector: true }));
+  $("runVerifyBtn").addEventListener("click", () => runVerifier({ focusInspector: true }));
+
+  // Custom page toggle + postMessage bridge
+  $("toggleCustomPageBtn").addEventListener("click", () => {
+    if (state.customPageOpen) closeCustomPage();
+    else openCustomPage();
+  });
+  window.addEventListener("message", (e) => {
+    const d = e.data;
+    if (d && d.source === "spatial-studio-page" && d.action === "close_custom_page") {
+      closeCustomPage();
+    }
+  });
+
+  // 4D Timeline
+  $("play4dBtn").addEventListener("click", () => {
+    if (state.playing4d) {
+      stop4dPlayback();
+      requestRender({ resetPt: true });
+    } else {
+      start4dPlayback();
+    }
+  });
+  $("timeSlider").addEventListener("input", (e) => {
+    stop4dPlayback();
+    state.isInteracting = true;
+    setAnimationTime(Number(e.target.value));
+  });
+  $("timeSlider").addEventListener("change", () => {
+    state.isInteracting = false;
+    requestRender({ resetPt: true });
+  });
+
+  // Section cuts & Parts filter
+  $("resetCutsBtn").addEventListener("click", resetSectionCuts);
+  $("treeSearch").addEventListener("input", renderPartsTree);
+
+  // Direct browser exports
+  $("exportGlbBtn").addEventListener("click", () => {
+    if (!state.engine || !state.meta) return;
+    try {
+      const bytes = state.engine.export_glb();
+      triggerDownload(new Blob([bytes], { type: "model/gltf-binary" }), `${activeStem()}.glb`);
+      showToast(`Exported ${activeStem()}.glb (${fmtBytes(bytes.byteLength)})`, "ok", 2500);
+    } catch (err) {
+      showToast(`GLB export failed: ${err}`, "err");
+    }
+  });
+
+  $("exportUsdaBtn").addEventListener("click", () => {
+    if (!state.engine || !state.meta) return;
+    try {
+      const text = state.engine.export_usda();
+      triggerDownload(new Blob([text], { type: "text/plain;charset=utf-8" }), `${activeStem()}.usda`);
+      showToast(`Exported ${activeStem()}.usda`, "ok", 2500);
+    } catch (err) {
+      showToast(`USDA export failed: ${err}`, "err");
+    }
+  });
+
+  $("exportPngBtn").addEventListener("click", () => {
+    const canvas = $("viewport");
+    if (!canvas || !state.meta) return;
+    if (state.renderer === "raster") renderRasterFrame({ captureThumb: false });
+    canvas.toBlob((blob) => {
+      if (blob) {
+        triggerDownload(blob, `${activeStem()}.png`);
+        showToast(`Saved ${activeStem()}.png`, "ok", 2200);
+      } else {
+        showToast("PNG capture unavailable on this browser swapchain.", "warn");
+      }
+    }, "image/png");
+  });
+
+  $("exportStudioBtn").addEventListener("click", () => {
+    const text = $("codeEditor").value || state.activeSource;
+    if (!text) return;
+    triggerDownload(new Blob([text], { type: "text/plain;charset=utf-8" }), `${activeStem()}.studio`);
+  });
+
+  // Global keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) || "";
+    const inInput = tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT";
+
+    if (e.key === "Escape") {
+      if (!$("assetLightbox").classList.contains("hidden")) closeAssetLightbox();
+      else if (!$("galleryOverlay").classList.contains("hidden")) closeGallery();
+      else if (state.customPageOpen) closeCustomPage();
+      return;
+    }
+    if (inInput) return;
+
     if (e.key === "g" || e.key === "G") {
       e.preventDefault();
       if ($("galleryOverlay").classList.contains("hidden")) openGallery();
       else closeGallery();
-    } else if (e.key === "]" || e.key === "j" || e.key === "J") {
-      e.preventDefault();
-      stepScene(1);
     } else if (e.key === "[" || e.key === "k" || e.key === "K") {
       e.preventDefault();
       stepScene(-1);
-    }
-  });
-
-  // Listen for postMessage events from embedded custom pages
-  window.addEventListener("message", (ev) => {
-    const data = ev.data;
-    if (!data || data.source !== "spatial-studio-page") return;
-    if (data.action === "close_custom_page") {
-      closeCustomPage();
+    } else if (e.key === "]" || e.key === "j" || e.key === "J") {
+      e.preventDefault();
+      stepScene(1);
+    } else if (e.key === "r" || e.key === "R") {
+      e.preventDefault();
+      $("resetCamBtn").click();
+    } else if (e.key === " " && state.meta && state.meta.has_animation) {
+      e.preventDefault();
+      $("play4dBtn").click();
     }
   });
 }
 
-// ---- Boot ----
+// ---- Boot Sequence ----
 
-async function main() {
-  initMobileNav();
-  initEditor();
-  initLeftTabs();
-  buildCutsUi();
-  initServerViewportInteraction();
-  initReplayControls();
-  initTimeline();
-  initToolbarAndControls();
+async function boot() {
+  wireUiEvents();
+  attachViewportGestures();
 
-  await Promise.all([refreshResources(), refreshSessions()]);
-  const params = new URLSearchParams(location.search);
-  const initialSid = params.get("session") || "default";
-  connectWs(initialSid);
+  // Keep canvas physical backing store in sync with stage container
+  const ro = new ResizeObserver(() => {
+    if (syncCanvasSize() && state.engine && state.meta) {
+      requestRender({ resetPt: true });
+    }
+  });
+  ro.observe($("viewportStage"));
+
+  // Fetch health + resource catalog in parallel with WASM/WebGPU init
+  const healthPromise = fetch("/api/health")
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+  const catalogPromise = fetchCatalog();
+
+  // Initialize client WebGPU engine
+  if (!navigator.gpu) {
+    showWebGpuError(
+      "Client-Side WebGPU Not Available",
+      "navigator.gpu is undefined in this browser context. Use Chrome 113+, Edge 113+, or Safari 18+ (over localhost or HTTPS) with WebGPU enabled.",
+    );
+  } else {
+    try {
+      setGpuStatus("connecting", "Loading WASM…");
+      await init();
+      state.wasmReady = true;
+
+      syncCanvasSize();
+      setGpuStatus("connecting", "Acquiring WebGPU…");
+      state.engine = await StudioEngine.create($("viewport"));
+      state.gpuReady = true;
+      setGpuStatus("ok", "WebGPU Ready");
+    } catch (err) {
+      showWebGpuError("Failed to Initialize Client WebGPU Engine", err && (err.stack || err.message || String(err)));
+    }
+  }
+
+  const [health] = await Promise.all([healthPromise, catalogPromise]);
+
+  // Determine initial scene to load
+  const urlParams = new URLSearchParams(window.location.search);
+  const queryRes = urlParams.get("resource") || urlParams.get("scene");
+  const allScenes = state.resources.filter((r) => r.kind === "scene");
+
+  let targetId = null;
+  if (queryRes && allScenes.some((s) => s.id === queryRes)) {
+    targetId = queryRes;
+  } else if (health && health.initial_scene && allScenes.some((s) => s.id === health.initial_scene)) {
+    targetId = health.initial_scene;
+  } else {
+    for (const pref of PREFERRED_SCENES) {
+      const match = allScenes.find((s) => s.id === pref || s.name === pref);
+      if (match) {
+        targetId = match.id;
+        break;
+      }
+    }
+    if (!targetId && allScenes.length > 0) {
+      targetId = allScenes[0].id;
+    }
+  }
+
+  if (targetId) {
+    await loadSceneResource(targetId, { switchToViewport: false });
+  }
 }
 
-main().catch((err) => showError(String(err)));
+boot();

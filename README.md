@@ -2,7 +2,7 @@
 
 **High-ceiling 3D & 4D procedural modeling, WebGPU PBR + path-traced look-dev, and multimodal agent perception studio.**
 
-Spatial Studio is a standalone, deliberately engineered Rust + Python studio built for frontier multimodal and streaming agents (including OpenAI Skydive WebRTC + `STIME` temporal loops and turn-based MCP agents). It pairs a layered declarative `.studio` language, content-addressed incremental DAG compilation, pure-Rust organic & hard-surface geometry kernels, a native `wgpu` PBR + compute path-tracing engine, exact BVH spatial queries, and glTF 2.0 / OpenUSD / WebGL2 export—plus a **strictly opt-in** image-generation & look-dev workflow when you want concept paintover, diegetic 2D art, thick 3D sculpted cutouts, or HDRI lighting.
+Spatial Studio is a standalone, deliberately engineered Rust + Python studio built for frontier multimodal and streaming agents (including OpenAI Skydive WebRTC + `STIME` temporal loops and turn-based MCP agents) and browser-based interactive 3D look-dev. It pairs a layered declarative `.studio` language, content-addressed incremental DAG compilation, pure-Rust organic & hard-surface geometry kernels, a `wgpu` PBR + compute path-tracing engine (compiled both natively for CLI/Python agents and to **client-side WebGPU WASM** for the browser), exact BVH spatial queries, and glTF 2.0 / OpenUSD export—plus a **strictly opt-in** image-generation & look-dev workflow when you want concept paintover, diegetic 2D art, thick 3D sculpted cutouts, or HDRI lighting.
 
 ## Visual Highlights
 
@@ -31,7 +31,7 @@ studio-ir         Content-addressed blake3 incremental DAG + texture/HDRI/scatte
                   kinematic `joint` evaluator, compile-time dual-BVH `verify`, layered `mat`
                   weathering, calibrated `rig` lighting, and exact BVH SpaceIndex
    │
-   ├──▶ studio-render      Native wgpu PBR + stylized `response` rasterizer (`toon`/`cel`/`hatch`/
+   ├──▶ studio-render      wgpu PBR + stylized `response` rasterizer (`toon`/`cel`/`hatch`/
    │                       `stipple`/`posterize`/`ink` + Sobel outlines, 6 intrinsic AOV passes:
    │                       `final`/`albedo`/`normal`/`direct`/`shadow`/`indirect`, clearcoat,
    │                       Fresnel glass, SSS, bump, `normal_map`, `matcap`, `alpha_cut` shadows,
@@ -41,13 +41,17 @@ studio-ir         Content-addressed blake3 incremental DAG + texture/HDRI/scatte
    ├──▶ studio-export      Deterministic hierarchical & animated glTF 2.0 (.glb with `children`,
    │                       joint `animations`, `KHR_lights_punctual`), OpenUSD (.usda with nested
    │                       `Xform`, `.timeSamples`, `UsdLux`), standalone offline HTML viewer
+   ├──▶ studio-wasm        wasm-bindgen + WebGPU browser engine (`StudioEngine`, `extract_assets`)
+   │                       bundled into `python/spatial_studio/web/wasm/` for direct-to-canvas
+   │                       60 FPS client-side WebGPU raster PBR, progressive compute path tracing,
+   │                       BVH picking, Verifier 2.0, and in-browser `.glb` / `.usda` export
    ├──▶ studio-cli         `spatial-studio` CLI (`check`, `render --pass --verify`, `sheet`,
    │                       `pathtrace`, `turntable`, `play`, `export`, `query`, `bench`)
    └──▶ studio-py          PyO3 native module (`spatial_studio._core`) + Python package:
                            pure-procedural 5-tool agent surface (`build`, `add`, `edit`, `view`,
                            `query` with `pass` AOVs & structured `verify`), strictly opt-in 6th
                            `imagine` look-dev tool, JSONL replay, Skydive adapter, MCP server,
-                           FastAPI + WebSocket hybrid WebGPU/WebGL2 web IDE (`spatial-studio serve`)
+                           and zero-GPU FastAPI resource server (`spatial-studio serve`)
 ```
 
 ## Quick Start
@@ -59,39 +63,40 @@ cargo test --workspace --exclude studio-py
 cargo build --release -p studio-cli
 ```
 
-### 2. Install Python Extension & Web IDE Dependencies
+### 2. Install Python Extension & Web Browser Server Dependencies
 
 Use a virtual environment with Python 3.11 or newer.
-The editable install builds the Rust extension with Maturin.
-On NixOS, include the `lib` directory of `vulkan-loader` in `LD_LIBRARY_PATH` when running the renderer or its tests.
+The editable install builds the Rust extension with Maturin and packages the prebuilt client-WebGPU WASM bundle (`python/spatial_studio/web/wasm/`).
+On NixOS, include the `lib` directory of `vulkan-loader` in `LD_LIBRARY_PATH` when running the native renderer or its tests.
 
 ```bash
 python -m pip install -e ".[web,dev]"
 python -m pytest tests/
 ```
 
-### 3. Launch the 3D Web Resource Browser, Hybrid Studio IDE & Live Agent Watch Server
+To rebuild the client-side WebGPU WASM bundle after modifying Rust crates:
 
 ```bash
-# Default pure-procedural 5-tool server on http://127.0.0.1:8765 (no API keys needed)
+./scripts/build_wasm.sh
+```
+
+### 3. Launch the Client-Side WebGPU 3D Browser & Live `.studio` IDE
+
+```bash
+# Zero-GPU resource discovery & static asset server on http://127.0.0.1:8765
 # Automatically scans examples/ recursively for .studio scenes, companion assets, and custom pages
 spatial-studio serve --port 8765 --scene examples/v2_surveyor_lookdev.studio
 
 # Scan multiple example / asset roots (repeatable --examples-dir or SPATIAL_STUDIO_EXAMPLES_DIRS)
 spatial-studio serve --port 8765 --examples-dir examples --examples-dir /path/to/more_scenes
-
-# Optional: pre-load a recorded .jsonl agent replay to step/play live in the browser
-spatial-studio serve --port 8765 --watch-replay session_replay.jsonl
-
-# Strictly opt-in: enable the 6th `imagine` look-dev / paintover tool (requires OPENAI_API_KEY)
-spatial-studio serve --port 8765 --enable-image-gen
 ```
 
-Features included with zero frontend build step or external CDN dependencies (100% offline localhost):
-- **3D-First Web Resource Browser:** Recursively auto-discovers `.studio` scenes (including nested folders like `examples/airship_bridge/`), companion images, and 3D meshes across one or more directories with live refresh, lazy disk-cached `360×240` WebGPU thumbnails (`/api/resources/thumb/...`), category filtering, full-screen Visual Gallery (`G`), keyboard scene stepping (`[`/`]` or `J`/`K`), and an image lightbox.
-- **Hybrid 3D Viewport & v2/v2.1 Controls:** Switch seamlessly between server-rendered WebGPU PBR (`Lit`, `Clay`, `Normal`, `Wire`, `AO`, `Curv`, `Depth`, `Sheet`, `Path Trace` with SPP/clamp/denoise controls), intrinsic 6-AOV passes (`final`, `albedo`, `normal`, `direct`, `shadow`, `indirect`), multi-screen & named-camera selectors, Bloom toggle, live Verifier 2.0 badge, and a hardened **60 FPS WebGL2 `.glb` orbit viewer** with recursive glTF 2.0 node/joint hierarchy composition, `KHR_lights_punctual`, and bidirectional camera pose & section-cut sync.
-- **Responsive Mobile UI & Touch Gestures:** Adapts cleanly across desktop, tablet (`<= 1100px`), and mobile (`<= 768px`) with a bottom tab bar (`3D View` / `Resources` / `Source` / `Inspector`), `>= 44px` touch targets, and unified multi-touch gestures on both WebGPU and WebGL2 viewports (1-finger orbit, 2-finger pinch zoom & pan, single tap BVH ray-pick).
-- **Live `.studio` IDE & Agent Watch Mode (HTTP MCP):** Edit `.studio` code with `Ctrl/Cmd+Enter` incremental rebuilds, scrub/play 4D `timeline` animations, slice interiors with bidirectional `±X/±Y/±Z` section cuts, export `.glb`/`.usda`/`.html`/`.png`/`.studio`/`.jsonl`, and watch external MCP agents (`POST /mcp` or `/api/sessions/<sid>/mcp`) stream every tool call live.
+Requires a WebGPU-capable browser (Chrome/Edge 113+, Safari 18+, or Firefox Nightly with WebGPU enabled) and runs with **zero server GPU**, **zero WebSocket frame streaming**, and **zero external CDN dependencies** (100% offline localhost):
+
+- **Single-Engine Client-Side WebGPU (`studio-wasm`):** Compiles `.studio` scenes, preloads companion textures/HDRIs via `extract_assets()`, renders direct-to-canvas 60 FPS WebGPU PBR / stylized / AOV passes (`lit`, `clay`, `wire`, `albedo`, `normal`, `rough`, `ao`, `curv`, `depth`, `direct`, `shadow`, `indirect`), and runs progressive client GPU compute **Path Tracing** (automatically dropping to fast raster while orbiting and resuming path-trace accumulation on release).
+- **Auto-Discovered 3D Resource Browser & Visual Gallery (`G`):** Recursively discovers `.studio` scenes (including nested folders like `examples/airship_bridge/`), companion images, and 3D meshes across one or more roots with live refresh, client-captured scene previews, category filtering, keyboard stepping (`[`/`]` or `J`/`K`), and an image lightbox.
+- **Live `.studio` IDE, 4D Timeline & Direct Browser Export:** Edit `.studio` code with `Ctrl/Cmd+Enter` live client recompilation, switch v2/v2.1 screens & named cameras, toggle Bloom & background modes, slice interiors with bidirectional `±X/±Y/±Z` section cuts, scrub/play 4D `timeline` animations, click **Verifier 2.0** findings to focus the camera directly onto problem coordinates, and export `.glb`, `.usda`, `.png`, or `.studio` directly from the browser.
+- **Responsive Mobile UI & Touch Gestures:** Adapts cleanly across desktop, tablet (`<= 1100px`), and mobile (`<= 768px`, down to `375px` portrait) with `100dvh`, `env(safe-area-inset-*)`, a mobile bottom tab bar (`3D View` / `Resources` / `Source` / `Inspector`), `>= 44px` touch targets, and multi-touch gestures (1-finger orbit, 2-finger pinch zoom & pan, single-tap BVH pick).
 
 #### Per-Example Custom Pages (Auto-Discovered)
 
@@ -100,7 +105,7 @@ Any `.studio` scene or subfolder can define an interactive companion HTML page t
 2. **Same-stem companion HTML**: `<stem>.html` beside `<stem>.studio` (see `examples/v2_surveyor_lookdev.html`)
 3. **Subfolder `index.html`**: `folder/index.html` for scenes inside a dedicated subfolder
 
-Custom pages are served at `/pages/<path>` (with root-containment validation) and may optionally import `/static/studio_page_sdk.js` (`loadResource`, `setView`, `renderUrl`, `exportGlbUrl`, `queryVerify`) using the active `?session=default&resource=...` query parameters.
+Custom pages are served at `/pages/<path>` (with strict root-containment validation) and may import `/static/studio_page_sdk.js` (`createStudioPage`, `getContext`, `fetchSceneSource`, `preloadSceneAssets`, `requestParentAction`) to mount their own live client-WebGPU `StudioEngine` viewport using the active `?resource=...` query parameter.
 
 ### 4. Rust CLI Usage
 

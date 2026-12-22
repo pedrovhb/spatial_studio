@@ -260,6 +260,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "console_error_panic_hook"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
+dependencies = [
+ "cfg-if",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "constant_time_eq"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1070,6 +1080,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-wasm-bindgen"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
+dependencies = [
+ "js-sys",
+ "serde",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1254,6 +1275,7 @@ dependencies = [
  "studio-geom",
  "studio-lang",
  "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
@@ -1271,11 +1293,13 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "serde",
  "studio-geom",
  "studio-ir",
  "studio-lang",
  "studio-render",
  "thiserror 2.0.21",
+ "web-time",
  "wgpu",
 ]
 
@@ -1306,6 +1330,29 @@ dependencies = [
  "studio-geom",
  "studio-ir",
  "thiserror 2.0.21",
+ "web-sys",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
+name = "studio-wasm"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "glam",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "studio-export",
+ "studio-geom",
+ "studio-ir",
+ "studio-lang",
+ "studio-pathtrace",
+ "studio-render",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
 ]
 
@@ -1511,6 +1558,16 @@ name = "web-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

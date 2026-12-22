@@ -29,7 +29,7 @@ pub struct Texture2d {
     pub is_linear: bool, // true for normal/roughness/height maps (skip sRGB->linear decode)
 }
 
-/// Load an external PNG/JPEG image into a `Texture2d`, with optional normalized UV crop `[u0, v0, u1, v1]`
+/// Load an external PNG/JPEG image from disk into a `Texture2d`, with optional normalized UV crop `[u0, v0, u1, v1]`
 /// (where `(0,0)` is top-left and `(1,1)` is bottom-right), `is_linear` flag, and optional max dimension resize.
 pub fn load_image_texture(
     name: String,
@@ -38,9 +38,44 @@ pub fn load_image_texture(
     is_linear: bool,
     max_size: Option<u32>,
 ) -> Result<Texture2d, Canvas2dError> {
-    let dyn_img = image::open(path).map_err(|e| {
-        Canvas2dError::Invalid(format!("failed to load image '{}': {e}", path.display()))
-    })?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (name, crop, is_linear, max_size);
+        return Err(Canvas2dError::Invalid(format!(
+            "filesystem image loading is unavailable on wasm32 for '{}' (preload asset bytes instead)",
+            path.display()
+        )));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dyn_img = image::open(path).map_err(|e| {
+            Canvas2dError::Invalid(format!("failed to load image '{}': {e}", path.display()))
+        })?;
+        Ok(process_loaded_image(name, dyn_img, crop, is_linear, max_size))
+    }
+}
+
+/// Decode an in-memory PNG/JPEG image buffer into a `Texture2d` with the exact same crop/resize
+/// semantics as `load_image_texture`. Works identically on native and `wasm32`.
+pub fn load_image_texture_from_bytes(
+    name: String,
+    bytes: &[u8],
+    crop: Option<[f32; 4]>,
+    is_linear: bool,
+    max_size: Option<u32>,
+) -> Result<Texture2d, Canvas2dError> {
+    let dyn_img = image::load_from_memory(bytes)
+        .map_err(|e| Canvas2dError::Invalid(format!("failed to decode image '{name}': {e}")))?;
+    Ok(process_loaded_image(name, dyn_img, crop, is_linear, max_size))
+}
+
+fn process_loaded_image(
+    name: String,
+    dyn_img: image::DynamicImage,
+    crop: Option<[f32; 4]>,
+    is_linear: bool,
+    max_size: Option<u32>,
+) -> Texture2d {
     let mut rgba_img = dyn_img.to_rgba8();
     if let Some([u0, v0, u1, v1]) = crop {
         let (iw, ih) = rgba_img.dimensions();
@@ -70,14 +105,14 @@ pub fn load_image_texture(
         height = nh;
     }
     let size = width.max(height);
-    Ok(Texture2d {
+    Texture2d {
         name,
         width,
         height,
         size,
         rgba: rgba_img.into_raw(),
         is_linear,
-    })
+    }
 }
 
 fn parse_color_rgba(s: &str) -> Result<Color, Canvas2dError> {

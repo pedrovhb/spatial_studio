@@ -1,18 +1,15 @@
-"""Recursive multi-directory resource auto-discovery, custom-page resolution, and thumbnail caching."""
+"""Recursive multi-directory resource auto-discovery, companion asset resolution, and custom-page lookup.
+
+Zero-GPU, pure standard-library implementation used by the client-WebGPU Spatial Studio server.
+"""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-import hashlib
-import io
 import os
 from pathlib import Path
 import re
-import threading
 from typing import Any, Sequence
-
-from spatial_studio.tools import StudioSession
 
 SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -41,17 +38,11 @@ _ANIM_RE = re.compile(r"\b(?:timeline|joint)\b")
 _PAGE_DIRECTIVE_RE = re.compile(
     r"^\s*(?:#|//)\s*page\s*:\s*([^\s#;]+)", re.IGNORECASE
 )
-_IMAGE_REF_RE = re.compile(
-    r'(?m)^\s*image\s+[A-Za-z_][A-Za-z0-9_]*\s+"([^"]+)"'
-)
-
-EMPTY_PROJECT_JSON = (
-    '{"sources":{},"order":[],"screen":"","inspection":"","start_lines":{}}'
-)
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{3,8}\b")
 
 
 class PathTraversalError(ValueError):
-    """Raised when a requested resource or page ID attempts to escape configured roots."""
+    """Raised when a requested resource, asset, or page path attempts to escape configured roots."""
 
 
 @dataclass(frozen=True)
@@ -91,10 +82,10 @@ def discover_examples_dirs(
         cwd_examples = Path.cwd() / "examples"
         if cwd_examples.is_dir():
             candidates.append(cwd_examples)
-        # Auto-discover immediate examples_* sibling directories
+        # Auto-discover immediate examples* sibling directories (e.g. examples_*, examples-*)
         for parent in (repo_root, Path.cwd()):
             if parent.is_dir():
-                for sib in sorted(parent.glob("examples_*")):
+                for sib in sorted(parent.glob("examples*")):
                     if sib.is_dir() and not sib.name.startswith("."):
                         candidates.append(sib)
         if not candidates:
@@ -119,7 +110,6 @@ def discover_examples_dirs(
     for rp in unique_paths:
         base_label = rp.name or "examples"
         if base_label in labels_used:
-            # Disambiguate using parent directory name if helpful
             parent_tag = rp.parent.name
             cand_label = (
                 f"{parent_tag}_{base_label}"
@@ -149,7 +139,15 @@ def _human_title(stem: str) -> str:
     words = [w for w in re.split(r"[_\-\s]+", cleaned) if w]
     if not words:
         return stem
-    acronyms = {"ab": "A/B", "pbr": "PBR", "sdf": "SDF", "ao": "AO", "uv": "UV", "3d": "3D", "4d": "4D"}
+    acronyms = {
+        "ab": "A/B",
+        "pbr": "PBR",
+        "sdf": "SDF",
+        "ao": "AO",
+        "uv": "UV",
+        "3d": "3D",
+        "4d": "4D",
+    }
     out = [acronyms.get(w.lower(), w.capitalize()) for w in words]
     return " ".join(out)
 
@@ -175,13 +173,9 @@ def _categorize(stem: str, folder: str, kind: str) -> str:
     return "Other"
 
 
-_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{3,8}\b")
-
-
 def _strip_comments(text: str) -> str:
     out_lines: list[str] = []
     for line in text.splitlines():
-        # Strip // and # comments outside double quotes (preserving #RRGGBB hex colors)
         in_str = False
         cut = len(line)
         i = 0
@@ -201,7 +195,9 @@ def _strip_comments(text: str) -> str:
     return "\n".join(out_lines)
 
 
-def _extract_scene_metadata(text: str) -> tuple[str, list[str], str, list[str], bool, str | None]:
+def _extract_scene_metadata(
+    text: str,
+) -> tuple[str, list[str], str, list[str], bool, str | None]:
     """Parse description, screens, default_screen, cameras, has_animation, and page directive."""
     lines = text.splitlines()
     description = ""
@@ -259,21 +255,6 @@ def parse_studio_screens(code: str) -> list[str]:
             seen.add(name)
             screens.append(name)
     return screens
-
-
-def choose_asset_base_dir(scene_path: Path, code: str, root_path: Path | None = None) -> Path:
-    """Choose the best base directory for resolving relative `image` asset references in `.studio`."""
-    parent = scene_path.parent
-    refs = _IMAGE_REF_RE.findall(code)
-    if not refs:
-        return parent
-    if all((parent / r).exists() for r in refs):
-        return parent
-    for cand_base in (root_path, root_path.parent if root_path else None):
-        if cand_base is not None and cand_base.is_dir():
-            if all((cand_base / r).exists() for r in refs):
-                return cand_base
-    return parent
 
 
 def _validate_rel_parts(raw_id: str) -> list[str]:
@@ -367,6 +348,48 @@ class ResourceCatalog:
                 }
         return None
 
+    def _build_scene_entry(self, root: RootDir, resolved: Path) -> tuple[dict[str, Any], str]:
+        root_res = root.path.resolve()
+        rel = resolved.relative_to(root_res)
+        rel_posix = rel.as_posix()
+        folder = rel.parent.as_posix() if rel.parent != Path(".") else ""
+        res_id = self._make_id(root, rel_posix)
+        stem = resolved.stem
+        cat = _categorize(stem, folder, "scene")
+        st = resolved.stat()
+        text = resolved.read_text(encoding="utf-8", errors="replace")
+        lines_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+        (
+            description,
+            screens,
+            default_screen,
+            cameras,
+            has_animation,
+            page_directive,
+        ) = _extract_scene_metadata(text)
+        custom_page = self._discover_custom_page(root, resolved, folder, page_directive)
+        meta = {
+            "id": res_id,
+            "name": resolved.name,
+            "stem": stem,
+            "title": _human_title(stem),
+            "folder": folder,
+            "root_label": root.label,
+            "path": rel_posix,
+            "kind": "scene",
+            "category": cat,
+            "description": description,
+            "bytes": int(st.st_size),
+            "lines": lines_count,
+            "mtime": float(st.st_mtime),
+            "screens": screens,
+            "default_screen": default_screen,
+            "cameras": cameras,
+            "has_animation": has_animation,
+            "custom_page": custom_page,
+        }
+        return meta, text
+
     def scan(
         self,
         *,
@@ -407,42 +430,27 @@ class ResourceCatalog:
                     except OSError:
                         continue
 
+                    if rkind == "scene":
+                        try:
+                            entry, _ = self._build_scene_entry(root, resolved)
+                            all_items.append(entry)
+                        except OSError:
+                            continue
+                        continue
+
                     rel = resolved.relative_to(root_res)
                     rel_posix = rel.as_posix()
                     folder = rel.parent.as_posix() if rel.parent != Path(".") else ""
                     res_id = self._make_id(root, rel_posix)
                     stem = fpath.stem
                     cat = _categorize(stem, folder, rkind)
-
-                    description = ""
-                    screens: list[str] = []
-                    default_screen = ""
-                    cameras: list[str] = []
-                    has_animation = False
                     lines_count = 0
-                    custom_page: dict[str, str] | None = None
-
-                    if rkind == "scene":
+                    if ext == ".usda":
                         try:
                             text = resolved.read_text(encoding="utf-8", errors="replace")
-                            lines_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
-                            (
-                                description,
-                                screens,
-                                default_screen,
-                                cameras,
-                                has_animation,
-                                page_directive,
-                            ) = _extract_scene_metadata(text)
-                            custom_page = self._discover_custom_page(
-                                root, resolved, folder, page_directive
+                            lines_count = text.count("\n") + (
+                                1 if text and not text.endswith("\n") else 0
                             )
-                        except OSError:
-                            pass
-                    elif ext == ".usda":
-                        try:
-                            text = resolved.read_text(encoding="utf-8", errors="replace")
-                            lines_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
                         except OSError:
                             pass
 
@@ -454,17 +462,18 @@ class ResourceCatalog:
                             "title": _human_title(stem),
                             "folder": folder,
                             "root_label": root.label,
+                            "path": rel_posix,
                             "kind": rkind,
                             "category": cat,
-                            "description": description,
+                            "description": "",
                             "bytes": int(st.st_size),
                             "lines": lines_count,
                             "mtime": float(st.st_mtime),
-                            "screens": screens,
-                            "default_screen": default_screen,
-                            "cameras": cameras,
-                            "has_animation": has_animation,
-                            "custom_page": custom_page,
+                            "screens": [],
+                            "default_screen": "",
+                            "cameras": [],
+                            "has_animation": False,
+                            "custom_page": None,
                         }
                     )
 
@@ -511,7 +520,7 @@ class ResourceCatalog:
                 )
             ]
 
-        # Sort scenes before assets, then by category order and ID
+        # Sort scenes before meshes before images, then by category order and ID
         kind_rank = {"scene": 0, "mesh": 1, "image": 2}
         filtered.sort(
             key=lambda r: (
@@ -521,9 +530,18 @@ class ResourceCatalog:
             )
         )
 
+        counts = {
+            "total": len(filtered),
+            "all": len(all_items),
+            "scenes": sum(1 for r in filtered if r["kind"] == "scene"),
+            "images": sum(1 for r in filtered if r["kind"] == "image"),
+            "meshes": sum(1 for r in filtered if r["kind"] == "mesh"),
+        }
+
         return {
             "roots": [{"label": r.label, "path": str(r.path)} for r in self.roots],
             "categories": categories,
+            "counts": counts,
             "total": len(filtered),
             "resources": filtered,
         }
@@ -542,12 +560,10 @@ class ResourceCatalog:
                 root = self._root_by_label[label]
                 candidates.append((root, root.path.joinpath(*parts[1:])))
             else:
-                # Also allow unprefixed lookup across roots for backward compatibility
                 for root in self.roots:
                     candidates.append((root, root.path.joinpath(*parts)))
         else:
             root = self.roots[0]
-            # Support optional <root_label>/ prefix if supplied
             if len(parts) >= 2 and parts[0] == root.label:
                 candidates.append((root, root.path.joinpath(*parts[1:])))
             candidates.append((root, root.path.joinpath(*parts)))
@@ -566,7 +582,7 @@ class ResourceCatalog:
         raise FileNotFoundError(f"Resource '{resource_id}' not found")
 
     def resolve_scene(self, name_or_id: str) -> tuple[RootDir, Path, str]:
-        """Resolve a `.studio` scene by ID, relative path, or bare stem (backward compatible)."""
+        """Resolve a `.studio` scene by ID, relative path, or bare stem."""
         try:
             root, path = self.resolve_path(name_or_id)
             if path.suffix.lower() == ".studio":
@@ -585,125 +601,65 @@ class ResourceCatalog:
 
         raise FileNotFoundError(f"Scene '{name_or_id}' not found")
 
-    def get_resource_meta(self, resource_id: str) -> dict[str, Any] | None:
-        """Return the catalog metadata entry for a given resource ID if present."""
-        data = self.scan()
-        for item in data["resources"]:
-            if item["id"] == resource_id:
-                return item
-        return None
+    def resolve_scene_source(self, name_or_id: str) -> dict[str, Any]:
+        """Return scene metadata plus UTF-8 `.studio` source text for `name_or_id`."""
+        root, path, _ = self.resolve_scene(name_or_id)
+        meta, source = self._build_scene_entry(root, path)
+        meta["source"] = source
+        return meta
 
+    def resolve_scene_asset(self, resource_id: str, rel_path: str) -> tuple[RootDir, Path]:
+        """Resolve an asset referenced inside a `.studio` scene with strict root containment.
 
-class ThumbnailEngine:
-    """Isolated, disk-cached 360x240 thumbnail generator for `.studio` scenes and image assets."""
+        Search order:
+        1. `(scene_file.parent / rel_path)`
+        2. `(root_dir / rel_path)`
 
-    def __init__(
-        self,
-        *,
-        cache_dir: str | Path = "/tmp/spatial_studio_thumbs",
-        width: int = 360,
-        height: int = 240,
-        bake_ao_rays: int = 4,
-    ) -> None:
-        self.cache_dir = Path(cache_dir)
-        self.width = width
-        self.height = height
-        self.bake_ao_rays = bake_ao_rays
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-thumb")
-        self._session: StudioSession | None = None
-        self._lock = threading.Lock()
-        self._closed = False
+        Rejects `..` traversal, absolute paths, and symlinks escaping `root_dir` with `PathTraversalError`.
+        """
+        root, scene_path, _ = self.resolve_scene(resource_id)
+        cleaned = rel_path.strip()
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        parts = _validate_rel_parts(cleaned)
 
-    def _cache_file(self, path: Path) -> Path:
-        st = path.stat()
-        key = hashlib.sha256(
-            f"{path.resolve()}|{st.st_mtime_ns}|{st.st_size}|{self.width}x{self.height}".encode("utf-8")
-        ).hexdigest()
-        return self.cache_dir / f"{key}.png"
-
-    def _render_image_thumb(self, path: Path) -> bytes:
-        try:
-            from PIL import Image
-
-            with Image.open(path) as im:
-                im = im.convert("RGBA")
-                im.thumbnail((self.width, self.height), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                im.save(buf, format="PNG", optimize=True)
-                return buf.getvalue()
-        except Exception:
-            return path.read_bytes()
-
-    def _ensure_session_on_worker(self) -> StudioSession:
-        if self._session is None:
-            self._session = StudioSession(
-                width=self.width,
-                height=self.height,
-                bake_ao_rays=self.bake_ao_rays,
-            )
-        return self._session
-
-    def _render_scene_thumb_on_worker(self, path: Path, root_path: Path | None) -> bytes:
-        sess = self._ensure_session_on_worker()
-        eng = sess.engine
-        code = path.read_text(encoding="utf-8")
-        base_dir = choose_asset_base_dir(path, code, root_path=root_path)
-        eng.load_snapshot_json(EMPTY_PROJECT_JSON)
-        eng.set_base_dir(str(base_dir))
-        eng.build(code)
-        eng.set_view(
-            mode="lit",
-            pass_name="final",
-            cuts=[1.0e6, 1.0e6, 1.0e6],
-            cuts_min=[-1.0e6, -1.0e6, -1.0e6],
-            time=0.0,
-        )
-        raw_png, _ = eng.render_png()
-        return bytes(raw_png)
-
-    def get_thumbnail_bytes(self, path: Path, *, root_path: Path | None = None) -> tuple[bytes, bool]:
-        """Return `(png_bytes, cache_hit)` for a `.studio` scene or image asset."""
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_path = self._cache_file(path)
-        if cache_path.is_file():
+        root_res = root.path.resolve()
+        candidates = [
+            scene_path.parent.joinpath(*parts),
+            root_res.joinpath(*parts),
+        ]
+        for cand in candidates:
             try:
-                data = cache_path.read_bytes()
-                if data[:8] == b"\x89PNG\r\n\x1a\n":
-                    return data, True
+                cand_res = cand.resolve()
+            except Exception as exc:
+                raise PathTraversalError(f"Unresolvable asset path '{rel_path}'") from exc
+            if not cand_res.is_relative_to(root_res):
+                raise PathTraversalError(
+                    f"Asset path '{rel_path}' escapes configured root '{root.label}'"
+                )
+            if cand_res.is_file():
+                return root, cand_res
+
+        raise FileNotFoundError(f"Asset '{rel_path}' not found for scene '{resource_id}'")
+
+    def resolve_initial_scene_id(self, initial_scene: str | Path | None) -> str | None:
+        """Map an optional CLI `--scene` path or resource ID to a catalog ID if present inside roots."""
+        if initial_scene is None or not str(initial_scene).strip():
+            return None
+        raw = str(initial_scene).strip()
+        raw_p = Path(raw)
+        if raw_p.is_file():
+            try:
+                resolved = raw_p.resolve()
+                for r in self.roots:
+                    r_res = r.path.resolve()
+                    if resolved.is_relative_to(r_res):
+                        rel = resolved.relative_to(r_res).as_posix()
+                        return self._make_id(r, rel)
             except OSError:
                 pass
-
-        ext = path.suffix.lower()
-        if ext in IMAGE_EXTS:
-            data = self._render_image_thumb(path)
-        elif ext in SCENE_EXTS:
-            if self._closed:
-                raise RuntimeError("ThumbnailEngine is closed")
-            data = self._executor.submit(
-                self._render_scene_thumb_on_worker, path, root_path
-            ).result()
-        else:
-            raise ValueError(f"Thumbnails are not supported for '{ext}'")
-
-        # Atomic cache write
-        tmp_path = cache_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            tmp_path.write_bytes(data)
-            os.replace(tmp_path, cache_path)
-        except OSError:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return data, False
-
-    def close(self) -> None:
-        self._closed = True
-        try:
-            def _drop() -> None:
-                self._session = None
-
-            self._executor.submit(_drop).result(timeout=5)
-        except Exception:
-            pass
-        self._executor.shutdown(wait=True, cancel_futures=True)
+            _, _, res_id = self.resolve_scene(raw)
+            return res_id
+        except (PathTraversalError, FileNotFoundError):
+            return None

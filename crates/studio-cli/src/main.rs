@@ -644,6 +644,7 @@ fn main() -> Result<()> {
                     pass: pmode,
                     radiance_clamp: clamp,
                     denoise: !no_denoise,
+                    ..Default::default()
                 };
                 let (img, pt_ms) = pt.render_with_config(
                     &renderer.ctx,
@@ -821,6 +822,7 @@ fn main() -> Result<()> {
                 pass: pmode,
                 radiance_clamp: clamp,
                 denoise: !no_denoise,
+                ..Default::default()
             };
             let (img, pt_ms) = pt.render_with_config(
                 &renderer.ctx,

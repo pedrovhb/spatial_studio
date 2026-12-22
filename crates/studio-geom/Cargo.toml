@@ -3,11 +3,15 @@ name = "studio-geom"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
 [dependencies]
 blake3.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 studio-lang = { path = "../studio-lang" }
 thiserror.workspace = true

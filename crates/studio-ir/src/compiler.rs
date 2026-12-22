@@ -1,10 +1,15 @@
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
-use studio_canvas2d::{load_image_texture, render_texture_with_ctx, Texture2d};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use studio_canvas2d::load_image_texture;
+use studio_canvas2d::{load_image_texture_from_bytes, render_texture_with_ctx, Texture2d};
 use studio_geom::bvh::{Aabb, Bvh, BvhTri};
 use studio_geom::mesh::{bake_ao_and_curvature, Mesh, Vertex};
 use studio_geom::primitives::{
@@ -19,9 +24,10 @@ use studio_geom::subd::{build_subd_loft_cage, mirror_cage, subdivide_catmull_cla
 use studio_lang::wgsl::hex_to_linear_rgb;
 use studio_lang::{
     eval_expr, eval_expr_with_locals, parse_attach_words, parse_expr, parse_fn_stmt,
-    parse_let_binding, parse_mat_header, parse_place_words, parse_program_with_line_offset,
-    parse_project_call, parse_rig_stmt, parse_scene_header, parse_seat_words, parse_span_words,
-    parse_tuple_target, EvalContext, Expr, Project, Statement, Value,
+    parse_let_binding, parse_mat_header, parse_place_words, parse_program,
+    parse_program_with_line_offset, parse_project_call, parse_rig_stmt, parse_scene_header,
+    parse_seat_words, parse_span_words, parse_statements, parse_tuple_target, EvalContext, Expr,
+    Project, Statement, Value,
 };
 
 use crate::material::compile_material_with_inheritance;
@@ -37,28 +43,35 @@ use crate::{
     LightIr, MaterialIr, ResponseIr, Result, SkyIr, TimelineIr, TransformNode, VerifyConfig,
 };
 
-/// Optional compilation mode knobs (e.g., fast geometry-only compilation for `spatial-studio check`).
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+/// Optional compilation mode knobs (e.g., fast geometry-only compilation for `spatial-studio check`,
+/// or in-memory `preloaded_assets` for browser WASM execution without filesystem access).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileOptions {
     /// Skip CPU vertex-AO/curvature baking (keeps exact geometry, bounds, provenance, and content_hash).
     pub skip_ao_bake: bool,
     /// Skip decoding/rendering PBR-only 2D textures & HDRI envmaps while STILL decoding any textures
     /// referenced by geometry generators (`relief_mesh`, `cutout_mesh`).
     pub skip_pbr_textures: bool,
+    /// Optional map of asset path -> raw file bytes (PNG/JPEG/HDR) checked BEFORE `std::fs`.
+    /// Required on `wasm32` for scenes referencing external `image` or `envmap`/`hdri` files.
+    #[serde(default, skip)]
+    pub preloaded_assets: Arc<HashMap<String, Vec<u8>>>,
 }
 
 impl CompileOptions {
-    pub const fn full() -> Self {
+    pub fn full() -> Self {
         Self {
             skip_ao_bake: false,
             skip_pbr_textures: false,
+            preloaded_assets: Arc::default(),
         }
     }
 
-    pub const fn geometry_only() -> Self {
+    pub fn geometry_only() -> Self {
         Self {
             skip_ao_bake: true,
             skip_pbr_textures: true,
+            preloaded_assets: Arc::default(),
         }
     }
 }
@@ -126,6 +139,7 @@ impl SceneCompiler {
         if p.is_absolute() {
             return p.to_path_buf();
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref base) = self.base_dir {
             let cand = base.join(p);
             if cand.exists() {
@@ -135,16 +149,113 @@ impl SceneCompiler {
         p.to_path_buf()
     }
 
-    fn load_envmap_cached(&mut self, raw_path: &str) -> Result<Arc<EnvMapHdr>> {
-        let path = self.resolve_asset_path(raw_path);
-        let meta_sig = file_meta_sig(&path)?;
-        let key = format!("env:{}:{meta_sig}", path.display());
-        if let Some(hit) = self.envmap_cache.get(&key) {
-            return Ok(Arc::clone(hit));
+    fn load_image_asset(
+        &mut self,
+        name: &str,
+        raw_path: &str,
+        crop: Option<[f32; 4]>,
+        is_linear: bool,
+        max_size: Option<u32>,
+        preloaded: &HashMap<String, Vec<u8>>,
+        stats: &mut CompileStats,
+    ) -> Result<Arc<Texture2d>> {
+        if let Some(bytes) = lookup_preloaded_asset(preloaded, raw_path) {
+            let content_sig = blake3::hash(bytes).to_hex();
+            let key = blake3::hash(
+                format!("img_mem:{name}:{content_sig}:{crop:?}:{is_linear}:{max_size:?}").as_bytes(),
+            )
+            .to_hex()
+            .to_string();
+            if let Some(hit) = self.tex_cache.get(&key) {
+                stats.tex_cache_hits += 1;
+                return Ok(Arc::clone(hit));
+            }
+            stats.tex_cache_misses += 1;
+            let loaded = Arc::new(load_image_texture_from_bytes(
+                name.to_string(),
+                bytes,
+                crop,
+                is_linear,
+                max_size,
+            )?);
+            self.tex_cache.insert(key, Arc::clone(&loaded));
+            return Ok(loaded);
         }
-        let env = Arc::new(load_envmap_file(&path)?);
-        self.envmap_cache.insert(key, Arc::clone(&env));
-        Ok(env)
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (name, crop, is_linear, max_size, stats);
+            return Err(IrError::Compile(format!(
+                "missing preloaded image asset '{raw_path}' (preload asset bytes via set_asset before compiling on wasm32)"
+            )));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let resolved = self.resolve_asset_path(raw_path);
+            let sig = file_meta_sig(&resolved)?;
+            let key = blake3::hash(
+                format!(
+                    "img:{name}:{}:{sig}:{crop:?}:{is_linear}:{max_size:?}",
+                    resolved.display()
+                )
+                .as_bytes(),
+            )
+            .to_hex()
+            .to_string();
+            if let Some(hit) = self.tex_cache.get(&key) {
+                stats.tex_cache_hits += 1;
+                Ok(Arc::clone(hit))
+            } else {
+                stats.tex_cache_misses += 1;
+                let loaded = Arc::new(load_image_texture(
+                    name.to_string(),
+                    &resolved,
+                    crop,
+                    is_linear,
+                    max_size,
+                )?);
+                self.tex_cache.insert(key, Arc::clone(&loaded));
+                Ok(loaded)
+            }
+        }
+    }
+
+    fn load_envmap_cached(
+        &mut self,
+        raw_path: &str,
+        preloaded: &HashMap<String, Vec<u8>>,
+    ) -> Result<Arc<EnvMapHdr>> {
+        if let Some(bytes) = lookup_preloaded_asset(preloaded, raw_path) {
+            let content_sig = blake3::hash(bytes).to_hex();
+            let key = format!("env_mem:{raw_path}:{content_sig}");
+            if let Some(hit) = self.envmap_cache.get(&key) {
+                return Ok(Arc::clone(hit));
+            }
+            let env = Arc::new(load_envmap_from_bytes(raw_path, bytes)?);
+            self.envmap_cache.insert(key, Arc::clone(&env));
+            return Ok(env);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(IrError::Compile(format!(
+                "missing preloaded envmap asset '{raw_path}' (preload asset bytes via set_asset before compiling on wasm32)"
+            )));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self.resolve_asset_path(raw_path);
+            let meta_sig = file_meta_sig(&path)?;
+            let key = format!("env:{}:{meta_sig}", path.display());
+            if let Some(hit) = self.envmap_cache.get(&key) {
+                return Ok(Arc::clone(hit));
+            }
+            let env = Arc::new(load_envmap_file(&path)?);
+            self.envmap_cache.insert(key, Arc::clone(&env));
+            Ok(env)
+        }
     }
 
     pub fn compile(&mut self, project: &Project, screen: &str, time: f32) -> Result<CompiledWorld> {
@@ -287,32 +398,15 @@ impl SceneCompiler {
                         if is_external {
                             let (raw_path, crop, is_linear, max_size) =
                                 parse_image_tex_stmt(stmt, &base_env)?;
-                            let resolved = self.resolve_asset_path(&raw_path);
-                            let sig = file_meta_sig(&resolved)?;
-                            let key = blake3::hash(
-                                format!(
-                                    "img:{name}:{}:{sig}:{crop:?}:{is_linear}:{max_size:?}",
-                                    resolved.display()
-                                )
-                                .as_bytes(),
-                            )
-                            .to_hex()
-                            .to_string();
-                            if let Some(hit) = self.tex_cache.get(&key) {
-                                stats.tex_cache_hits += 1;
-                                Arc::clone(hit)
-                            } else {
-                                stats.tex_cache_misses += 1;
-                                let loaded = Arc::new(load_image_texture(
-                                    name.clone(),
-                                    &resolved,
-                                    crop,
-                                    is_linear,
-                                    max_size,
-                                )?);
-                                self.tex_cache.insert(key, Arc::clone(&loaded));
-                                loaded
-                            }
+                            self.load_image_asset(
+                                name,
+                                &raw_path,
+                                crop,
+                                is_linear,
+                                max_size,
+                                &options.preloaded_assets,
+                                &mut stats,
+                            )?
                         } else {
                             let src = &project.sources[name];
                             let key = blake3::hash(format!("{globals_hash}:{src}").as_bytes())
@@ -570,7 +664,7 @@ impl SceneCompiler {
         let envmap = if options.skip_pbr_textures {
             None
         } else if let Some(ref ep) = sky.envmap_path {
-            Some(self.load_envmap_cached(ep)?)
+            Some(self.load_envmap_cached(ep, &options.preloaded_assets)?)
         } else {
             None
         };
@@ -7804,6 +7898,244 @@ fn parse_image_tex_stmt(
     Ok((path, crop, is_linear, max_size))
 }
 
+fn normalize_asset_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s
+}
+
+fn lookup_preloaded_asset<'a>(
+    preloaded: &'a HashMap<String, Vec<u8>>,
+    raw_path: &str,
+) -> Option<&'a [u8]> {
+    if preloaded.is_empty() {
+        return None;
+    }
+    if let Some(bytes) = preloaded.get(raw_path) {
+        return Some(bytes.as_slice());
+    }
+    let norm = normalize_asset_key(raw_path);
+    if let Some(bytes) = preloaded.get(&norm) {
+        return Some(bytes.as_slice());
+    }
+    for (k, v) in preloaded {
+        if normalize_asset_key(k) == norm {
+            return Some(v.as_slice());
+        }
+    }
+    None
+}
+
+/// Walk the parsed `.studio` AST and collect all deduplicated, sorted literal asset paths
+/// referenced by `image(...)` / `image name "path"` / `tex name "path"`,
+/// `env(...)` / `sky ... envmap="..."` / `hdri="..."`, `relief_mesh(...)`, and `cutout_mesh(...)`.
+pub fn extract_asset_paths(src: &str) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let mut declared_tex_names: HashSet<String> = HashSet::new();
+    let stmts: Vec<Statement> = match parse_program(src) {
+        Ok(tops) => {
+            for t in &tops {
+                if t.stmt.op == "tex" || t.stmt.op == "image" {
+                    if let Some(name) = t.stmt.words.first() {
+                        declared_tex_names.insert(name.clone());
+                    }
+                }
+            }
+            tops.into_iter().map(|t| t.stmt).collect()
+        }
+        Err(_) => parse_statements(src).unwrap_or_default(),
+    };
+
+    fn extract_quoted_literal(tok: &str) -> Option<String> {
+        let t = tok.trim().trim_end_matches(',');
+        if t.len() >= 2
+            && ((t.starts_with('"') && t.ends_with('"'))
+                || (t.starts_with('\'') && t.ends_with('\'')))
+        {
+            let inner = &t[1..t.len() - 1];
+            if !inner.is_empty() {
+                return Some(inner.to_string());
+            }
+        }
+        None
+    }
+
+    fn extract_call_string_args(text: &str, fn_name: &str, out: &mut BTreeSet<String>) {
+        let needle = format!("{fn_name}(");
+        let bytes = text.as_bytes();
+        let mut start = 0usize;
+        while let Some(rel) = text[start..].find(&needle) {
+            let pos = start + rel;
+            // Ensure word boundary before fn_name
+            let boundary_ok = pos == 0
+                || !matches!(bytes[pos - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+            let arg_start = pos + needle.len();
+            if boundary_ok && arg_start < text.len() {
+                let rest = &text[arg_start..];
+                let trimmed = rest.trim_start();
+                if let Some(q) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
+                    if let Some(end_q) = trimmed[1..].find(q) {
+                        let path = &trimmed[1..1 + end_q];
+                        if !path.is_empty() {
+                            out.insert(path.to_string());
+                        }
+                    }
+                }
+            }
+            start = arg_start;
+        }
+    }
+
+    fn walk_stmt(
+        stmt: &Statement,
+        declared_tex_names: &HashSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        let (args, opts) = stmt.split_fields();
+
+        // Check call-form references inside op or any word: image("..."), env("..."), relief_mesh("..."), cutout_mesh("...")
+        for token in std::iter::once(stmt.op.as_str()).chain(stmt.words.iter().map(|w| w.as_str()))
+        {
+            for callee in ["image", "env", "relief_mesh", "cutout_mesh"] {
+                extract_call_string_args(token, callee, out);
+            }
+        }
+
+        match stmt.op.as_str() {
+            "image" => {
+                if args.len() >= 2 {
+                    let mut raw = args[1].trim();
+                    if let Some(inner) = raw
+                        .strip_prefix("image(")
+                        .and_then(|r| r.strip_suffix(')'))
+                    {
+                        raw = inner.trim();
+                    }
+                    let path = strip_quotes(raw);
+                    if !path.is_empty() {
+                        out.insert(path.to_string());
+                    }
+                } else if args.len() == 1 {
+                    if let Some(path) = extract_quoted_literal(args[0]) {
+                        out.insert(path);
+                    }
+                }
+            }
+            "tex" if stmt.block.is_none() => {
+                if args.len() >= 2 {
+                    let mut raw = args[1].trim();
+                    if let Some(inner) = raw
+                        .strip_prefix("image(")
+                        .and_then(|r| r.strip_suffix(')'))
+                    {
+                        raw = inner.trim();
+                    }
+                    let path = strip_quotes(raw);
+                    if !path.is_empty() {
+                        out.insert(path.to_string());
+                    }
+                }
+            }
+            "env" => {
+                if let Some(a0) = args.first() {
+                    let path = strip_quotes(a0);
+                    if !path.is_empty() {
+                        out.insert(path.to_string());
+                    }
+                }
+            }
+            "sky" => {
+                for (k, v) in &opts {
+                    if matches!(*k, "envmap" | "hdri" | "env") {
+                        let p = strip_quotes(v.trim_end_matches(','));
+                        if !p.is_empty() {
+                            out.insert(p.to_string());
+                        }
+                    }
+                }
+                if let Some(block) = &stmt.block {
+                    for s in &block.statements {
+                        let raw_op = s.op.trim_end_matches(':');
+                        let (k, val_str) = if let Some((k0, v0)) = split_inline_assign(raw_op) {
+                            (
+                                k0.trim_end_matches(':').to_string(),
+                                v0.trim_end_matches(',').to_string(),
+                            )
+                        } else if s.words.first().map(|w| w.as_str()) == Some("=")
+                            && s.words.len() >= 2
+                        {
+                            (
+                                raw_op.to_string(),
+                                s.words[1..].join(" ").trim_end_matches(',').to_string(),
+                            )
+                        } else if s.words.first().map(|w| w.as_str()) == Some(":")
+                            && s.words.len() >= 2
+                        {
+                            (
+                                raw_op.to_string(),
+                                s.words[1..].join(" ").trim_end_matches(',').to_string(),
+                            )
+                        } else if !s.words.is_empty() {
+                            (
+                                raw_op.to_string(),
+                                s.words.join(" ").trim_end_matches(',').to_string(),
+                            )
+                        } else {
+                            continue;
+                        };
+                        if matches!(k.as_str(), "envmap" | "hdri" | "env") {
+                            let p = strip_quotes(&val_str);
+                            if !p.is_empty() {
+                                out.insert(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            "relief_mesh" | "cutout_mesh" => {
+                // `relief_mesh M "path.png" ...` or `relief_mesh "path.png" ...`
+                for arg in &args {
+                    if let Some(lit) = extract_quoted_literal(arg) {
+                        if !declared_tex_names.contains(&lit) {
+                            out.insert(lit);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Also handle `let x = relief_mesh M "path.png" ...` / `let x = cutout_mesh M "path.png" ...`
+                if let Some(eq_idx) = stmt.words.iter().position(|w| w == "=") {
+                    if let Some(rhs_op) = stmt.words.get(eq_idx + 1) {
+                        if rhs_op == "relief_mesh" || rhs_op == "cutout_mesh" {
+                            for w in &stmt.words[eq_idx + 2..] {
+                                if let Some(lit) = extract_quoted_literal(w) {
+                                    if !declared_tex_names.contains(&lit) {
+                                        out.insert(lit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(block) = &stmt.block {
+            for child in &block.statements {
+                walk_stmt(child, declared_tex_names, out);
+            }
+        }
+    }
+
+    for stmt in &stmts {
+        walk_stmt(stmt, &declared_tex_names, &mut out);
+    }
+    out.into_iter().collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn file_meta_sig(path: &Path) -> Result<String> {
     let meta = std::fs::metadata(path).map_err(|e| {
         IrError::Compile(format!("asset file '{}' not found or unreadable: {e}", path.display()))
@@ -7817,6 +8149,7 @@ fn file_meta_sig(path: &Path) -> Result<String> {
     Ok(format!("{}:{}", meta.len(), mtime))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_envmap_file(path: &Path) -> Result<EnvMapHdr> {
     let ext = path
         .extension()
@@ -7832,22 +8165,52 @@ fn load_envmap_file(path: &Path) -> Result<EnvMapHdr> {
         let img = image::open(path)
             .map_err(|e| IrError::Compile(format!("failed loading envmap '{}': {e}", path.display())))?
             .to_rgb8();
-        let (w, h) = img.dimensions();
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        for px in img.pixels() {
-            for &ch in &px.0 {
-                let s = ch as f32 / 255.0;
-                let lin = if s <= 0.04045 {
-                    s / 12.92
-                } else {
-                    ((s + 0.055) / 1.055).powf(2.4)
-                };
-                rgb.push(lin);
-            }
-        }
-        (w, h, rgb)
+        rgb8_to_linear_env(&img)
     };
+    Ok(finalize_envmap_hdr(width, height, rgb))
+}
 
+fn load_envmap_from_bytes(name_hint: &str, bytes: &[u8]) -> Result<EnvMapHdr> {
+    let ext = Path::new(name_hint)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_hdr = ext == "hdr"
+        || ext == "pic"
+        || bytes.starts_with(b"#?RADIANCE")
+        || bytes.starts_with(b"#?RGBE");
+    let (width, height, rgb) = if is_hdr {
+        decode_radiance_hdr(bytes)?
+    } else {
+        let img = image::load_from_memory(bytes)
+            .map_err(|e| {
+                IrError::Compile(format!("failed decoding envmap '{name_hint}': {e}"))
+            })?
+            .to_rgb8();
+        rgb8_to_linear_env(&img)
+    };
+    Ok(finalize_envmap_hdr(width, height, rgb))
+}
+
+fn rgb8_to_linear_env(img: &image::RgbImage) -> (u32, u32, Vec<f32>) {
+    let (w, h) = img.dimensions();
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for px in img.pixels() {
+        for &ch in &px.0 {
+            let s = ch as f32 / 255.0;
+            let lin = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            rgb.push(lin);
+        }
+    }
+    (w, h, rgb)
+}
+
+fn finalize_envmap_hdr(width: u32, height: u32, rgb: Vec<f32>) -> EnvMapHdr {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&width.to_le_bytes());
     hasher.update(&height.to_le_bytes());
@@ -7856,12 +8219,12 @@ fn load_envmap_file(path: &Path) -> Result<EnvMapHdr> {
     }
     let content_hash = hasher.finalize().to_hex().to_string();
 
-    Ok(EnvMapHdr {
+    EnvMapHdr {
         width,
         height,
         rgb,
         content_hash,
-    })
+    }
 }
 
 fn decode_radiance_hdr(data: &[u8]) -> Result<(u32, u32, Vec<f32>)> {

@@ -212,6 +212,7 @@ scene main {
         pass: PassMode::Final,
         radiance_clamp: 8.0,
         denoise: false,
+        ..Default::default()
     };
 
     let (img_glass, _) = pt

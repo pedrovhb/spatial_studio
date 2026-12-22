@@ -3,15 +3,26 @@ name = "studio-pathtrace"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["parallel"]
+parallel = ["studio-geom/parallel", "studio-ir/parallel", "studio-render/parallel"]
+
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true
-studio-geom = { path = "../studio-geom" }
-studio-ir = { path = "../studio-ir" }
-studio-render = { path = "../studio-render" }
+serde.workspace = true
+studio-geom = { path = "../studio-geom", default-features = false }
+studio-ir = { path = "../studio-ir", default-features = false }
+studio-render = { path = "../studio-render", default-features = false }
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time = "1"
+wgpu = { version = "24.0", default-features = false, features = ["webgpu", "wgsl"] }
 
 [dev-dependencies]
 studio-lang = { path = "../studio-lang" }
