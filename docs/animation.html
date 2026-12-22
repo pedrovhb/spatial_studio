@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>What makes motion look smooth?</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1040px;padding:4vh 24px;background:#f5f4ee;color:#173337;font:16px/1.52 system-ui,sans-serif}
+header{font-size:12px;font-weight:750;letter-spacing:2px;color:#246959}
+h1{font:normal clamp(34px,5vw,55px)/1.08 Georgia,serif;letter-spacing:-.04em;margin:12px 0}
+p{max-width:74ch;margin:10px 0 20px}
+section{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+article{background:white;border-radius:14px;overflow:hidden;border:1px solid #cdd7d2}
+article div{padding:12px 14px}
+h2{margin:0;font-size:17px}
+small{display:block;font-size:14px;color:#405a5a}
+svg{display:block;width:100%}
+output,code{font:500 14px/1.6 monospace}
+output{color:#116756}
+.bar,label{display:flex;align-items:center;gap:12px}
+.bar{margin:20px 0}
+button,select{font:inherit;color:inherit;border-radius:8px;padding:9px 13px;min-height:44px;border:1px solid #91a9a3;background:white}
+button{background:#174e49;color:white;min-width:90px}
+button,select,input{cursor:pointer}
+input{accent-color:#146e66;min-width:0;flex:auto;height:32px}
+.settings{display:flex;gap:12px 24px;flex-wrap:wrap;border-block:1px solid #b4c5be;padding:16px 0}
+label{font-size:14px;font-weight:650;justify-content:space-between}
+@media(max-width:650px){
+body{padding:18px 12px;font-size:15px}
+section{grid-template-columns:1fr;gap:8px}
+article{display:grid;grid-template-columns:43% 1fr;align-items:center}
+article div{padding:8px}
+h2{font-size:15px}small,output{font-size:12px}
+label{width:100%}.bar{margin:10px 0}
+}
+</style>
+<header>SPATIAL STUDIO &nbsp; / &nbsp; ANIMATED HARBOR</header>
+<h1>What makes motion look smooth?</h1>
+<p>These three windmills all make one turn in six seconds. Follow the orange tip. The middle view draws fewer poses, and the last view estimates each pose from stored angles.</p>
+<section>
+<article><div><h2>Live formula</h2><small>Evaluate on every repaint.</small><output></output></div></article>
+<article><div><h2>Slow playback</h2><small>Hold until the next update.</small><output></output></div></article>
+<article><div><h2>Keyframes</h2><small>Interpolate on every repaint.</small><output></output></div></article>
+</section>
+<div class="bar"><button id="toggle"></button><input id="clock" aria-label="Time in seconds" type="range" min="0" max="6" step=".001"><output id="seconds"></output></div>
+<div class="settings">
+<label>Motion<select id="motion"><option>Constant speed</option><option>Varying speed</option></select></label>
+<label>Slow playback<select id="rate"><option value="2">2 updates/s</option><option value="5" selected>5 updates/s</option><option value="10">10 updates/s</option><option value="15">15 updates/s</option><option value="30">30 updates/s</option><option value="60">60 updates/s</option></select></label>
+<label>Key spacing<select id="spacing"><option value=".1">0.1 s</option><option value=".5">0.5 s</option><option value="1">1 s</option><option value="2" selected>2 s</option></select></label>
+</div>
+<p id="description"></p>
+<small>Based on <code>examples/b4_animated_harbor.studio</code>.
+The harbor GLB stores 61 rotations over six seconds, equivalent here to selecting constant speed and 0.1 s spacing.
+The middle view simulates a fixed update rate. Actual Studio updates can arrive unevenly.</small>
+<script>
+const el=id=>document.getElementById(id);
+const [clock,toggle,motion,rate,spacing]=['clock','toggle','motion','rate','spacing'].map(el);
+const rotors=[...document.querySelectorAll('article')].map(card=>{
+  card.insertAdjacentHTML('afterbegin',`<svg viewBox="0 0 280 245" aria-hidden="true">
+    <rect width="280" height="245" fill="#d6e9e6"/>
+    <circle cx="140" cy="106" r="94" fill="none" stroke="#a7c5be" stroke-dasharray="2 5"/>
+    <path d="M0 198H280V245H0" fill="#74adae"/>
+    <path d="M0 220h59m164 9h44M12 211h25m198-4h45" stroke="#e7f3ef" stroke-width="2"/>
+    <path d="M60 212h157l10 12H45" fill="#514635"/>
+    <path d="M111 85h58l13 127H98" fill="#fff8e3"/>
+    <path d="M144 85h25l13 127h-20" fill="#e3d7af"/>
+    <path d="M104 89l36-37 36 37M103 150h74v14h-74" fill="#bb5837"/>
+    <path d="M131 212v-27a9 9 0 0 1 18 0v27" fill="#183b40"/>
+    <g transform="translate(140,106)"><g class="rotor">
+    ${[0,90,180,270].map(a=>`<g transform="rotate(${a})"><path d="M0 0V-88" stroke="#193b40" stroke-width="4"/>
+    <path d="M2 -88h18l-6 62H2" fill="#fffef6" stroke="#193b40" stroke-width="2"/>
+    <path d="M2 -66h16M2 -45h14" stroke="#51787a" stroke-width="1.5"/></g>`).join('')}
+    <circle cy="-88" r="7" fill="#ff8038" stroke="#723518" stroke-width="2"/>
+    <circle r="9" fill="#183b40"/><circle r="4" fill="#edc885"/></g></g></svg>`);
+  return [card.querySelector('.rotor'),card.querySelector('output')];
+});
+let t=0.65,playing=!matchMedia('(prefers-reduced-motion: reduce)').matches,prev;
+const angle=s=>60*s+(motion.selectedIndex?20*Math.sin(Math.PI*s):0);
+function draw(){
+  const step=Number(spacing.value),a=Math.floor(t/step)*step, f=(t-a)/step;
+  const held=Math.floor(t*Number(rate.value))/Number(rate.value);
+  const values=[angle(t),angle(held),angle(a)*(1-f)+angle(a+step)*f];
+  rotors.forEach(([rotor,out],i)=>{
+    rotor.setAttribute('transform',`rotate(${-values[i]})`);
+    out.textContent=values[i].toFixed(1)+'°';
+  });
+  clock.value=t; el('seconds').textContent=t.toFixed(2)+' s';
+  toggle.textContent=playing?'Pause':'Play';
+}
+function explain(){
+  el('description').textContent=motion.selectedIndex?
+    'The orange tip now speeds up and slows down. Try 2 s spacing. Each sample catches the tip at exactly the same angle as the constant-speed formula, so the last windmill misses the variation. Switch to 0.1 s to recover it.':
+    'The formula is angle = 60° × seconds. Even with keys two seconds apart, the last windmill matches the first. Pause and drag the time slider to see where the middle one falls behind. Then try varying speed.';
+  draw();
+}
+function frame(now){
+  if(playing && prev!==undefined){t=(t+(now-prev)/1000)%6;draw()}
+  prev=now;
+  if(playing)requestAnimationFrame(frame);
+}
+toggle.onclick=()=>{playing=!playing;prev=undefined;draw();if(playing)requestAnimationFrame(frame)};
+clock.oninput=()=>{playing=false;t=Number(clock.value);draw()};
+motion.onchange=rate.onchange=spacing.onchange=explain;
+explain();if(playing)requestAnimationFrame(frame);
+</script>
+</html>

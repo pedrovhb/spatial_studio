@@ -43,7 +43,7 @@ studio-ir         Content-addressed blake3 incremental DAG + texture/HDRI/scatte
    │                       `Xform`, `.timeSamples`, `UsdLux`), standalone offline HTML viewer
    ├──▶ studio-wasm        wasm-bindgen + WebGPU browser engine (`StudioEngine`, `extract_assets`)
    │                       bundled into `python/spatial_studio/web/wasm/` for direct-to-canvas
-   │                       60 FPS client-side WebGPU raster PBR, progressive compute path tracing,
+   │                       client-side WebGPU raster PBR, progressive compute path tracing,
    │                       BVH picking, Verifier 2.0, and in-browser `.glb` / `.usda` export
    ├──▶ studio-cli         `spatial-studio` CLI (`check`, `render --pass --verify`, `sheet`,
    │                       `pathtrace`, `turntable`, `play`, `export`, `query`, `bench`)
@@ -95,7 +95,7 @@ spatial-studio serve --port 8765 --examples-dir examples --examples-dir /path/to
 Open Studio on localhost or over HTTPS in a browser with WebGPU and `GPUCanvasContext.getConfiguration()`.
 When connecting from a phone, use HTTPS because a plain HTTP address on the local network does not provide a secure context.
 
-- **Single-Engine Client-Side WebGPU (`studio-wasm`):** Compiles `.studio` scenes, preloads companion textures/HDRIs via `extract_assets()`, renders direct-to-canvas 60 FPS WebGPU PBR / stylized / AOV passes (`lit`, `clay`, `wire`, `albedo`, `normal`, `rough`, `ao`, `curv`, `depth`, `direct`, `shadow`, `indirect`), and runs progressive client GPU compute **Path Tracing** (automatically dropping to fast raster while orbiting and resuming path-trace accumulation on release).
+- **Single-Engine Client-Side WebGPU (`studio-wasm`):** Compiles `.studio` scenes, preloads companion textures/HDRIs via `extract_assets()`, renders direct-to-canvas WebGPU PBR / stylized / AOV passes (`lit`, `clay`, `wire`, `albedo`, `normal`, `rough`, `ao`, `curv`, `depth`, `direct`, `shadow`, `indirect`), and runs progressive client GPU compute **Path Tracing** (automatically dropping to fast raster while orbiting and resuming path-trace accumulation on release).
 - **Auto-Discovered 3D Resource Browser & Visual Gallery (`G`):** Recursively discovers `.studio` scenes (including nested folders like `examples/airship_bridge/`), companion images, and 3D meshes across one or more roots with live refresh, client-captured scene previews, category filtering, keyboard stepping (`[`/`]` or `J`/`K`), and an image lightbox.
 - **Live `.studio` IDE, 4D Timeline & Direct Browser Export:** Edit `.studio` code with `Ctrl/Cmd+Enter` live client recompilation, switch v2/v2.1 screens & named cameras, toggle Bloom & background modes, slice interiors with bidirectional `±X/±Y/±Z` section cuts, scrub/play 4D `timeline` animations, click **Verifier 2.0** findings to focus the camera directly onto problem coordinates, and export `.glb`, `.usda`, `.png`, or `.studio` directly from the browser.
 - **Mobile controls** — Drag with one finger to orbit, move two fingers together to pan, and pinch to zoom around the point between them.
@@ -187,5 +187,6 @@ session = StudioSession(image_gen=ImageGenConfig(enabled=True))
 ## Documentation
 - [Language reference](docs/LANGUAGE.md) — Write `.studio` scenes with procedural materials, geometry, ports, joints, lighting, cameras and verification rules.
 - [Tools and rendering](docs/TOOLS.md) — Run the CLI, inspect scenes from Python, interpret verification results and render passes, and export animated glTF or OpenUSD scenes.
+- [Web rendering, animation and interchange](docs/ANIMATION.md) — Explore playback timing with an interactive windmill, compare measured scene update rates and check which motion survives export.
 - **[docs/IMAGE_WORKFLOW.md](docs/IMAGE_WORKFLOW.md)** — Strictly opt-in image generation, Blockout→Paintover, Concept-First, and 3D `cutout_mesh` look-dev guide.
 - **[docs/IMAGE_GEN_SPIKE.md](docs/IMAGE_GEN_SPIKE.md)** — Quantitative empirical benchmarks across 18 image-generation and `/v1/images/edits` probes.

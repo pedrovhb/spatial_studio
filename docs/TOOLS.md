@@ -74,7 +74,10 @@ Both raster and path-traced renders support these outputs.
 
 ## Animated glTF and OpenUSD export
 
-Both `.glb` and `.usda` exports are **byte-for-byte deterministic** and preserve the full `.studio` v2.1 scene graph:
+Both `.glb` and `.usda` export geometry evaluated at `--time` and include sampled joint rotations.
+Derived joint angles can freeze, lights can lose their moving parent, and general time-dependent placements and procedural materials can lose motion.
+See the [animation report](ANIMATION.md#what-survived-export) for examples and file checks.
+
 - **glTF 2.0 (`.glb`):**
   - Preserves the real `TransformNode` parent-child hierarchy via glTF `nodes[].children` and local transforms (with `extras.instance_path` on mesh nodes).
   - Samples animated/articulated `joint` nodes deterministically across the timeline and emits valid glTF 2.0 `animations` (`channels` + `samplers` targeting node `rotation` with quaternion hemisphere continuity).
