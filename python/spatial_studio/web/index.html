@@ -162,6 +162,7 @@
         </label>
 
         <button id="bloomBtn" class="btn btn-xs active" title="Toggle post-process bloom">Bloom</button>
+        <button id="aoToggleBtn" class="btn btn-xs" title="Toggle baked CPU vertex AO (OFF = fast 0-ray browser load, ON = 8-ray baked AO)">AO</button>
 
         <div id="ptControls" class="pt-controls hidden">
           <label class="v2-ctrl" title="Target samples per pixel">
@@ -197,8 +198,8 @@
           <button id="resetCamBtn" class="btn btn-xs" title="Reset camera to scene default (R)">Reset</button>
         </div>
 
-        <button id="verifyBadgeBtn" class="verify-badge verify-idle" title="Click to run Verifier 2.0 spatial diagnostics">
-          Verify
+        <button id="verifyBadgeBtn" class="verify-badge verify-idle" title="Click to run Verifier 2.0 spatial diagnostics on demand">
+          Run Verify
         </button>
       </div>
 
@@ -232,6 +233,7 @@
         </div>
 
         <div id="loadingOverlay" class="loading-overlay hidden">
+          <span class="loading-spinner" aria-hidden="true"></span>
           <span id="loadingText">Compiling…</span>
         </div>
       </div>

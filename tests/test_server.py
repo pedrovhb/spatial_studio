@@ -358,6 +358,24 @@ def test_mobile_responsive_ui_touch_and_dom_integrity() -> None:
         assert "export_glb" in app_js and "export_usda" in app_js
         assert "pointerdown" in app_js and "pointermove" in app_js
 
+        # Responsiveness architecture: coalesced RAF, GPU backpressure, adaptive scale, yieldPaint, AO toggle
+        assert "wait_gpu_done" in app_js and "gpuBusy" in app_js
+        assert "yieldPaint" in app_js and "interactiveScale" in app_js
+        assert "set_ao_rays" in app_js and 'id="aoToggleBtn"' in html
+        assert "loading-spinner" in html and "studio-spin" in css
+        assert "setTimeout(() => {" not in app_js or "runVerifier({ focusInspector: false })" not in app_js
+
+        # Embedded custom-page SDK mirrors coalesced RAF, GPU fence, adaptive scale, and yieldPaint
+        sdk_js = client.get("/static/studio_page_sdk.js").text
+        assert "wait_gpu_done" in sdk_js and "gpuBusy" in sdk_js
+        assert "yieldPaint" in sdk_js and "interactiveScale" in sdk_js
+
+        # WASM bindings expose real GPU completion fence and runtime AO control
+        wasm_js = client.get("/static/wasm/studio_wasm.js").text
+        assert "wait_gpu_done(" in wasm_js
+        assert "set_ao_rays(" in wasm_js
+        assert "ao_rays(" in wasm_js
+
         # Strict DOM ID audit: every $("...") in app.js must exist in index.html
         html_ids = set(re.findall(r'\bid="([^"]+)"', html))
         js_ids = set(re.findall(r'\$\("([^"]+)"\)', app_js))

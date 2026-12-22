@@ -986,14 +986,34 @@ select:focus, input:focus, textarea:focus {
   position: absolute;
   top: 10px;
   right: 10px;
-  background: rgba(99, 102, 241, 0.92);
+  background: rgba(99, 102, 241, 0.94);
   color: #fff;
-  padding: 5px 10px;
-  border-radius: 6px;
+  padding: 6px 11px;
+  border-radius: 7px;
   font-size: 11px;
   font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   pointer-events: none;
   z-index: 6;
+}
+
+.loading-spinner {
+  width: 11px;
+  height: 11px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: studio-spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes studio-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* ---- 4D Timeline Bar ---- */

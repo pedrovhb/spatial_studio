@@ -134,6 +134,16 @@ impl SceneCompiler {
         }
     }
 
+    /// Update the baked vertex-AO ray count and clear cached meshes when changed so
+    /// subsequent compiles reflect the new AO quality while preserving AST/texture caches.
+    pub fn set_bake_ao_rays(&mut self, rays: usize) {
+        if self.bake_ao_rays != rays {
+            self.bake_ao_rays = rays;
+            self.mesh_cache.clear();
+            self.mesh_cache_noao.clear();
+        }
+    }
+
     pub fn resolve_asset_path(&self, raw: &str) -> PathBuf {
         let p = Path::new(raw);
         if p.is_absolute() {
@@ -707,6 +717,8 @@ impl SceneCompiler {
         if let Some(ref em) = envmap {
             ir_hasher.update(em.content_hash.as_bytes());
         }
+        let effective_ao_rays = if self.skip_ao_bake_active { 0usize } else { self.bake_ao_rays };
+        ir_hasher.update(&(effective_ao_rays as u64).to_le_bytes());
         let ir_hash = ir_hasher.finalize().to_hex().to_string();
 
         Ok(CompiledWorld {

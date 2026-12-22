@@ -3,13 +3,17 @@
  *
  * Wraps `/static/wasm/studio_wasm.js` (`StudioEngine`, `extract_assets`), preloads `.studio`
  * source + relative companion assets from the zero-GPU Spatial Studio server, wires responsive
- * physical-pixel ResizeObserver + mouse/touch orbit/pan/pinch-zoom/tap-pick controls, and exposes
- * a clean imperative handle for custom look-dev sheets and interactive showcases.
+ * physical-pixel ResizeObserver + mouse/touch orbit/pan/pinch-zoom/tap-pick controls with
+ * coalesced requestAnimationFrame scheduling, GPU in-flight backpressure (`wait_gpu_done`),
+ * adaptive interactive resolution scaling, and non-blocking `yieldPaint()` scene compilation.
  */
 
 import init, { StudioEngine, extract_assets } from "/static/wasm/studio_wasm.js";
 
 let _wasmReadyPromise = null;
+
+export const yieldPaint = () =>
+  new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
 
 export function ensureWasmInit() {
   if (!_wasmReadyPromise) {
@@ -88,6 +92,23 @@ function _triggerDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function _waitGpuDoneSafe(engine, timeoutMs = 2000) {
+  if (!engine || typeof engine.wait_gpu_done !== "function") {
+    return Promise.resolve();
+  }
+  let timer = 0;
+  return Promise.race([
+    Promise.resolve()
+      .then(() => engine.wait_gpu_done())
+      .catch(() => undefined),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
  * Initialize a client-WebGPU Spatial Studio interactive page bound to `canvas`.
  *
@@ -99,7 +120,7 @@ function _triggerDownload(blob, filename) {
  * @param {string} [options.pass] - initial pass (`lit`, `clay`, `albedo`, `normal`, etc.)
  * @param {string} [options.bgMode] - initial background mode (`scene`, `dark`, `studio`, `light`, `hdri`)
  * @param {boolean} [options.bloom] - initial bloom toggle (default `true`)
- * @param {function} [options.onFrame] - callback `({ renderMs, camera, state })`
+ * @param {function} [options.onFrame] - callback `({ renderMs, renderScale, interactive, camera, state })`
  * @param {function} [options.onPathtrace] - callback `({ accumulated_spp, target_spp, done, step_ms })`
  * @param {function} [options.onPick] - callback `(pickResult)`
  */
@@ -141,10 +162,23 @@ export async function createStudioPage(canvas, options = {}) {
     ptTargetSpp: 32,
     ptBounces: 5,
     ptDenoise: true,
-    ptRafId: 0,
+    ptAccumDone: false,
     interacting: false,
     wheelTimer: 0,
     disposed: false,
+
+    // Coalesced RAF + GPU backpressure + adaptive resolution
+    gpuBusy: false,
+    renderDirty: false,
+    renderNeedsResetPt: false,
+    renderRafId: 0,
+    pendingOverrides: null,
+    emaGpuMs: 0,
+    emaPtMs: 0,
+    renderScale: 1.0,
+    interactiveScale: 1.0,
+    cssWidth: initRect.width || 640,
+    cssHeight: initRect.height || 480,
   };
 
   const camera = {
@@ -168,6 +202,43 @@ export async function createStudioPage(canvas, options = {}) {
     camera.fov = Number(orb.fov ?? 45);
   }
 
+  function seedInteractiveScale(sceneMeta) {
+    const tris = Number((sceneMeta && sceneMeta.triangles) || 0);
+    state.interactiveScale = tris > 120000 ? 0.7 : 1.0;
+  }
+
+  function adaptInteractiveScale(gpuMs) {
+    state.emaGpuMs = state.emaGpuMs > 0 ? state.emaGpuMs * 0.7 + gpuMs * 0.3 : gpuMs;
+    if (state.emaGpuMs > 40) {
+      state.interactiveScale = _clamp(Math.min(state.interactiveScale - 0.12, 0.55), 0.5, 1.0);
+    } else if (state.emaGpuMs > 20) {
+      state.interactiveScale = _clamp(Math.min(state.interactiveScale, 0.75), 0.5, 1.0);
+    } else if (state.emaGpuMs < 10) {
+      state.interactiveScale = _clamp(state.interactiveScale + 0.08, 0.5, 1.0);
+    }
+  }
+
+  function syncCanvasSize(scale = 1.0) {
+    const rect = canvas.getBoundingClientRect();
+    const w = rect.width >= 2 ? rect.width : state.cssWidth;
+    const h = rect.height >= 2 ? rect.height : state.cssHeight;
+    if (w < 2 || h < 2) return false;
+    state.cssWidth = w;
+    state.cssHeight = h;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const s = _clamp(scale, 0.5, 1.0);
+    const pw = Math.max(1, Math.round(w * dpr * s));
+    const ph = Math.max(1, Math.round(h * dpr * s));
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+      engine.resize(pw, ph);
+      return true;
+    }
+    return false;
+  }
+
   function buildParams(extra = {}) {
     return {
       yaw: camera.yaw,
@@ -179,60 +250,113 @@ export async function createStudioPage(canvas, options = {}) {
       pass: state.pass,
       bloom: state.bloom,
       bg_mode: state.bgMode,
+      interactive: Boolean(state.interacting),
       ...extra,
     };
   }
 
-  function render(overrides = {}) {
+  function scheduleRender({ resetPt = false, overrides = null } = {}) {
     if (state.disposed) return;
-    const t0 = performance.now();
-    engine.render_frame(JSON.stringify(buildParams(overrides)));
-    const renderMs = performance.now() - t0;
-    if (typeof options.onFrame === "function") {
-      options.onFrame({ renderMs, camera, state });
+    state.renderDirty = true;
+    if (resetPt) {
+      state.renderNeedsResetPt = true;
+      state.ptAccumDone = false;
     }
+    if (overrides && Object.keys(overrides).length > 0) {
+      state.pendingOverrides = { ...(state.pendingOverrides || {}), ...overrides };
+    }
+    if (!state.gpuBusy && !state.renderRafId) {
+      state.renderRafId = requestAnimationFrame(flushRenderFrame);
+    }
+  }
+
+  async function flushRenderFrame() {
+    state.renderRafId = 0;
+    if (state.disposed || state.gpuBusy) return;
+
+    const wantPtStep = state.pathtracing && !state.interacting && !state.ptAccumDone;
+    if (!state.renderDirty && !wantPtStep) return;
+
+    const overrides = state.pendingOverrides || {};
+    state.pendingOverrides = null;
+    const doResetPt = state.renderNeedsResetPt;
+    state.renderNeedsResetPt = false;
+    state.renderDirty = false;
+
+    const interactive = Boolean(state.interacting);
+    const targetScale = interactive ? state.interactiveScale : 1.0;
+    state.renderScale = targetScale;
+
+    state.gpuBusy = true;
+    try {
+      const resized = syncCanvasSize(targetScale);
+      if (doResetPt || resized) {
+        engine.reset_pathtrace();
+        state.ptAccumDone = false;
+      }
+
+      if (state.pathtracing && !interactive) {
+        const samplesPerStep = state.emaPtMs > 28 ? 1 : 2;
+        const t0 = performance.now();
+        const step = engine.pathtrace_step(
+          JSON.stringify(
+            buildParams({
+              interactive: false,
+              samples_per_step: samplesPerStep,
+              target_spp: state.ptTargetSpp,
+              bounces: state.ptBounces,
+              denoise: state.ptDenoise,
+              ...overrides,
+            }),
+          ),
+        );
+        await _waitGpuDoneSafe(engine);
+        if (state.disposed) return;
+        const gpuMs = performance.now() - t0;
+        state.emaPtMs = state.emaPtMs > 0 ? state.emaPtMs * 0.7 + gpuMs * 0.3 : gpuMs;
+        state.ptAccumDone = Boolean(step.done);
+        if (typeof options.onPathtrace === "function") {
+          options.onPathtrace({ ...step, step_ms: gpuMs });
+        }
+      } else {
+        const t0 = performance.now();
+        engine.render_frame(JSON.stringify(buildParams({ interactive, ...overrides })));
+        await _waitGpuDoneSafe(engine);
+        if (state.disposed) return;
+        const gpuMs = performance.now() - t0;
+        if (interactive) {
+          adaptInteractiveScale(gpuMs);
+        } else {
+          state.emaGpuMs = state.emaGpuMs > 0 ? state.emaGpuMs * 0.7 + gpuMs * 0.3 : gpuMs;
+        }
+        if (typeof options.onFrame === "function") {
+          options.onFrame({ renderMs: gpuMs, renderScale: targetScale, interactive, camera, state });
+        }
+      }
+    } catch (err) {
+      if (state.pathtracing && !interactive) {
+        state.pathtracing = false;
+        state.ptAccumDone = true;
+      }
+      console.error("StudioPage render error:", err);
+    } finally {
+      state.gpuBusy = false;
+      if (!state.disposed) {
+        const morePt = state.pathtracing && !state.interacting && !state.ptAccumDone;
+        if ((state.renderDirty || morePt) && !state.renderRafId) {
+          state.renderRafId = requestAnimationFrame(flushRenderFrame);
+        }
+      }
+    }
+  }
+
+  function render(overrides = {}) {
+    scheduleRender({ resetPt: false, overrides });
   }
 
   function stopPathtrace() {
     state.pathtracing = false;
-    if (state.ptRafId) {
-      cancelAnimationFrame(state.ptRafId);
-      state.ptRafId = 0;
-    }
-  }
-
-  function _ptLoop() {
-    if (state.disposed || !state.pathtracing) {
-      state.ptRafId = 0;
-      return;
-    }
-    if (state.interacting) {
-      state.ptRafId = 0;
-      return;
-    }
-    try {
-      const step = engine.pathtrace_step(
-        JSON.stringify(
-          buildParams({
-            samples_per_step: 1,
-            target_spp: state.ptTargetSpp,
-            bounces: state.ptBounces,
-            denoise: state.ptDenoise,
-          }),
-        ),
-      );
-      if (typeof options.onPathtrace === "function") {
-        options.onPathtrace(step);
-      }
-      if (!step.done && state.pathtracing && !state.interacting) {
-        state.ptRafId = requestAnimationFrame(_ptLoop);
-      } else {
-        state.ptRafId = 0;
-      }
-    } catch (err) {
-      stopPathtrace();
-      console.error("Path trace step error:", err);
-    }
+    state.ptAccumDone = true;
   }
 
   function startPathtrace(ptOpts = {}) {
@@ -240,50 +364,36 @@ export async function createStudioPage(canvas, options = {}) {
     if (ptOpts.bounces !== undefined) state.ptBounces = Number(ptOpts.bounces);
     if (ptOpts.denoise !== undefined) state.ptDenoise = Boolean(ptOpts.denoise);
     state.pathtracing = true;
-    engine.reset_pathtrace();
-    if (state.ptRafId) cancelAnimationFrame(state.ptRafId);
-    state.ptRafId = requestAnimationFrame(_ptLoop);
+    state.ptAccumDone = false;
+    state.emaPtMs = 0;
+    scheduleRender({ resetPt: true });
   }
 
   function redraw() {
-    if (state.pathtracing) {
-      engine.reset_pathtrace();
-      if (state.interacting) {
-        render();
-      } else {
-        if (state.ptRafId) cancelAnimationFrame(state.ptRafId);
-        state.ptRafId = requestAnimationFrame(_ptLoop);
-      }
-    } else {
-      render();
-    }
+    scheduleRender({ resetPt: true });
   }
 
-  // Load initial scene source & companion assets
+  // Load initial scene source & companion assets with non-blocking paint yield
   const sceneDoc = await fetchSceneSource(resourceId);
   state.source = sceneDoc.source;
   const assetInfo = await preloadSceneAssets(engine, resourceId, state.source);
+  await yieldPaint();
   meta = engine.compile(state.source, state.screen, state.time);
   state.screen = meta.active_screen;
+  seedInteractiveScale(meta);
   applyOrbit(engine.default_camera(null));
-  render();
+  scheduleRender({ resetPt: true });
 
-  // Responsive ResizeObserver synced to physical pixels (dpr <= 2)
+  // Debounced ResizeObserver synced via coalesced RAF (never renders synchronously)
   const resizeObserver = new ResizeObserver((entries) => {
     if (state.disposed) return;
     const entry = entries[0];
     if (!entry) return;
     const { width, height } = entry.contentRect;
     if (width < 2 || height < 2) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const pw = Math.max(1, Math.round(width * dpr));
-    const ph = Math.max(1, Math.round(height * dpr));
-    if (canvas.width !== pw || canvas.height !== ph) {
-      canvas.width = pw;
-      canvas.height = ph;
-      engine.resize(pw, ph);
-      redraw();
-    }
+    state.cssWidth = width;
+    state.cssHeight = height;
+    scheduleRender({ resetPt: true });
   });
   resizeObserver.observe(canvas);
 
@@ -305,7 +415,6 @@ export async function createStudioPage(canvas, options = {}) {
     const fz = -Math.cos(yr) * Math.cos(pr);
     const rx = Math.cos(yr);
     const rz = -Math.sin(yr);
-    // camUp = right x forward
     const ux = -rz * fy;
     const uy = rz * fx - rx * fz;
     const uz = rx * fy;
@@ -352,7 +461,7 @@ export async function createStudioPage(canvas, options = {}) {
         camera.yaw -= dx * 0.42;
         camera.pitch = _clamp(camera.pitch + dy * 0.38, -89.0, 89.0);
       }
-      redraw();
+      scheduleRender({ resetPt: true });
     } else if (pointers.size === 2) {
       const pts = Array.from(pointers.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -370,7 +479,7 @@ export async function createStudioPage(canvas, options = {}) {
       }
       pinchDist = dist;
       pinchMid = mid;
-      redraw();
+      scheduleRender({ resetPt: true });
     }
   }
 
@@ -383,20 +492,21 @@ export async function createStudioPage(canvas, options = {}) {
     }
     if (pointers.size === 0) {
       const elapsed = performance.now() - downTime;
+      state.interacting = false;
       if (wasSingle && !moved && elapsed < 360 && dragButton === 0) {
         const rect = canvas.getBoundingClientRect();
         const nx = (e.clientX - rect.left) / Math.max(rect.width, 1);
         const ny = (e.clientY - rect.top) / Math.max(rect.height, 1);
-        const pick = engine.pick(nx, ny, JSON.stringify(buildParams()));
+        const pick = engine.pick(nx, ny, JSON.stringify(buildParams({ interactive: false })));
         if (typeof options.onPick === "function") {
           options.onPick(pick);
         }
-      }
-      state.interacting = false;
-      if (state.pathtracing) {
-        engine.reset_pathtrace();
-        if (state.ptRafId) cancelAnimationFrame(state.ptRafId);
-        state.ptRafId = requestAnimationFrame(_ptLoop);
+        if (state.renderScale < 0.999) {
+          scheduleRender({ resetPt: false });
+        }
+      } else {
+        // Restore full native resolution + bloom settle frame (or resume PT)
+        scheduleRender({ resetPt: true });
       }
     }
   }
@@ -411,16 +521,13 @@ export async function createStudioPage(canvas, options = {}) {
       Math.max(50, radius * 25),
     );
     state.interacting = true;
-    redraw();
+    scheduleRender({ resetPt: true });
     if (state.wheelTimer) clearTimeout(state.wheelTimer);
     state.wheelTimer = setTimeout(() => {
+      state.wheelTimer = 0;
       state.interacting = false;
-      if (state.pathtracing) {
-        engine.reset_pathtrace();
-        if (state.ptRafId) cancelAnimationFrame(state.ptRafId);
-        state.ptRafId = requestAnimationFrame(_ptLoop);
-      }
-    }, 180);
+      scheduleRender({ resetPt: true });
+    }, 140);
   }
 
   function onContextMenu(e) {
@@ -453,7 +560,17 @@ export async function createStudioPage(canvas, options = {}) {
       state.screen = screenName;
       meta = engine.compile(state.source, state.screen, state.time);
       state.screen = meta.active_screen;
+      seedInteractiveScale(meta);
       redraw();
+      return meta;
+    },
+    setAoRays(rays) {
+      if (typeof engine.set_ao_rays === "function") {
+        engine.set_ao_rays(Number(rays) || 0);
+        meta = engine.compile(state.source, state.screen, state.time);
+        state.screen = meta.active_screen;
+        redraw();
+      }
       return meta;
     },
     setCamera(camOverrides = {}) {
@@ -489,8 +606,10 @@ export async function createStudioPage(canvas, options = {}) {
       state.source = String(newSource);
       state.time = Number(time) || 0;
       await preloadSceneAssets(engine, resourceId, state.source);
+      await yieldPaint();
       meta = engine.compile(state.source, screen ?? state.screen, state.time);
       state.screen = meta.active_screen;
+      seedInteractiveScale(meta);
       redraw();
       return meta;
     },
@@ -512,9 +631,13 @@ export async function createStudioPage(canvas, options = {}) {
       _triggerDownload(new Blob([text], { type: "text/plain;charset=utf-8" }), filename || `${stem}.usda`);
       return text;
     },
-    capturePng(filename = null) {
+    async capturePng(filename = null) {
       const stem = (sceneDoc.stem || "scene").replace(/[^a-zA-Z0-9._-]/g, "_");
-      if (!state.pathtracing) render();
+      if (!state.pathtracing) {
+        syncCanvasSize(1.0);
+        engine.render_frame(JSON.stringify(buildParams({ interactive: false })));
+        await _waitGpuDoneSafe(engine);
+      }
       canvas.toBlob((blob) => {
         if (blob) _triggerDownload(blob, filename || `${stem}.png`);
       }, "image/png");
@@ -522,7 +645,14 @@ export async function createStudioPage(canvas, options = {}) {
     dispose() {
       state.disposed = true;
       stopPathtrace();
-      if (state.wheelTimer) clearTimeout(state.wheelTimer);
+      if (state.renderRafId) {
+        cancelAnimationFrame(state.renderRafId);
+        state.renderRafId = 0;
+      }
+      if (state.wheelTimer) {
+        clearTimeout(state.wheelTimer);
+        state.wheelTimer = 0;
+      }
       resizeObserver.disconnect();
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);

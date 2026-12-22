@@ -9,6 +9,10 @@ export class StudioEngine {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * Return the current baked vertex-AO ray count.
+     */
+    ao_rays(): number;
+    /**
      * Clear all preloaded external asset bytes.
      */
     clear_assets(): void;
@@ -47,6 +51,7 @@ export class StudioEngine {
     pathtrace_step(params_json: string): any;
     /**
      * Exact BVH ray-pick at normalized canvas coordinates `(nx, ny)` in `[0, 1]`.
+     * Lazily builds `SpaceIndex` on first call.
      * Returns `{ hit, part, world_pos, normal, distance, material }`.
      */
     pick(nx: number, ny: number, params_json: string): any;
@@ -64,6 +69,11 @@ export class StudioEngine {
      */
     resize(width: number, height: number): void;
     /**
+     * Set baked CPU vertex-AO ray count (`0` = fast-first browser default, e.g. `8` = full baked AO).
+     * Call `compile()` afterwards to rebuild meshes with the new AO setting.
+     */
+    set_ao_rays(rays: number): void;
+    /**
      * Preload raw bytes (PNG, JPEG, Radiance `.hdr`) for an external asset path referenced in `.studio`.
      */
     set_asset(path: string, bytes: Uint8Array | number[]): void;
@@ -76,6 +86,10 @@ export class StudioEngine {
      * Run Verifier 2.0 on the compiled world and return grouped summary + full diagnostics JSON.
      */
     verify(): any;
+    /**
+     * Return a Promise that resolves once the browser WebGPU queue finishes all submitted work.
+     */
+    wait_gpu_done(): Promise<any>;
 }
 
 /**
@@ -90,6 +104,7 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_studioengine_free: (a: number, b: number) => void;
     readonly extract_assets: (a: number, b: number) => any;
+    readonly studioengine_ao_rays: (a: number) => number;
     readonly studioengine_clear_assets: (a: number) => void;
     readonly studioengine_compile: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly studioengine_create: (a: any) => any;
@@ -102,9 +117,11 @@ export interface InitOutput {
     readonly studioengine_render_frame: (a: number, b: number, c: number) => [number, number];
     readonly studioengine_reset_pathtrace: (a: number) => void;
     readonly studioengine_resize: (a: number, b: number, c: number) => void;
+    readonly studioengine_set_ao_rays: (a: number, b: number) => void;
     readonly studioengine_set_asset: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly studioengine_set_time: (a: number, b: number) => [number, number, number];
     readonly studioengine_verify: (a: number) => [number, number, number];
+    readonly studioengine_wait_gpu_done: (a: number) => any;
     readonly wasm_bindgen_12ff948e0eb7a015___convert__closures_____invoke___js_sys_dfa499167ebd7008___Function_fn_wasm_bindgen_12ff948e0eb7a015___JsValue_____wasm_bindgen_12ff948e0eb7a015___sys__Undefined___js_sys_dfa499167ebd7008___Function_fn_wasm_bindgen_12ff948e0eb7a015___JsValue_____wasm_bindgen_12ff948e0eb7a015___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_12ff948e0eb7a015___convert__closures_____invoke___wasm_bindgen_12ff948e0eb7a015___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_12ff948e0eb7a015___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;

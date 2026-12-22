@@ -52,6 +52,8 @@ pub struct CompileMetaJson {
     pub materials: usize,
     pub textures: usize,
     pub compile_ms: f64,
+    pub gpu_upload_ms: f64,
+    pub ao_rays: usize,
     pub bounds: BoundsJson,
     pub has_animation: bool,
     pub time_range: [f32; 2],
@@ -197,6 +199,8 @@ pub struct FrameParams {
     pub bg_color: Option<[f32; 3]>,
     /// Explicit override for drawing the HDRI environment map as the skybox background.
     pub env_bg: Option<bool>,
+    /// Fast interactive orbit/playback hint (skips 5-pass half-res bloom blur).
+    pub interactive: Option<bool>,
     /// Optional section cut minimum world bounds `[x, y, z]`.
     pub cut_min: Option<[f32; 3]>,
     /// Optional section cut maximum world bounds `[x, y, z]`.
@@ -500,6 +504,7 @@ pub fn resolve_render_overrides(params: &FrameParams) -> RenderOverrides {
         bloom: params.bloom,
         bg_color,
         env_bg,
+        interactive: params.interactive.unwrap_or(false),
     }
 }
 
@@ -507,6 +512,8 @@ pub fn build_compile_meta(
     project: &Project,
     source: &str,
     world: &CompiledWorld,
+    ao_rays: usize,
+    gpu_upload_ms: f64,
 ) -> CompileMetaJson {
     let screens = list_project_screens(project);
     let mut cameras: Vec<String> = Vec::new();
@@ -531,6 +538,8 @@ pub fn build_compile_meta(
         materials: world.materials.len(),
         textures: world.textures.len(),
         compile_ms: world.stats.compile_ms,
+        gpu_upload_ms,
+        ao_rays,
         bounds: world_bounds_json(world),
         has_animation: detect_has_animation(source, world),
         time_range: [0.0, world.timeline.duration],
@@ -793,7 +802,24 @@ pub struct CoreSession {
 
 impl CoreSession {
     pub fn new() -> Self {
-        Self::default()
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        let mut s = Self::default();
+        // Fast-first browser load: skip CPU raycast vertex-AO baking on single-threaded WASM
+        // by default while keeping curvature/edge/wear, real-time shadows, SSAO, IBL, and PBR.
+        // Users can opt into baked vertex AO on demand via `set_ao_rays(rays)`.
+        #[cfg(target_arch = "wasm32")]
+        {
+            s.compiler.set_bake_ao_rays(0);
+        }
+        s
+    }
+
+    pub fn set_ao_rays(&mut self, rays: usize) {
+        self.compiler.set_bake_ao_rays(rays);
+    }
+
+    pub fn ao_rays(&self) -> usize {
+        self.compiler.bake_ao_rays
     }
 
     pub fn clear_assets(&mut self) {
@@ -826,14 +852,14 @@ impl CoreSession {
             .compiler
             .compile_with_options(&project, &target_screen, time, opts)
             .map_err(|e| e.to_string())?;
-        let space = SpaceIndex::build(&world);
-        let meta = build_compile_meta(&project, source, &world);
+        let meta = build_compile_meta(&project, source, &world, self.compiler.bake_ao_rays, 0.0);
 
         self.last_source = source.to_string();
         self.project = Some(project);
         self.active_screen = target_screen;
         self.world = Some(world);
-        self.space = Some(space);
+        // Lazy BVH construction: built on first `pick()` or `pathtrace_step()` call.
+        self.space = None;
         Ok(meta)
     }
 
@@ -851,7 +877,6 @@ impl CoreSession {
             .compiler
             .compile_with_options(project, &self.active_screen, time, opts)
             .map_err(|e| e.to_string())?;
-        let space = SpaceIndex::build(&world);
         let meta = SetTimeMetaJson {
             parts: world.instances.len(),
             triangles: world.triangle_count,
@@ -859,8 +884,41 @@ impl CoreSession {
             time: world.time,
         };
         self.world = Some(world);
-        self.space = Some(space);
+        // Lazy BVH construction: avoids rebuilding world BVH on every 4D frame.
+        self.space = None;
         Ok(meta)
+    }
+
+    /// Lazily build and return `(&CompiledWorld, &SpaceIndex)` when needed for picking or path tracing.
+    pub fn ensure_world_and_space(&mut self) -> Result<(&CompiledWorld, &SpaceIndex), String> {
+        let world = self
+            .world
+            .as_ref()
+            .ok_or_else(|| "no compiled scene loaded; call compile() first".to_string())?;
+        let space = self.space.get_or_insert_with(|| SpaceIndex::build(world));
+        Ok((world, space))
+    }
+
+    /// Exact BVH ray-pick at normalized canvas coordinates `(nx, ny)`, lazily building `SpaceIndex`.
+    pub fn pick(
+        &mut self,
+        width: u32,
+        height: u32,
+        nx: f32,
+        ny: f32,
+        params: &FrameParams,
+    ) -> PickResultJson {
+        let Ok((world, space)) = self.ensure_world_and_space() else {
+            return PickResultJson {
+                hit: false,
+                part: None,
+                world_pos: None,
+                normal: None,
+                distance: None,
+                material: None,
+            };
+        };
+        pick_in_world(world, space, width, height, nx, ny, params)
     }
 
     pub fn verify(&self) -> Result<VerifyResultJson, String> {
@@ -929,6 +987,13 @@ pub fn build_pathtrace_config(params: &PathTraceParams) -> PathTraceConfig {
 // ---------------------------------------------------------------------------
 // wasm32-unknown-unknown `#[wasm_bindgen]` WebGPU engine surface
 // ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static GPU_DONE_NEXT_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    static GPU_DONE_RESOLVERS: std::cell::RefCell<HashMap<u32, js_sys::Function>> =
+        std::cell::RefCell::new(HashMap::new());
+}
 
 #[cfg(target_arch = "wasm32")]
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
@@ -1000,6 +1065,38 @@ impl StudioEngine {
         self.pathtracer.reset_accumulation();
     }
 
+    /// Set baked CPU vertex-AO ray count (`0` = fast-first browser default, e.g. `8` = full baked AO).
+    /// Call `compile()` afterwards to rebuild meshes with the new AO setting.
+    pub fn set_ao_rays(&mut self, rays: u32) {
+        self.session.set_ao_rays(rays as usize);
+    }
+
+    /// Return the current baked vertex-AO ray count.
+    pub fn ao_rays(&self) -> u32 {
+        self.session.ao_rays() as u32
+    }
+
+    /// Return a Promise that resolves once the browser WebGPU queue finishes all submitted work.
+    pub fn wait_gpu_done(&self) -> js_sys::Promise {
+        let queue = &self.renderer.ctx.queue;
+        js_sys::Promise::new(&mut |resolve, _reject| {
+            let id = GPU_DONE_NEXT_ID.with(|cell| {
+                let cur = cell.get();
+                cell.set(cur.wrapping_add(1).max(1));
+                cur
+            });
+            GPU_DONE_RESOLVERS.with(|map| {
+                map.borrow_mut().insert(id, resolve);
+            });
+            queue.on_submitted_work_done(move || {
+                let maybe_fn = GPU_DONE_RESOLVERS.with(|map| map.borrow_mut().remove(&id));
+                if let Some(resolve_fn) = maybe_fn {
+                    let _ = resolve_fn.call0(&JsValue::UNDEFINED);
+                }
+            });
+        })
+    }
+
     /// Clear all preloaded external asset bytes.
     pub fn clear_assets(&mut self) {
         self.session.clear_assets();
@@ -1018,12 +1115,12 @@ impl StudioEngine {
         screen: Option<String>,
         time: f32,
     ) -> Result<JsValue, JsValue> {
-        let meta = self
+        let mut meta = self
             .session
             .compile(source, screen, time)
             .map_err(js_err)?;
         if let Some(ref world) = self.session.world {
-            self.renderer.prepare_scene(world);
+            meta.gpu_upload_ms = self.renderer.prepare_scene(world);
         }
         self.pathtracer.clear_scene_cache();
         to_js(&meta)
@@ -1034,7 +1131,7 @@ impl StudioEngine {
     pub fn set_time(&mut self, time: f32) -> Result<JsValue, JsValue> {
         let meta = self.session.set_time(time).map_err(js_err)?;
         if let Some(ref world) = self.session.world {
-            self.renderer.prepare_scene(world);
+            let _ = self.renderer.prepare_scene(world);
         }
         self.pathtracer.clear_scene_cache();
         to_js(&meta)
@@ -1088,16 +1185,7 @@ impl StudioEngine {
     /// and blit directly to `<canvas>` with zero CPU readback.
     /// Returns `{ accumulated_spp, target_spp, done, step_ms }`.
     pub fn pathtrace_step(&mut self, params_json: &str) -> Result<JsValue, JsValue> {
-        let world = self
-            .session
-            .world
-            .as_ref()
-            .ok_or_else(|| js_err("no compiled scene loaded; call compile() first"))?;
-        let space = self
-            .session
-            .space
-            .as_ref()
-            .ok_or_else(|| js_err("spatial index missing; call compile() first"))?;
+        let (world, space) = self.session.ensure_world_and_space().map_err(js_err)?;
         let params = parse_pathtrace_params(params_json).map_err(js_err)?;
         let view = resolve_view_from_params(world, &params.frame);
         let config = build_pathtrace_config(&params);
@@ -1151,34 +1239,11 @@ impl StudioEngine {
     }
 
     /// Exact BVH ray-pick at normalized canvas coordinates `(nx, ny)` in `[0, 1]`.
+    /// Lazily builds `SpaceIndex` on first call.
     /// Returns `{ hit, part, world_pos, normal, distance, material }`.
-    pub fn pick(&self, nx: f32, ny: f32, params_json: &str) -> JsValue {
-        let Some(world) = self.session.world.as_ref() else {
-            return to_js(&PickResultJson {
-                hit: false,
-                part: None,
-                world_pos: None,
-                normal: None,
-                distance: None,
-                material: None,
-            })
-            .unwrap_or(JsValue::NULL);
-        };
-        let Some(space) = self.session.space.as_ref() else {
-            return to_js(&PickResultJson {
-                hit: false,
-                part: None,
-                world_pos: None,
-                normal: None,
-                distance: None,
-                material: None,
-            })
-            .unwrap_or(JsValue::NULL);
-        };
+    pub fn pick(&mut self, nx: f32, ny: f32, params_json: &str) -> JsValue {
         let params = parse_frame_params(params_json).unwrap_or_default();
-        let hit = pick_in_world(
-            world,
-            space,
+        let hit = self.session.pick(
             self.surface_config.width,
             self.surface_config.height,
             nx,
@@ -1263,6 +1328,8 @@ scene alt {
         assert_eq!(meta.response_mode, "pbr");
         assert_eq!(meta.parts, 2);
         assert!(meta.triangles > 0);
+        // Lazy BVH: compile() does NOT build SpaceIndex eagerly
+        assert!(s.space.is_none());
 
         let cam_def = s.default_camera(None).expect("default cam");
         assert!((cam_def.fov - 42.0).abs() < 1e-3);
@@ -1277,16 +1344,9 @@ scene alt {
         assert_eq!(parts.len(), 2);
         assert!(parts.iter().all(|p| p.material == "brass"));
 
-        // Center ray should hit the ball at (0, 0.5, 0)
-        let hit = pick_in_world(
-            s.world.as_ref().unwrap(),
-            s.space.as_ref().unwrap(),
-            800,
-            600,
-            0.5,
-            0.5,
-            &FrameParams::default(),
-        );
+        // First pick() builds SpaceIndex lazily and hits the ball at (0, 0.5, 0)
+        let hit = s.pick(800, 600, 0.5, 0.5, &FrameParams::default());
+        assert!(s.space.is_some());
         assert!(hit.hit);
         assert!(hit.part.as_deref().unwrap_or("").contains("hero"));
         assert_eq!(hit.material.as_deref(), Some("brass"));
@@ -1295,9 +1355,16 @@ scene alt {
         assert_eq!(verify.screen, "main");
         assert_eq!(verify.parts_checked, 2);
 
+        // set_time() clears lazy SpaceIndex without rebuilding eagerly
         let tmeta = s.set_time(1.5).expect("set_time");
         assert_eq!(tmeta.parts, 2);
         assert!((tmeta.time - 1.5).abs() < 1e-5);
+        assert!(s.space.is_none());
+
+        // Subsequent pick() rebuilds SpaceIndex lazily
+        let hit2 = s.pick(800, 600, 0.5, 0.5, &FrameParams::default());
+        assert!(s.space.is_some());
+        assert!(hit2.hit);
 
         let glb = s.export_glb().expect("glb");
         assert_eq!(&glb[..4], b"glTF");
@@ -1306,15 +1373,32 @@ scene alt {
     }
 
     #[test]
+    fn session_set_ao_rays_updates_meta_and_invalidates_ir_hash() {
+        let mut s = CoreSession::new();
+        s.set_ao_rays(0);
+        let m0 = s.compile(SAMPLE_SCENE, None, 0.0).expect("compile ao=0");
+        assert_eq!(m0.ao_rays, 0);
+        let h0 = s.world.as_ref().unwrap().ir_hash.clone();
+
+        s.set_ao_rays(8);
+        let m8 = s.compile(SAMPLE_SCENE, None, 0.0).expect("compile ao=8");
+        assert_eq!(m8.ao_rays, 8);
+        let h8 = s.world.as_ref().unwrap().ir_hash.clone();
+        assert_ne!(h0, h8, "toggling AO rays must change ir_hash so GPU buffers re-upload");
+    }
+
+    #[test]
     fn frame_params_parse_bloom_bool_and_number_and_bg_modes() {
-        let p_bool = parse_frame_params(r#"{"bloom": false, "bg_mode": "dark", "pass": "clay"}"#)
-            .expect("parse bool bloom");
+        let p_bool =
+            parse_frame_params(r#"{"bloom": false, "bg_mode": "dark", "pass": "clay", "interactive": true}"#)
+                .expect("parse bool bloom");
         assert_eq!(p_bool.bloom, Some(0.0));
         assert_eq!(resolve_render_mode(&p_bool), RenderMode::Clay);
         let ov = resolve_render_overrides(&p_bool);
         assert_eq!(ov.bloom, Some(0.0));
         assert_eq!(ov.env_bg, Some(false));
         assert!(ov.bg_color.is_some());
+        assert!(ov.interactive);
 
         let p_num = parse_frame_params(r#"{"bloom": 1.5, "bg_mode": "hdri"}"#)
             .expect("parse float bloom");
@@ -1322,5 +1406,6 @@ scene alt {
         let ov2 = resolve_render_overrides(&p_num);
         assert_eq!(ov2.env_bg, Some(true));
         assert!(ov2.bg_color.is_none());
+        assert!(!ov2.interactive);
     }
 }

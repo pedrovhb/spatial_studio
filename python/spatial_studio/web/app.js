@@ -55,11 +55,24 @@ const state = {
   pass: "lit",
   bgMode: "scene",
   bloom: true,
+  aoRays: 0,
   ptTargetSpp: 64,
   ptBounces: 6,
   ptDenoise: true,
-  ptRafId: 0,
-  ptLastStepMs: 0,
+  ptAccumDone: false,
+  emaGpuMs: 0,
+  emaPtMs: 0,
+
+  // Coalesced RAF + GPU backpressure + adaptive interactive resolution
+  gpuBusy: false,
+  renderDirty: false,
+  renderNeedsResetPt: false,
+  renderRafId: 0,
+  renderScale: 1.0,
+  interactiveScale: 1.0,
+  pendingTime: null,
+  pendingThumbId: null,
+  thumbTimer: 0,
 
   // Camera orbit
   camera: {
@@ -100,6 +113,11 @@ const state = {
   loadSeq: 0,
 };
 
+const yieldPaint = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+
+let _thumbCanvas = null;
+let _thumbCtx = null;
+
 // ---- Helpers ----
 
 function clamp(v, lo, hi) {
@@ -123,6 +141,23 @@ function fmtBytes(n) {
 function fmtVec(arr, digits = 3) {
   if (!Array.isArray(arr) || arr.length < 3) return "—";
   return `(${Number(arr[0]).toFixed(digits)}, ${Number(arr[1]).toFixed(digits)}, ${Number(arr[2]).toFixed(digits)})`;
+}
+
+function waitGpuDoneSafe(engine, timeoutMs = 2000) {
+  if (!engine || typeof engine.wait_gpu_done !== "function") {
+    return Promise.resolve();
+  }
+  let timer = 0;
+  return Promise.race([
+    Promise.resolve()
+      .then(() => engine.wait_gpu_done())
+      .catch(() => undefined),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function setGpuStatus(kind, text) {
@@ -182,9 +217,33 @@ function activeStem() {
   return "spatial_studio_scene";
 }
 
-// ---- Canvas Sizing (Physical Pixels) ----
+function syncAoButtonUi() {
+  const btn = $("aoToggleBtn");
+  if (!btn) return;
+  const on = state.aoRays > 0;
+  btn.classList.toggle("active", on);
+  btn.textContent = on ? `AO ${state.aoRays}×` : "AO";
+}
 
-function syncCanvasSize() {
+// ---- Canvas Sizing (Physical Pixels with Adaptive Interactive Scaling) ----
+
+function seedInteractiveScaleFromMeta(meta) {
+  const tris = Number((meta && meta.triangles) || 0);
+  state.interactiveScale = tris > 120000 ? 0.7 : 1.0;
+}
+
+function adaptInteractiveScale(gpuMs) {
+  state.emaGpuMs = state.emaGpuMs > 0 ? state.emaGpuMs * 0.7 + gpuMs * 0.3 : gpuMs;
+  if (state.emaGpuMs > 40) {
+    state.interactiveScale = clamp(Math.min(state.interactiveScale - 0.12, 0.55), 0.5, 1.0);
+  } else if (state.emaGpuMs > 20) {
+    state.interactiveScale = clamp(Math.min(state.interactiveScale, 0.75), 0.5, 1.0);
+  } else if (state.emaGpuMs < 10) {
+    state.interactiveScale = clamp(state.interactiveScale + 0.08, 0.5, 1.0);
+  }
+}
+
+function syncCanvasSize(scale = 1.0) {
   const canvas = $("viewport");
   const stage = $("viewportStage");
   if (!canvas || !stage) return false;
@@ -192,8 +251,9 @@ function syncCanvasSize() {
   if (rect.width < 2 || rect.height < 2) return false;
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const pw = Math.max(1, Math.round(rect.width * dpr));
-  const ph = Math.max(1, Math.round(rect.height * dpr));
+  const s = clamp(scale, 0.5, 1.0);
+  const pw = Math.max(1, Math.round(rect.width * dpr * s));
+  const ph = Math.max(1, Math.round(rect.height * dpr * s));
   if (canvas.width !== pw || canvas.height !== ph) {
     canvas.width = pw;
     canvas.height = ph;
@@ -247,6 +307,7 @@ function buildFrameParams(extra = {}) {
     pass: state.pass,
     bloom: state.bloom,
     bg_mode: state.bgMode,
+    interactive: Boolean(state.isInteracting || state.playing4d),
     ...buildCutBounds(),
     ...extra,
   };
@@ -254,6 +315,7 @@ function buildFrameParams(extra = {}) {
 
 function buildPathtraceParams(samplesPerStep = 1) {
   return buildFrameParams({
+    interactive: false,
     samples_per_step: samplesPerStep,
     target_spp: state.ptTargetSpp,
     bounces: state.ptBounces,
@@ -261,23 +323,56 @@ function buildPathtraceParams(samplesPerStep = 1) {
   });
 }
 
-// ---- Rendering & Progressive Path Tracing ----
+// ---- Deferred Downscaled Preview Thumbnail Capture ----
 
-function capturePreviewThumbnail(resourceId) {
+function cancelScheduledThumbnail() {
+  if (state.thumbTimer) {
+    clearTimeout(state.thumbTimer);
+    state.thumbTimer = 0;
+  }
+}
+
+function schedulePreviewThumbnail(resourceId) {
+  cancelScheduledThumbnail();
   if (!resourceId || state.isInteracting || state.playing4d || state.customPageOpen) return;
+  state.thumbTimer = setTimeout(() => {
+    state.thumbTimer = 0;
+    if (
+      state.activeResourceId !== resourceId ||
+      state.isInteracting ||
+      state.playing4d ||
+      state.gpuBusy ||
+      state.customPageOpen
+    ) {
+      return;
+    }
+    capturePreviewThumbnailNow(resourceId);
+  }, 350);
+}
+
+function capturePreviewThumbnailNow(resourceId) {
   const canvas = $("viewport");
   if (!canvas || canvas.width < 2 || canvas.height < 2) return;
   try {
-    let dataUrl = canvas.toDataURL("image/webp", 0.75);
+    if (!_thumbCanvas) {
+      _thumbCanvas = document.createElement("canvas");
+      _thumbCanvas.width = 280;
+      _thumbCanvas.height = 186;
+      _thumbCtx = _thumbCanvas.getContext("2d");
+    }
+    if (!_thumbCtx) return;
+    _thumbCtx.clearRect(0, 0, 280, 186);
+    _thumbCtx.drawImage(canvas, 0, 0, 280, 186);
+    let dataUrl = _thumbCanvas.toDataURL("image/webp", 0.72);
     if (!dataUrl || !dataUrl.startsWith("data:image/")) {
-      dataUrl = canvas.toDataURL("image/png");
+      dataUrl = _thumbCanvas.toDataURL("image/png");
     }
     if (dataUrl && dataUrl.length > 256) {
       state.previewCache.set(resourceId, dataUrl);
       updatePreviewImagesInDom(resourceId, dataUrl);
     }
   } catch (_) {
-    // Some browsers disallow toDataURL on certain swapchain configs; ignore cleanly
+    // Some browsers disallow canvas readback on certain swapchain configs; ignore cleanly
   }
 }
 
@@ -296,10 +391,7 @@ function updatePreviewImagesInDom(resourceId, dataUrl) {
 }
 
 function stopPathtraceLoop() {
-  if (state.ptRafId) {
-    cancelAnimationFrame(state.ptRafId);
-    state.ptRafId = 0;
-  }
+  state.ptAccumDone = true;
 }
 
 function updateHud(label, timingText, ptText = "") {
@@ -315,81 +407,144 @@ function updateHud(label, timingText, ptText = "") {
   }
 }
 
-function renderRasterFrame({ captureThumb = false } = {}) {
-  if (!state.engine || !state.meta || state.customPageOpen) return;
-  syncCanvasSize();
-  try {
-    const t0 = performance.now();
-    state.engine.render_frame(JSON.stringify(buildFrameParams()));
-    const dt = performance.now() - t0;
-    const modeTag = state.meta.response_mode && state.meta.response_mode !== "pbr"
-      ? `${state.meta.response_mode}/${state.pass}`
-      : state.pass;
-    updateHud(
-      `WebGPU · Raster (${modeTag})`,
-      `${dt.toFixed(1)} ms`,
-      state.renderer === "pathtrace" ? "PT paused (orbit)" : "",
-    );
-    $("mGpu").textContent = `${dt.toFixed(1)} ms`;
-    if (captureThumb && state.activeResourceId) {
-      capturePreviewThumbnail(state.activeResourceId);
-    }
-  } catch (err) {
-    showToast(`Render error: ${err}`, "err");
-  }
-}
+// ---- Single Coalesced RAF + GPU In-Flight Backpressure Scheduler ----
 
-function pathtraceTick() {
-  state.ptRafId = 0;
-  if (!state.engine || !state.meta || state.renderer !== "pathtrace") return;
-  if (state.isInteracting || state.playing4d || state.customPageOpen) return;
-
-  syncCanvasSize();
-  try {
-    const samplesPerStep = state.ptLastStepMs > 38 ? 1 : 2;
-    const step = state.engine.pathtrace_step(JSON.stringify(buildPathtraceParams(samplesPerStep)));
-    state.ptLastStepMs = Number(step.step_ms || 0);
-    const ptStatus = step.done
-      ? `PT ${step.accumulated_spp}/${step.target_spp} spp ✓`
-      : `PT ${step.accumulated_spp}/${step.target_spp} spp`;
-    updateHud(`WebGPU · Path Trace (${state.pass})`, `${state.ptLastStepMs.toFixed(1)} ms`, ptStatus);
-    $("mGpu").textContent = `${step.accumulated_spp}/${step.target_spp} spp`;
-
-    if (step.done || step.accumulated_spp <= samplesPerStep) {
-      if (state.activeResourceId) capturePreviewThumbnail(state.activeResourceId);
-    }
-    if (!step.done && state.renderer === "pathtrace" && !state.isInteracting && !state.playing4d) {
-      state.ptRafId = requestAnimationFrame(pathtraceTick);
-    }
-  } catch (err) {
-    stopPathtraceLoop();
-    showToast(`Path trace error: ${err}`, "err");
-  }
-}
-
-function requestRender({ resetPt = true, captureThumb = false } = {}) {
+function scheduleRender({ resetPt = false, captureThumb = false } = {}) {
   if (!state.engine || !state.meta) return;
-  if (state.renderer === "pathtrace") {
-    if (resetPt) {
+  state.renderDirty = true;
+  if (resetPt) {
+    state.renderNeedsResetPt = true;
+    state.ptAccumDone = false;
+  }
+  if (captureThumb && state.activeResourceId) {
+    state.pendingThumbId = state.activeResourceId;
+  }
+  if (!state.gpuBusy && !state.renderRafId) {
+    state.renderRafId = requestAnimationFrame(flushRenderFrame);
+  }
+}
+
+function requestRender(opts = { resetPt: true, captureThumb: false }) {
+  scheduleRender(opts);
+}
+
+async function flushRenderFrame() {
+  state.renderRafId = 0;
+  if (!state.engine || !state.meta || state.customPageOpen || state.gpuBusy) return;
+
+  const interactive = Boolean(state.isInteracting || state.playing4d);
+  const wantPtStep =
+    state.renderer === "pathtrace" && !interactive && !state.ptAccumDone;
+  if (!state.renderDirty && !wantPtStep) return;
+
+  const doResetPt = state.renderNeedsResetPt;
+  const nextTime = state.pendingTime;
+  const thumbResId = state.pendingThumbId;
+
+  state.renderDirty = false;
+  state.renderNeedsResetPt = false;
+  state.pendingTime = null;
+
+  const targetScale = interactive ? state.interactiveScale : 1.0;
+  state.renderScale = targetScale;
+
+  state.gpuBusy = true;
+  try {
+    if (nextTime !== null) {
+      const tmeta = state.engine.set_time(nextTime);
+      $("mParts").textContent = Number(tmeta.parts ?? state.meta.parts).toLocaleString();
+      $("mTris").textContent = Number(tmeta.triangles ?? state.meta.triangles).toLocaleString();
+    }
+
+    const resized = syncCanvasSize(targetScale);
+    if (doResetPt || resized || nextTime !== null) {
       state.engine.reset_pathtrace();
-      state.ptLastStepMs = 0;
+      state.ptAccumDone = false;
     }
-    if (state.isInteracting || state.playing4d) {
-      stopPathtraceLoop();
-      renderRasterFrame({ captureThumb: false });
-    } else if (!state.customPageOpen) {
-      stopPathtraceLoop();
-      state.ptRafId = requestAnimationFrame(pathtraceTick);
+
+    const scalePct = Math.round(targetScale * 100);
+
+    if (state.renderer === "pathtrace" && !interactive) {
+      const samplesPerStep = state.emaPtMs > 28 ? 1 : 2;
+      const t0 = performance.now();
+      const step = state.engine.pathtrace_step(JSON.stringify(buildPathtraceParams(samplesPerStep)));
+      await waitGpuDoneSafe(state.engine);
+      const gpuMs = performance.now() - t0;
+      state.emaPtMs = state.emaPtMs > 0 ? state.emaPtMs * 0.7 + gpuMs * 0.3 : gpuMs;
+      state.ptAccumDone = Boolean(step.done);
+
+      const ptStatus = step.done
+        ? `PT ${step.accumulated_spp}/${step.target_spp} spp ✓`
+        : `PT ${step.accumulated_spp}/${step.target_spp} spp`;
+      updateHud(
+        `WebGPU · Path Trace (${state.pass})`,
+        `${gpuMs.toFixed(1)} ms · ${scalePct}%`,
+        ptStatus,
+      );
+      $("mGpu").textContent = `${step.accumulated_spp}/${step.target_spp} spp`;
+
+      if ((step.done || step.accumulated_spp <= samplesPerStep) && thumbResId) {
+        state.pendingThumbId = null;
+        schedulePreviewThumbnail(thumbResId);
+      }
+    } else {
+      const t0 = performance.now();
+      state.engine.render_frame(JSON.stringify(buildFrameParams({ interactive })));
+      await waitGpuDoneSafe(state.engine);
+      const gpuMs = performance.now() - t0;
+
+      if (interactive) {
+        adaptInteractiveScale(gpuMs);
+      } else {
+        state.emaGpuMs = state.emaGpuMs > 0 ? state.emaGpuMs * 0.7 + gpuMs * 0.3 : gpuMs;
+      }
+
+      const modeTag =
+        state.meta.response_mode && state.meta.response_mode !== "pbr"
+          ? `${state.meta.response_mode}/${state.pass}`
+          : state.pass;
+      const timingStr = `${gpuMs.toFixed(1)} ms · ${scalePct}%`;
+      updateHud(
+        `WebGPU · Raster (${modeTag})`,
+        timingStr,
+        state.renderer === "pathtrace" ? "PT paused (orbit)" : "",
+      );
+      $("mGpu").textContent = timingStr;
+
+      if (!interactive && thumbResId) {
+        state.pendingThumbId = null;
+        schedulePreviewThumbnail(thumbResId);
+      }
     }
-  } else {
-    stopPathtraceLoop();
-    renderRasterFrame({ captureThumb });
+  } catch (err) {
+    if (state.renderer === "pathtrace" && !interactive) {
+      state.ptAccumDone = true;
+      showToast(`Path trace error: ${err}`, "err");
+    } else {
+      stop4dPlayback();
+      showToast(`Render error: ${err}`, "err");
+    }
+  } finally {
+    state.gpuBusy = false;
+    const stillIdlePt =
+      state.renderer === "pathtrace" &&
+      !state.isInteracting &&
+      !state.playing4d &&
+      !state.customPageOpen &&
+      !state.ptAccumDone;
+    if ((state.renderDirty || stillIdlePt) && !state.renderRafId && state.engine && state.meta) {
+      state.renderRafId = requestAnimationFrame(flushRenderFrame);
+    }
   }
 }
 
 // ---- Asset Preloading & Scene Compilation ----
 
-async function preloadAssetsForSource(resourceId, source, { forceReload = false } = {}) {
+async function preloadAssetsForSource(
+  resourceId,
+  source,
+  { forceReload = false, onCount = null } = {},
+) {
   if (!state.engine) return { loaded: 0, missing: [] };
   let assetPaths = [];
   try {
@@ -407,6 +562,9 @@ async function preloadAssetsForSource(resourceId, source, { forceReload = false 
     state.engine.clear_assets();
     state.loadedAssetPaths.clear();
     state.loadedAssetsForId = resourceId;
+  }
+  if (typeof onCount === "function") {
+    onCount(needed.length);
   }
   if (!needed.length || !resourceId) {
     return { loaded: assetPaths.length, missing: [] };
@@ -433,13 +591,33 @@ async function preloadAssetsForSource(resourceId, source, { forceReload = false 
   return { loaded: assetPaths.length - missing.length, missing };
 }
 
+function resetVerifyUi() {
+  state.verifyReport = null;
+  const badge = $("verifyBadgeBtn");
+  badge.className = "verify-badge verify-idle";
+  badge.textContent = "Run Verify";
+  $("verifySummaryBar").textContent = "Not verified yet (click Run Verify)";
+  $("verifyGroupsList").innerHTML = "";
+}
+
 function syncControlsFromMeta(meta) {
   if (!meta) return;
 
   $("screenNameBadge").textContent = meta.active_screen || "—";
   $("mParts").textContent = Number(meta.parts ?? 0).toLocaleString();
   $("mTris").textContent = Number(meta.triangles ?? 0).toLocaleString();
-  $("mCompile").textContent = `${Number(meta.compile_ms ?? 0).toFixed(1)} ms`;
+
+  const compileMs = Number(meta.compile_ms ?? 0);
+  const uploadMs = Number(meta.gpu_upload_ms ?? 0);
+  const mCompileEl = $("mCompile");
+  mCompileEl.textContent = `${compileMs.toFixed(1)} ms`;
+  mCompileEl.title = `CPU compile: ${compileMs.toFixed(1)} ms · GPU upload: ${uploadMs.toFixed(1)} ms · AO rays: ${meta.ao_rays ?? state.aoRays}`;
+
+  if (meta.ao_rays !== undefined) {
+    state.aoRays = Number(meta.ao_rays) || 0;
+    syncAoButtonUi();
+  }
+  seedInteractiveScaleFromMeta(meta);
 
   // Screens dropdown
   const screenSel = $("screenSelect");
@@ -494,17 +672,28 @@ function compileAndRender({
   time = 0,
   resetCamera = true,
   captureThumb = true,
+  seq = null,
 } = {}) {
   if (!state.engine) return false;
   stop4dPlayback();
   stopPathtraceLoop();
+  cancelScheduledThumbnail();
   setEditorError("");
 
   try {
     const meta = state.engine.compile(source, screen, time);
+    if (seq !== null && seq !== state.loadSeq) {
+      return false;
+    }
+
     state.meta = meta;
     state.activeSource = source;
+    state.pendingTime = null;
+    state.emaGpuMs = 0;
+    state.emaPtMs = 0;
+    state.ptAccumDone = false;
     syncControlsFromMeta(meta);
+    resetVerifyUi();
 
     if (resetCamera) {
       state.camera.ortho = false;
@@ -520,19 +709,11 @@ function compileAndRender({
     state.parts = state.engine.list_parts() || [];
     renderPartsTree();
 
-    // Render first frame immediately before running background verify
-    requestRender({ resetPt: true, captureThumb });
-
-    // Schedule Verifier 2.0 right after first paint so scene feels instant
-    const seq = state.loadSeq;
-    setTimeout(() => {
-      if (seq === state.loadSeq && state.engine && state.meta) {
-        runVerifier({ focusInspector: false });
-      }
-    }, 16);
-
+    // Queue first frame via the single coalesced RAF + GPU backpressure scheduler
+    scheduleRender({ resetPt: true, captureThumb });
     return true;
   } catch (err) {
+    if (seq !== null && seq !== state.loadSeq) return false;
     const msg = String(err);
     setEditorError(msg);
     showToast(`Compile error: ${msg.split("\n")[0]}`, "err", 6000);
@@ -544,7 +725,8 @@ async function loadSceneResource(resourceId, { requestedScreen = null, switchToV
   const seq = ++state.loadSeq;
   stop4dPlayback();
   stopPathtraceLoop();
-  setLoading(true, "Loading scene…");
+  cancelScheduledThumbnail();
+  setLoading(true, "Fetching scene…");
 
   try {
     const resp = await fetch(`/api/resources/source/${encodePath(resourceId)}`);
@@ -580,22 +762,36 @@ async function loadSceneResource(resourceId, { requestedScreen = null, switchToV
     }
 
     setLoading(true, "Preloading assets…");
-    const assetResult = await preloadAssetsForSource(doc.id, doc.source, { forceReload: true });
+    const assetResult = await preloadAssetsForSource(doc.id, doc.source, {
+      forceReload: true,
+      onCount: (n) => {
+        if (n > 0 && seq === state.loadSeq) {
+          setLoading(true, `Preloading ${n} asset${n === 1 ? "" : "s"}…`);
+        }
+      },
+    });
     if (seq !== state.loadSeq) return;
     if (assetResult.missing.length > 0) {
       showToast(`Missing companion asset(s): ${assetResult.missing.join(", ")}`, "warn", 6000);
     }
 
-    setLoading(true, "Compiling WebGPU scene…");
+    setLoading(true, "Compiling geometry & WebGPU shaders…");
+    // Yield so the browser paints the loading overlay before WASM compile runs
+    await yieldPaint();
+    if (seq !== state.loadSeq) return;
+
     compileAndRender({
       source: doc.source,
       screen: requestedScreen || doc.default_screen || null,
       time: 0,
       resetCamera: true,
       captureThumb: true,
+      seq,
     });
   } catch (err) {
-    showToast(`Failed to load '${resourceId}': ${err.message || err}`, "err", 6000);
+    if (seq === state.loadSeq) {
+      showToast(`Failed to load '${resourceId}': ${err.message || err}`, "err", 6000);
+    }
   } finally {
     if (seq === state.loadSeq) setLoading(false);
   }
@@ -735,10 +931,15 @@ function focusPart(part) {
   ].join("\n");
 }
 
-function runVerifier({ focusInspector = true } = {}) {
+async function runVerifier({ focusInspector = true } = {}) {
   if (!state.engine || !state.meta) return;
+  const seq = state.loadSeq;
+  setLoading(true, "Running Verifier 2.0…");
   try {
+    await yieldPaint();
+    if (seq !== state.loadSeq || !state.engine || !state.meta) return;
     const rep = state.engine.verify();
+    if (seq !== state.loadSeq) return;
     state.verifyReport = rep;
 
     const overlaps = Number(rep.overlaps || 0);
@@ -818,6 +1019,8 @@ function runVerifier({ focusInspector = true } = {}) {
     }
   } catch (err) {
     showToast(`Verifier error: ${err}`, "err");
+  } finally {
+    if (seq === state.loadSeq) setLoading(false);
   }
 }
 
@@ -828,7 +1031,7 @@ function focusVerifyFinding(g) {
     if (window.innerWidth <= 768) {
       setMobileTab("viewport");
     }
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   }
   $("inspectorOutput").textContent = [
     `Finding: ${g.kind} (${g.severity}) · worst ${Number(g.worst_mm || 0).toFixed(2)} mm (×${g.count})`,
@@ -841,7 +1044,7 @@ function focusVerifyFinding(g) {
     .join("\n");
 }
 
-// ---- 4D Timeline ----
+// ---- 4D Timeline (Wall-Clock Coalesced + GPU Backpressure) ----
 
 function updateTimeReadout() {
   $("timeReadout").textContent = `t = ${state.time.toFixed(2)}s / ${state.timeMax.toFixed(2)}s`;
@@ -852,15 +1055,9 @@ function setAnimationTime(t) {
   $("timeSlider").value = String(state.time);
   updateTimeReadout();
   if (!state.engine || !state.meta) return;
-  try {
-    const tmeta = state.engine.set_time(state.time);
-    $("mParts").textContent = Number(tmeta.parts ?? state.meta.parts).toLocaleString();
-    $("mTris").textContent = Number(tmeta.triangles ?? state.meta.triangles).toLocaleString();
-    requestRender({ resetPt: true });
-  } catch (err) {
-    stop4dPlayback();
-    showToast(`Animation frame error: ${err}`, "err");
-  }
+  // Coalesce time updates into the single RAF/GPU scheduler instead of blocking input events
+  state.pendingTime = state.time;
+  scheduleRender({ resetPt: true });
 }
 
 function stop4dPlayback() {
@@ -875,6 +1072,7 @@ function stop4dPlayback() {
 
 function start4dPlayback() {
   if (!state.engine || !state.meta) return;
+  cancelScheduledThumbnail();
   state.playing4d = true;
   state.play4dLastTs = performance.now();
   $("play4dBtn").textContent = "❚❚ 4D";
@@ -882,21 +1080,32 @@ function start4dPlayback() {
   stopPathtraceLoop();
 
   const tick = (now) => {
+    state.play4dRafId = 0;
     if (!state.playing4d) return;
-    const dt = Math.min(0.1, (now - state.play4dLastTs) / 1000);
+
+    // Advance wall-clock time without queuing up behind slow GPU frames
+    const dt = Math.max(0, (now - state.play4dLastTs) / 1000);
     state.play4dLastTs = now;
     let nextT = state.time + dt;
     if (nextT >= state.timeMax) {
       if ($("loop4dCheck").checked) {
-        nextT = nextT % state.timeMax;
+        nextT = state.timeMax > 0 ? nextT % state.timeMax : 0;
       } else {
         setAnimationTime(state.timeMax);
         stop4dPlayback();
-        requestRender({ resetPt: true });
+        scheduleRender({ resetPt: true });
         return;
       }
     }
-    setAnimationTime(nextT);
+    state.time = clamp(nextT, 0, state.timeMax);
+    $("timeSlider").value = String(state.time);
+    updateTimeReadout();
+
+    // Never start a new set_time + render_frame while GPU work is already in flight
+    if (!state.gpuBusy) {
+      state.pendingTime = state.time;
+      scheduleRender({ resetPt: true });
+    }
     state.play4dRafId = requestAnimationFrame(tick);
   };
   state.play4dRafId = requestAnimationFrame(tick);
@@ -1224,10 +1433,7 @@ function setMobileTab(tab) {
   if (tab === "resources") setLeftTab("resources");
   else if (tab === "code") setLeftTab("code");
   else if (tab === "viewport") {
-    requestAnimationFrame(() => {
-      syncCanvasSize();
-      requestRender({ resetPt: false });
-    });
+    scheduleRender({ resetPt: false });
   }
 }
 
@@ -1253,12 +1459,25 @@ async function compileFromEditor() {
     showToast("Client WebGPU is not initialized.", "err");
     return;
   }
+  const seq = ++state.loadSeq;
+  cancelScheduledThumbnail();
   const src = $("codeEditor").value;
-  setLoading(true, "Compiling edited source…");
+  setLoading(true, "Preparing assets…");
   try {
     if (state.activeResourceId) {
-      await preloadAssetsForSource(state.activeResourceId, src, { forceReload: false });
+      await preloadAssetsForSource(state.activeResourceId, src, {
+        forceReload: false,
+        onCount: (n) => {
+          if (n > 0 && seq === state.loadSeq) {
+            setLoading(true, `Preloading ${n} asset${n === 1 ? "" : "s"}…`);
+          }
+        },
+      });
     }
+    if (seq !== state.loadSeq) return;
+    setLoading(true, "Compiling geometry & WebGPU shaders…");
+    await yieldPaint();
+    if (seq !== state.loadSeq) return;
     const curScreen = $("screenSelect").value || null;
     const ok = compileAndRender({
       source: src,
@@ -1266,10 +1485,51 @@ async function compileFromEditor() {
       time: state.time,
       resetCamera: false,
       captureThumb: true,
+      seq,
     });
-    if (ok) showToast("Compiled cleanly on client WebGPU.", "ok", 2200);
+    if (ok && seq === state.loadSeq) {
+      showToast("Compiled cleanly on client WebGPU.", "ok", 2200);
+    }
   } finally {
-    setLoading(false);
+    if (seq === state.loadSeq) setLoading(false);
+  }
+}
+
+async function toggleBakedAo() {
+  if (!state.gpuReady || !state.engine || !state.meta) return;
+  const seq = ++state.loadSeq;
+  cancelScheduledThumbnail();
+  const nextRays = state.aoRays > 0 ? 0 : 8;
+  state.aoRays = nextRays;
+  syncAoButtonUi();
+  state.engine.set_ao_rays(nextRays);
+
+  setLoading(
+    true,
+    nextRays > 0 ? `Baking vertex AO (${nextRays} rays)…` : "Recompiling fast mode (0 AO rays)…",
+  );
+  try {
+    await yieldPaint();
+    if (seq !== state.loadSeq) return;
+    const ok = compileAndRender({
+      source: $("codeEditor").value || state.activeSource,
+      screen: $("screenSelect").value || state.meta.active_screen || null,
+      time: state.time,
+      resetCamera: false,
+      captureThumb: true,
+      seq,
+    });
+    if (ok && seq === state.loadSeq) {
+      showToast(
+        nextRays > 0
+          ? `Baked vertex AO enabled (${nextRays} rays).`
+          : "Fast browser AO mode enabled (0 rays).",
+        "ok",
+        2400,
+      );
+    }
+  } finally {
+    if (seq === state.loadSeq) setLoading(false);
   }
 }
 
@@ -1311,7 +1571,7 @@ function attachViewportGestures() {
     const rect = canvas.getBoundingClientRect();
     const nx = (clientX - rect.left) / Math.max(rect.width, 1);
     const ny = (clientY - rect.top) / Math.max(rect.height, 1);
-    const hit = state.engine.pick(nx, ny, JSON.stringify(buildFrameParams()));
+    const hit = state.engine.pick(nx, ny, JSON.stringify(buildFrameParams({ interactive: false })));
     const marker = $("pickMarker");
     if (hit && hit.hit) {
       marker.style.left = `${clientX - rect.left}px`;
@@ -1335,6 +1595,7 @@ function attachViewportGestures() {
 
   canvas.addEventListener("pointerdown", (e) => {
     if (state.customPageOpen || !state.engine) return;
+    cancelScheduledThumbnail();
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointers.size === 1) {
@@ -1351,6 +1612,9 @@ function attachViewportGestures() {
       pinchMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
     }
     state.isInteracting = true;
+    if (state.renderer === "pathtrace") {
+      stopPathtraceLoop();
+    }
   });
 
   canvas.addEventListener("pointermove", (e) => {
@@ -1370,7 +1634,7 @@ function attachViewportGestures() {
         state.camera.yaw -= dx * 0.42;
         state.camera.pitch = clamp(state.camera.pitch + dy * 0.38, -89.0, 89.0);
       }
-      requestRender({ resetPt: true });
+      scheduleRender({ resetPt: true });
     } else if (pointers.size === 2) {
       const pts = Array.from(pointers.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -1388,7 +1652,7 @@ function attachViewportGestures() {
       }
       pinchDist = dist;
       pinchMid = mid;
-      requestRender({ resetPt: true });
+      scheduleRender({ resetPt: true });
     }
   });
 
@@ -1404,8 +1668,12 @@ function attachViewportGestures() {
       state.isInteracting = false;
       if (wasSingle && !moved && elapsed < 360 && dragButton === 0) {
         doPick(e.clientX, e.clientY);
+        if (state.renderScale < 0.999 || state.renderer === "pathtrace") {
+          scheduleRender({ resetPt: false });
+        }
       } else {
-        requestRender({ resetPt: true, captureThumb: false });
+        // Restore full native resolution + bloom settle frame
+        scheduleRender({ resetPt: true, captureThumb: false });
       }
     }
   };
@@ -1419,6 +1687,7 @@ function attachViewportGestures() {
     (e) => {
       if (state.customPageOpen || !state.engine) return;
       e.preventDefault();
+      cancelScheduledThumbnail();
       const r = sceneRadius();
       const factor = Math.exp(e.deltaY * 0.0012);
       state.camera.distance = clamp(
@@ -1427,12 +1696,14 @@ function attachViewportGestures() {
         Math.max(50, r * 30),
       );
       state.isInteracting = true;
-      requestRender({ resetPt: true });
+      if (state.renderer === "pathtrace") stopPathtraceLoop();
+      scheduleRender({ resetPt: true });
       if (state.wheelTimer) clearTimeout(state.wheelTimer);
       state.wheelTimer = setTimeout(() => {
+        state.wheelTimer = 0;
         state.isInteracting = false;
-        requestRender({ resetPt: true });
-      }, 180);
+        scheduleRender({ resetPt: true });
+      }, 140);
     },
     { passive: false },
   );
@@ -1514,29 +1785,41 @@ function wireUiEvents() {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.renderer;
       state.renderer = mode;
+      state.emaPtMs = 0;
       $("rendererGroup")
         .querySelectorAll("[data-renderer]")
         .forEach((b) => b.classList.toggle("active", b === btn));
       $("ptControls").classList.toggle("hidden", mode !== "pathtrace");
-      requestRender({ resetPt: true });
+      scheduleRender({ resetPt: true });
     });
   });
 
-  // Pass, Screen, Named Camera, BG, Bloom, PT controls
+  // Pass, Screen, Named Camera, BG, Bloom, AO, PT controls
   $("passSelect").addEventListener("change", (e) => {
     state.pass = e.target.value;
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
 
-  $("screenSelect").addEventListener("change", (e) => {
+  $("screenSelect").addEventListener("change", async (e) => {
+    if (!state.gpuReady || !state.engine) return;
+    const seq = ++state.loadSeq;
     const sc = e.target.value;
-    compileAndRender({
-      source: $("codeEditor").value || state.activeSource,
-      screen: sc,
-      time: state.time,
-      resetCamera: true,
-      captureThumb: true,
-    });
+    cancelScheduledThumbnail();
+    setLoading(true, `Compiling screen '${sc}'…`);
+    try {
+      await yieldPaint();
+      if (seq !== state.loadSeq) return;
+      compileAndRender({
+        source: $("codeEditor").value || state.activeSource,
+        screen: sc,
+        time: state.time,
+        resetCamera: true,
+        captureThumb: true,
+        seq,
+      });
+    } finally {
+      if (seq === state.loadSeq) setLoading(false);
+    }
   });
 
   $("cameraSelect").addEventListener("change", (e) => {
@@ -1546,33 +1829,37 @@ function wireUiEvents() {
     state.camera.ortho = false;
     $("orthoBtn").classList.remove("active");
     applyOrbitCamera(state.engine.default_camera(cname));
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
 
   $("bgModeSelect").addEventListener("change", (e) => {
     state.bgMode = e.target.value;
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
 
   $("bloomBtn").addEventListener("click", () => {
     state.bloom = !state.bloom;
     $("bloomBtn").classList.toggle("active", state.bloom);
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
+  });
+
+  $("aoToggleBtn").addEventListener("click", () => {
+    toggleBakedAo();
   });
 
   $("ptSppSelect").addEventListener("change", (e) => {
     state.ptTargetSpp = Number(e.target.value) || 64;
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
 
   $("ptBouncesSelect").addEventListener("change", (e) => {
     state.ptBounces = Number(e.target.value) || 6;
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
 
   $("ptDenoiseCheck").addEventListener("change", (e) => {
     state.ptDenoise = e.target.checked;
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
 
   // Camera presets & Reset
@@ -1581,32 +1868,32 @@ function wireUiEvents() {
     state.camera.pitch = 24;
     state.camera.ortho = false;
     $("orthoBtn").classList.remove("active");
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
   $("presetFrontBtn").addEventListener("click", () => {
     state.camera.yaw = 0;
     state.camera.pitch = 8;
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
   $("presetTopBtn").addEventListener("click", () => {
     state.camera.yaw = 0;
     state.camera.pitch = 84;
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
   $("orthoBtn").addEventListener("click", () => {
     state.camera.ortho = !state.camera.ortho;
     $("orthoBtn").classList.toggle("active", state.camera.ortho);
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
   $("resetCamBtn").addEventListener("click", () => {
     if (!state.engine) return;
     state.camera.ortho = false;
     $("orthoBtn").classList.remove("active");
     applyOrbitCamera(state.engine.default_camera(state.camera.cameraName));
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
 
-  // Verifier buttons
+  // Verifier buttons (on-demand)
   $("verifyBadgeBtn").addEventListener("click", () => runVerifier({ focusInspector: true }));
   $("runVerifyBtn").addEventListener("click", () => runVerifier({ focusInspector: true }));
 
@@ -1626,19 +1913,20 @@ function wireUiEvents() {
   $("play4dBtn").addEventListener("click", () => {
     if (state.playing4d) {
       stop4dPlayback();
-      requestRender({ resetPt: true });
+      scheduleRender({ resetPt: true });
     } else {
       start4dPlayback();
     }
   });
   $("timeSlider").addEventListener("input", (e) => {
     stop4dPlayback();
+    cancelScheduledThumbnail();
     state.isInteracting = true;
     setAnimationTime(Number(e.target.value));
   });
   $("timeSlider").addEventListener("change", () => {
     state.isInteracting = false;
-    requestRender({ resetPt: true });
+    scheduleRender({ resetPt: true });
   });
 
   // Section cuts & Parts filter
@@ -1668,10 +1956,22 @@ function wireUiEvents() {
     }
   });
 
-  $("exportPngBtn").addEventListener("click", () => {
+  $("exportPngBtn").addEventListener("click", async () => {
     const canvas = $("viewport");
-    if (!canvas || !state.meta) return;
-    if (state.renderer === "raster") renderRasterFrame({ captureThumb: false });
+    if (!canvas || !state.meta || !state.engine) return;
+    if (state.gpuBusy) {
+      await waitGpuDoneSafe(state.engine);
+    }
+    if (state.renderer === "raster") {
+      state.gpuBusy = true;
+      try {
+        syncCanvasSize(1.0);
+        state.engine.render_frame(JSON.stringify(buildFrameParams({ interactive: false })));
+        await waitGpuDoneSafe(state.engine);
+      } finally {
+        state.gpuBusy = false;
+      }
+    }
     canvas.toBlob((blob) => {
       if (blob) {
         triggerDownload(blob, `${activeStem()}.png`);
@@ -1727,10 +2027,10 @@ async function boot() {
   wireUiEvents();
   attachViewportGestures();
 
-  // Keep canvas physical backing store in sync with stage container
+  // Debounce ResizeObserver cleanly via the coalesced RAF scheduler
   const ro = new ResizeObserver(() => {
-    if (syncCanvasSize() && state.engine && state.meta) {
-      requestRender({ resetPt: true });
+    if (state.engine && state.meta) {
+      scheduleRender({ resetPt: true });
     }
   });
   ro.observe($("viewportStage"));
@@ -1753,9 +2053,13 @@ async function boot() {
       await init();
       state.wasmReady = true;
 
-      syncCanvasSize();
+      syncCanvasSize(1.0);
       setGpuStatus("connecting", "Acquiring WebGPU…");
       state.engine = await StudioEngine.create($("viewport"));
+      if (typeof state.engine.ao_rays === "function") {
+        state.aoRays = Number(state.engine.ao_rays()) || 0;
+        syncAoButtonUi();
+      }
       state.gpuReady = true;
       setGpuStatus("ok", "WebGPU Ready");
     } catch (err) {

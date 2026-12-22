@@ -1329,6 +1329,7 @@ dependencies = [
  "serde",
  "studio-geom",
  "studio-ir",
+ "studio-lang",
  "thiserror 2.0.21",
  "web-sys",
  "web-time",
@@ -1341,6 +1342,7 @@ version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "glam",
+ "js-sys",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",

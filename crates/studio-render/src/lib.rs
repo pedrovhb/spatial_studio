@@ -310,6 +310,20 @@ pub struct RenderOverrides {
     pub bg_color: Option<[f32; 3]>,
     /// Override whether HDRI environment map is drawn as skybox background.
     pub env_bg: Option<bool>,
+    /// Fast interactive orbit/playback hint: skips the 5-pass half-res bloom blur
+    /// while preserving full PBR/shadows/stylized shading; bloom snaps back on idle frame.
+    pub interactive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShadowCacheKey {
+    ir_hash: String,
+    shader_hash: String,
+    cut_min_bits: [u32; 3],
+    cut_max_bits: [u32; 3],
+    sun_dir_bits: [u32; 3],
+    time_bits: u32,
+    local_lights_bits: Vec<[u32; 4]>,
 }
 
 struct PipelineSet {
@@ -502,8 +516,13 @@ pub struct WgpuRenderer {
     pub ctx: GpuContext,
     width: u32,
     height: u32,
+    frame_buf: wgpu::Buffer,
+    #[allow(dead_code)]
     sun_shadow_tex: wgpu::Texture,
+    #[allow(dead_code)]
     local_shadow_tex: wgpu::Texture,
+    sun_shadow_view: wgpu::TextureView,
+    local_shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     tex_sampler: wgpu::Sampler,
     env_sampler: wgpu::Sampler,
@@ -515,10 +534,19 @@ pub struct WgpuRenderer {
     gbuf_tex: wgpu::Texture,
     bloom_a: wgpu::Texture,
     bloom_b: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    msaa_view: wgpu::TextureView,
+    msaa_gbuf_view: wgpu::TextureView,
+    hdr_view: wgpu::TextureView,
+    gbuf_view: wgpu::TextureView,
+    bloom_a_view: wgpu::TextureView,
+    bloom_b_view: wgpu::TextureView,
     #[cfg(not(target_arch = "wasm32"))]
     out_tex: wgpu::Texture,
     pipelines: HashMap<String, PipelineSet>,
     packed: Option<PackedScene>,
+    shadow_cache_key: Option<ShadowCacheKey>,
+    shadow_passes_rendered: u64,
 }
 
 impl WgpuRenderer {
@@ -540,8 +568,19 @@ impl WgpuRenderer {
         self.pipelines.len()
     }
 
+    /// Number of times shadow passes (Passes 1 & 2) have actually been recorded on this renderer.
+    pub fn shadow_passes_rendered(&self) -> u64 {
+        self.shadow_passes_rendered
+    }
+
     pub fn with_context(ctx: GpuContext, width: u32, height: u32) -> Result<Self> {
         let dev = &ctx.device;
+        let frame_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame-uniform"),
+            size: std::mem::size_of::<GpuFrame>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let sun_shadow_tex = dev.create_texture(&wgpu::TextureDescriptor {
             label: Some("sun-shadow"),
             size: wgpu::Extent3d { width: 2048, height: 2048, depth_or_array_layers: 1 },
@@ -562,6 +601,8 @@ impl WgpuRenderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        let sun_shadow_view = sun_shadow_tex.create_view(&Default::default());
+        let local_shadow_view = local_shadow_tex.create_view(&Default::default());
         let shadow_sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
             compare: Some(wgpu::CompareFunction::LessEqual),
             mag_filter: wgpu::FilterMode::Linear,
@@ -598,12 +639,22 @@ impl WgpuRenderer {
         #[cfg(target_arch = "wasm32")]
         let (depth_tex, msaa_color, msaa_gbuf, hdr_tex, gbuf_tex, bloom_a, bloom_b, _out_tex) =
             create_targets(dev, width, height);
+        let depth_view = depth_tex.create_view(&Default::default());
+        let msaa_view = msaa_color.create_view(&Default::default());
+        let msaa_gbuf_view = msaa_gbuf.create_view(&Default::default());
+        let hdr_view = hdr_tex.create_view(&Default::default());
+        let gbuf_view = gbuf_tex.create_view(&Default::default());
+        let bloom_a_view = bloom_a.create_view(&Default::default());
+        let bloom_b_view = bloom_b.create_view(&Default::default());
         Ok(Self {
             ctx,
             width,
             height,
+            frame_buf,
             sun_shadow_tex,
             local_shadow_tex,
+            sun_shadow_view,
+            local_shadow_view,
             shadow_sampler,
             tex_sampler,
             env_sampler,
@@ -615,10 +666,19 @@ impl WgpuRenderer {
             gbuf_tex,
             bloom_a,
             bloom_b,
+            depth_view,
+            msaa_view,
+            msaa_gbuf_view,
+            hdr_view,
+            gbuf_view,
+            bloom_a_view,
+            bloom_b_view,
             #[cfg(not(target_arch = "wasm32"))]
             out_tex,
             pipelines: HashMap::new(),
             packed: None,
+            shadow_cache_key: None,
+            shadow_passes_rendered: 0,
         })
     }
 
@@ -631,6 +691,13 @@ impl WgpuRenderer {
         self.width = width;
         self.height = height;
         let (d, m, mg, h, g, ba, bb, _o) = create_targets(&self.ctx.device, width, height);
+        self.depth_view = d.create_view(&Default::default());
+        self.msaa_view = m.create_view(&Default::default());
+        self.msaa_gbuf_view = mg.create_view(&Default::default());
+        self.hdr_view = h.create_view(&Default::default());
+        self.gbuf_view = g.create_view(&Default::default());
+        self.bloom_a_view = ba.create_view(&Default::default());
+        self.bloom_b_view = bb.create_view(&Default::default());
         self.depth_tex = d;
         self.msaa_color = m;
         self.msaa_gbuf = mg;
@@ -675,12 +742,6 @@ impl WgpuRenderer {
             self.packed = Some(pack_scene(&self.ctx.device, &self.ctx.queue, world));
         }
 
-        let pipes = &self.pipelines[&shader_hash];
-        let finish_pipeline = &pipes.finish_pipelines[&target_format];
-        let packed = self.packed.as_ref().unwrap();
-        let dev = &self.ctx.device;
-
-        let aspect = self.width as f32 / self.height as f32;
         let sun_dir = Vec3::from(world.sky.sun_dir).normalize_or_zero();
         let sun_view = compute_sun_shadow_view(world, sun_dir);
         let sun_mat = sun_view.matrix(1.0);
@@ -700,6 +761,38 @@ impl WgpuRenderer {
             light_slot.insert(*idx, slot as i32);
         }
 
+        let shadow_key = ShadowCacheKey {
+            ir_hash: world.ir_hash.clone(),
+            shader_hash: shader_hash.clone(),
+            cut_min_bits: [cut_min.x.to_bits(), cut_min.y.to_bits(), cut_min.z.to_bits()],
+            cut_max_bits: [cut_max.x.to_bits(), cut_max.y.to_bits(), cut_max.z.to_bits()],
+            sun_dir_bits: [sun_dir.x.to_bits(), sun_dir.y.to_bits(), sun_dir.z.to_bits()],
+            time_bits: world.time.to_bits(),
+            local_lights_bits: shadow_lights
+                .iter()
+                .map(|(_, l)| {
+                    [
+                        l.position[0].to_bits(),
+                        l.position[1].to_bits(),
+                        l.position[2].to_bits(),
+                        l.radius.to_bits(),
+                    ]
+                })
+                .collect(),
+        };
+        let shadow_cached = self.shadow_cache_key.as_ref() == Some(&shadow_key);
+        if !shadow_cached {
+            self.shadow_cache_key = Some(shadow_key);
+            self.shadow_passes_rendered += 1;
+        }
+
+        let pipes = &self.pipelines[&shader_hash];
+        let finish_pipeline = &pipes.finish_pipelines[&target_format];
+        let packed = self.packed.as_ref().unwrap();
+        let dev = &self.ctx.device;
+
+        let aspect = self.width as f32 / self.height as f32;
+
         let mut gpu_lights = [GpuLight::zeroed(); 32];
         for (i, l) in world.lights.iter().take(32).enumerate() {
             let slot = light_slot.get(&i).copied().unwrap_or(-1) as f32;
@@ -713,6 +806,9 @@ impl WgpuRenderer {
         let mut response_ir = world.response;
         if let Some(bloom_override) = overrides.bloom {
             response_ir.bloom = bloom_override.max(0.0);
+        }
+        if overrides.interactive {
+            response_ir.bloom = 0.0;
         }
         let sky_color = overrides.bg_color.unwrap_or(world.sky.color);
         let env_bg = overrides.env_bg.unwrap_or(world.sky.env_bg);
@@ -754,43 +850,18 @@ impl WgpuRenderer {
             response: GpuResponseUniforms::from_ir(&response_ir),
             lights: gpu_lights,
         };
-        let frame_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("frame-uniform"),
-            contents: bytemuck::bytes_of(&frame_uniform),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
-        let sun_view_tex = self.sun_shadow_tex.create_view(&Default::default());
-        let local_view_tex = self.local_shadow_tex.create_view(&Default::default());
-        let hdr_view = self.hdr_tex.create_view(&Default::default());
-        let gbuf_view = self.gbuf_tex.create_view(&Default::default());
-        let bloom_a_view = self.bloom_a.create_view(&Default::default());
-        let bloom_b_view = self.bloom_b.create_view(&Default::default());
-        let depth_view = self.depth_tex.create_view(&Default::default());
-        let msaa_view = self.msaa_color.create_view(&Default::default());
-        let msaa_gbuf_view = self.msaa_gbuf.create_view(&Default::default());
-
-        let bg_shadow = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shadow-bg"),
-            layout: &pipes.bgl_shadow,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: packed.mat_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&packed.tex_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
-                wgpu::BindGroupEntry { binding: 11, resource: packed.mat_params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 12, resource: packed.mesh_stats_buf.as_entire_binding() },
-            ],
-        });
+        self.ctx
+            .queue
+            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_uniform));
 
         let bg_scene = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene-bg"),
             layout: &pipes.bgl_scene,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: self.frame_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: packed.mat_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sun_view_tex) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&local_view_tex) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.sun_shadow_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.local_shadow_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&packed.tex_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
@@ -801,40 +872,15 @@ impl WgpuRenderer {
             ],
         });
 
-        let bg_bloom_prefilter = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bloom-prefilter-bg"),
-            layout: &pipes.bgl_bloom_prefilter,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&hdr_view),
-            }],
-        });
-        let bg_bloom_a = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bloom-a-bg"),
-            layout: &pipes.bgl_bloom_blur,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 14,
-                resource: wgpu::BindingResource::TextureView(&bloom_a_view),
-            }],
-        });
-        let bg_bloom_b = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bloom-b-bg"),
-            layout: &pipes.bgl_bloom_blur,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 14,
-                resource: wgpu::BindingResource::TextureView(&bloom_b_view),
-            }],
-        });
-
         let bg_finish = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("finish-bg"),
             layout: &pipes.bgl_finish,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&hdr_view) },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&depth_view) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&gbuf_view) },
-                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&bloom_a_view) },
+                wgpu::BindGroupEntry { binding: 0, resource: self.frame_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.hdr_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.depth_view) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&self.gbuf_view) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&self.bloom_a_view) },
                 wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::Sampler(&self.bloom_sampler) },
             ],
         });
@@ -843,83 +889,40 @@ impl WgpuRenderer {
             label: Some("studio-frame"),
         });
 
-        // 1. Directional Sun Shadow Pass
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sun-shadow-pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &sun_view_tex,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
+        if !shadow_cached {
+            let bg_shadow = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow-bg"),
+                layout: &pipes.bgl_shadow,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.frame_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: packed.mat_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&packed.tex_view) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.tex_sampler) },
+                    wgpu::BindGroupEntry { binding: 11, resource: packed.mat_params_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 12, resource: packed.mesh_stats_buf.as_entire_binding() },
+                ],
             });
-            pass.set_pipeline(&pipes.sun_shadow);
-            pass.set_bind_group(0, &bg_shadow, &[]);
-            pass.set_vertex_buffer(0, packed.vbuf.slice(..));
-            pass.set_vertex_buffer(1, packed.inst_buf.slice(..));
-            pass.set_index_buffer(packed.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            for b in &packed.batches {
-                if !b.transparent {
-                    pass.draw_indexed(
-                        b.index_start..(b.index_start + b.index_count),
-                        b.base_vertex,
-                        b.inst_start..(b.inst_start + b.inst_count),
-                    );
-                }
-            }
-        }
 
-        // 2. Local Point-Light Dual-Paraboloid Shadow Atlas Pass (up to 4 lights x 2 hemispheres)
-        {
-            let mut local_bgs = Vec::new();
-            for (slot, (_, l)) in shadow_lights.iter().enumerate() {
-                for (row, sign) in [(0u32, 1.0f32), (1u32, -1.0f32)] {
-                    let u = LocalShadowUniform {
-                        light_pos: [l.position[0], l.position[1], l.position[2], l.radius],
-                        hemi_sign: [sign, 0.0, 0.0, 0.0],
-                    };
-                    let buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("local-shadow-u"),
-                        contents: bytemuck::bytes_of(&u),
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
-                    let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("local-shadow-bg"),
-                        layout: &pipes.bgl_local_shadow,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: buf.as_entire_binding(),
-                        }],
-                    });
-                    local_bgs.push((slot as u32, row, bg));
-                }
-            }
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("local-shadow-pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &local_view_tex,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+            // 1. Directional Sun Shadow Pass
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sun-shadow-pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.sun_shadow_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(&pipes.local_shadow);
-            pass.set_bind_group(0, &bg_shadow, &[]);
-            pass.set_vertex_buffer(0, packed.vbuf.slice(..));
-            pass.set_vertex_buffer(1, packed.inst_buf.slice(..));
-            pass.set_index_buffer(packed.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            for (slot, row, bg) in &local_bgs {
-                pass.set_viewport(*slot as f32 * 256.0, *row as f32 * 256.0, 256.0, 256.0, 0.0, 1.0);
-                pass.set_bind_group(1, bg, &[]);
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipes.sun_shadow);
+                pass.set_bind_group(0, &bg_shadow, &[]);
+                pass.set_vertex_buffer(0, packed.vbuf.slice(..));
+                pass.set_vertex_buffer(1, packed.inst_buf.slice(..));
+                pass.set_index_buffer(packed.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 for b in &packed.batches {
                     if !b.transparent {
                         pass.draw_indexed(
@@ -927,6 +930,64 @@ impl WgpuRenderer {
                             b.base_vertex,
                             b.inst_start..(b.inst_start + b.inst_count),
                         );
+                    }
+                }
+            }
+
+            // 2. Local Point-Light Dual-Paraboloid Shadow Atlas Pass (up to 4 lights x 2 hemispheres)
+            {
+                let mut local_bgs = Vec::new();
+                for (slot, (_, l)) in shadow_lights.iter().enumerate() {
+                    for (row, sign) in [(0u32, 1.0f32), (1u32, -1.0f32)] {
+                        let u = LocalShadowUniform {
+                            light_pos: [l.position[0], l.position[1], l.position[2], l.radius],
+                            hemi_sign: [sign, 0.0, 0.0, 0.0],
+                        };
+                        let buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("local-shadow-u"),
+                            contents: bytemuck::bytes_of(&u),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                        let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("local-shadow-bg"),
+                            layout: &pipes.bgl_local_shadow,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buf.as_entire_binding(),
+                            }],
+                        });
+                        local_bgs.push((slot as u32, row, bg));
+                    }
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("local-shadow-pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.local_shadow_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipes.local_shadow);
+                pass.set_bind_group(0, &bg_shadow, &[]);
+                pass.set_vertex_buffer(0, packed.vbuf.slice(..));
+                pass.set_vertex_buffer(1, packed.inst_buf.slice(..));
+                pass.set_index_buffer(packed.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                for (slot, row, bg) in &local_bgs {
+                    pass.set_viewport(*slot as f32 * 256.0, *row as f32 * 256.0, 256.0, 256.0, 0.0, 1.0);
+                    pass.set_bind_group(1, bg, &[]);
+                    for b in &packed.batches {
+                        if !b.transparent {
+                            pass.draw_indexed(
+                                b.index_start..(b.index_start + b.index_count),
+                                b.base_vertex,
+                                b.inst_start..(b.inst_start + b.inst_count),
+                            );
+                        }
                     }
                 }
             }
@@ -953,16 +1014,16 @@ impl WgpuRenderer {
                 label: Some("pbr-pass"),
                 color_attachments: &[
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &msaa_view,
-                        resolve_target: Some(&hdr_view),
+                        view: &self.msaa_view,
+                        resolve_target: Some(&self.hdr_view),
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(clear),
                             store: wgpu::StoreOp::Discard,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &msaa_gbuf_view,
-                        resolve_target: Some(&gbuf_view),
+                        view: &self.msaa_gbuf_view,
+                        resolve_target: Some(&self.gbuf_view),
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(gbuf_clear),
                             store: wgpu::StoreOp::Discard,
@@ -970,7 +1031,7 @@ impl WgpuRenderer {
                     }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
+                    view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1016,16 +1077,41 @@ impl WgpuRenderer {
             }
         }
 
-        // 3.5. Separable Half-Res Gaussian Bloom (skipped cleanly when bloom == 0 or non-PBR/AOV)
+        // 3.5. Separable Half-Res Gaussian Bloom (skipped cleanly when bloom == 0, interactive, or non-PBR/AOV)
         if mode == RenderMode::Lit
             && response_ir.mode == ResponseMode::Pbr
             && response_ir.bloom > 0.001
         {
+            let bg_bloom_prefilter = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bloom-prefilter-bg"),
+                layout: &pipes.bgl_bloom_prefilter,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.hdr_view),
+                }],
+            });
+            let bg_bloom_a = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bloom-a-bg"),
+                layout: &pipes.bgl_bloom_blur,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(&self.bloom_a_view),
+                }],
+            });
+            let bg_bloom_b = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bloom-b-bg"),
+                layout: &pipes.bgl_bloom_blur,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(&self.bloom_b_view),
+                }],
+            });
+
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("bloom-prefilter-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &bloom_a_view,
+                        view: &self.bloom_a_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -1044,7 +1130,7 @@ impl WgpuRenderer {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("bloom-blur-h"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &bloom_b_view,
+                            view: &self.bloom_b_view,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -1062,7 +1148,7 @@ impl WgpuRenderer {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("bloom-blur-v"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &bloom_a_view,
+                            view: &self.bloom_a_view,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -1103,7 +1189,9 @@ impl WgpuRenderer {
     }
 
     /// Pre-upload GPU scene buffers and compile shaders for `world` without presenting a frame.
-    pub fn prepare_scene(&mut self, world: &CompiledWorld) {
+    /// Returns elapsed CPU+upload setup time in milliseconds.
+    pub fn prepare_scene(&mut self, world: &CompiledWorld) -> f64 {
+        let t0 = Instant::now();
         let shader_hash = world.shader_hash();
         if !self.pipelines.contains_key(&shader_hash) {
             if self.pipelines.len() >= 8 {
@@ -1114,7 +1202,9 @@ impl WgpuRenderer {
         }
         if self.packed.as_ref().map(|p| p.ir_hash.as_str()) != Some(world.ir_hash.as_str()) {
             self.packed = Some(pack_scene(&self.ctx.device, &self.ctx.queue, world));
+            self.shadow_cache_key = None;
         }
+        t0.elapsed().as_secs_f64() * 1000.0
     }
 
     /// Render a single frame directly into `target_view` (`target_format`) with ZERO CPU readback.
@@ -2499,4 +2589,66 @@ fn create_finish_pipeline(
         multiview: None,
         cache: None,
     })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use studio_ir::SceneCompiler;
+    use studio_lang::Project;
+
+    #[test]
+    fn shadow_map_cache_preserves_identical_pixels_and_invalidates_on_cut() {
+        let src = r#"
+mat stone { color #b8b0a4; rough 0.72 }
+mat brass { color #c99d44; metal 0.85; rough 0.28 }
+scene shadow_test {
+  sun #fff2dc 2.6 0.6 0.8 0.4
+  light #ffd8a0 0.8 1.3 0.7 4.0 3.2 shadow=1
+  box stone 0 0 0 3.0 0.1 3.0
+  box brass -0.25 0.45 0 0.45 0.8 0.45
+  ball brass 0.4 0.35 0.25 0.3
+}
+"#;
+        let project = Project::from_source(src).expect("parse");
+        let mut compiler = SceneCompiler::new();
+        let world = compiler.compile(&project, "shadow_test", 0.0).expect("compile");
+
+        let mut cached_renderer = WgpuRenderer::new(160, 120).expect("renderer 1");
+        let mut cold_renderer = WgpuRenderer::new(160, 120).expect("renderer 2");
+
+        let no_cut = (Vec3::splat(-1e6), Vec3::splat(1e6));
+        let v1 = View::ortho_with_all(world.bounds, world.all_bounds, View::direction(30.0, 22.0), 1.15);
+        let v2 = View::ortho_with_all(world.bounds, world.all_bounds, View::direction(115.0, 28.0), 1.15);
+
+        // First view builds shadow maps once
+        let (_img1, _) = cached_renderer.render(&world, v1, no_cut, RenderMode::Lit).expect("r1");
+        assert_eq!(cached_renderer.shadow_passes_rendered(), 1);
+
+        // Second orbit view reuses cached shadow maps (shadow_passes_rendered stays 1)
+        let (img2_cached, _) = cached_renderer.render(&world, v2, no_cut, RenderMode::Lit).expect("r2");
+        assert_eq!(cached_renderer.shadow_passes_rendered(), 1);
+
+        // Cold renderer renders v2 from scratch -> must match pixel-for-pixel!
+        let (img2_cold, _) = cold_renderer.render(&world, v2, no_cut, RenderMode::Lit).expect("cold r2");
+        assert_eq!(cold_renderer.shadow_passes_rendered(), 1);
+        assert_eq!(
+            img2_cached.as_raw(),
+            img2_cold.as_raw(),
+            "cached shadow orbit frame must be pixel-identical to cold render"
+        );
+
+        // Changing section cut invalidates the shadow cache and re-renders shadows
+        let cut = (Vec3::splat(-1e6), Vec3::new(0.0, 1e6, 1e6));
+        let (img_cut_cached, _) = cached_renderer.render(&world, v2, cut, RenderMode::Lit).expect("cut cached");
+        assert_eq!(cached_renderer.shadow_passes_rendered(), 2);
+
+        let mut cold_cut = WgpuRenderer::new(160, 120).expect("renderer 3");
+        let (img_cut_cold, _) = cold_cut.render(&world, v2, cut, RenderMode::Lit).expect("cut cold");
+        assert_eq!(
+            img_cut_cached.as_raw(),
+            img_cut_cold.as_raw(),
+            "post-cut shadow re-render must be pixel-identical to cold render"
+        );
+    }
 }
