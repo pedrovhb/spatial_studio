@@ -168,6 +168,7 @@ session = StudioSession(image_gen=ImageGenConfig(enabled=True))
 ```
 
 ## Documentation
-- **[docs/LANGUAGE.md](docs/LANGUAGE.md)** — Complete `.studio` v2.1 DSL specification (6-DOF named & indexed ports, `for`-loop handle lists, `place`/`attach`/`span`/`seat`/`project`/`along`, `scene extends` & named cameras, parameterized memoized `mat` + `pick`, multi-statement `fn` & tuple destructuring, `joint`, Verifier 2.0 `verify` rules, `rig`, `response`, intrinsic AOV passes, and hierarchical animated glTF/USD export).
+- [Language reference](docs/LANGUAGE.md) — Write `.studio` scenes with procedural materials, geometry, ports, joints, lighting, cameras and verification rules.
+- [Tools and rendering](docs/TOOLS.md) — Run the CLI, inspect scenes from Python, interpret verification results and render passes, and export animated glTF or OpenUSD scenes.
 - **[docs/IMAGE_WORKFLOW.md](docs/IMAGE_WORKFLOW.md)** — Strictly opt-in image generation, Blockout→Paintover, Concept-First, and 3D `cutout_mesh` look-dev guide.
 - **[docs/IMAGE_GEN_SPIKE.md](docs/IMAGE_GEN_SPIKE.md)** — Quantitative empirical benchmarks across 18 image-generation and `/v1/images/edits` probes.
